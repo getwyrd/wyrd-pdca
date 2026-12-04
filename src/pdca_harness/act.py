@@ -756,6 +756,17 @@ def _size_column(bundle: Path, cfg: Config) -> tuple[str, str]:
     if (bundle / "brief.md").is_file():
         est = sizing.estimate(bundle / "brief.md", cfg)
         estimate = f"{est.band} (score {est.score})"
+        # The sizer's budget estimate (#310), read raw: ``leaves.current_sizing`` would close
+        # an import cycle (above). A frozen bundle's brief no longer changes, so the stamp
+        # check it skips has nothing to catch here.
+        try:
+            verdict = json.loads((bundle / "sizing.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            verdict = None
+        if isinstance(verdict, dict) and "logic_kb_estimate" in verdict:
+            estimate += (f"; sizer ~{verdict.get('logic_kb_estimate')} KB / "
+                         f"~{verdict.get('logic_files_estimate')} file(s)"
+                         + (" OVER" if verdict.get("over_budget") is True else ""))
     signal = size_signal.read(bundle)
     if signal is None:
         return estimate, ""
@@ -776,8 +787,12 @@ def _size_column(bundle: Path, cfg: Config) -> tuple[str, str]:
         # must cost its own cell, never the whole index. Blank rather than clamped:
         # a clamp prints a number that reads as a measurement nobody made, and this
         # column's contract is that a blank outcome means "not measured".
+        # Production logic (#310) beside the total, when the record carries it — the unit
+        # the per-item budget and the Plan-side estimate are stated in.
+        logic = (f" (logic {_num('logic_bytes') / 1024:.0f} KB / "
+                 f"{_num('logic_files')} file(s))" if "logic_bytes" in signal else "")
         return estimate, (f"{_num('patch_bytes') / 1024:.0f} KB / "
-                          f"{_num('patch_files')} file(s) / {_num('rounds')} round(s)")
+                          f"{_num('patch_files')} file(s){logic} / {_num('rounds')} round(s)")
     except OverflowError:
         return estimate, ""
 

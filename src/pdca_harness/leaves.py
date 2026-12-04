@@ -58,7 +58,7 @@ from typing import NamedTuple
 from . import act as act_mod
 from . import cost as cost_mod
 from . import rubric as rubric_mod
-from . import scratch, sizing, split
+from . import scratch, size_budget, sizing, split
 from . import assemble
 from . import brief
 from . import families
@@ -2033,6 +2033,8 @@ def _sizer_prompt(d: Path, cfg: Config) -> str:
         "surface. `oversized` = two or more that could each ship alone.\n"
         "Propose seams; do NOT cut them — the split is authored in PLAN, by the human, "
         "before Do dispatches."
+        # The per-item budget, in Check's units (#310).
+        + size_budget.prompt_clause(cfg, rubric_mod._target_root(d, cfg))
     )
 
 
@@ -2161,6 +2163,8 @@ def _sizer_key(d: Path, cfg: Config, bp: Path) -> str:
         # that used to win was returned instead of running the one now promoted.
         tuple(tuple(sorted((k, repr(v)) for k, v in spec.items()))
               for spec in cfg.sizer_escalation),
+        # The budget the prompt states (#310): retuning it must earn a fresh estimate.
+        size_budget.budget(cfg),
     ]).encode("utf-8"))
     # The prose style is configuration too (INSTANCE DELTA, eduralph/pdca-harness#535 —
     # instance #235): wiring `style_file` onto the sizer, or editing the style's body,

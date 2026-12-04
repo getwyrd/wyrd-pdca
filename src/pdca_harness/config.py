@@ -495,6 +495,10 @@ class Config:
     # would change behaviour for every instance taking a `copier update` — the property
     # #342's update test asserts. An instance opts in.
     size_guard: str = "off"
+    # Plan-exit hold on the per-item size budget ([driver].size_budget_guard,
+    # getwyrd/wyrd-pdca#310): "off" (default) | "warn" | "hold". Acts on the sizer leaf's
+    # estimate against [driver.size_signal] logic_kb / logic_files (plan_policy).
+    size_budget_guard: str = "off"
     # Plan-exit reconciliation of brief-declared external dependencies
     # ([driver].dependency_guard, #333): "hold" (default) | "warn" | "off". Since #340
     # the same guard also EXECUTES the detect cmd of exactly the registered rows the
@@ -872,6 +876,7 @@ class Config:
         sizing = dict(driver_cfg.get("sizing", {}))
         size_signal = dict(driver_cfg.get("size_signal", {}))
         size_guard = str(driver_cfg.get("size_guard", "off"))
+        size_budget_guard = str(driver_cfg.get("size_budget_guard", "off"))
         dependency_guard = str(driver_cfg.get("dependency_guard", "hold"))
         # Do-exit dependency halt (#341) — STRICT boolean, like [leaves.sandbox]
         # network_access (PR #292): this setting lets a confirmed claim skip the
@@ -966,6 +971,7 @@ class Config:
             sizing=sizing,
             size_signal=size_signal,
             size_guard=size_guard,
+            size_budget_guard=size_budget_guard,
             dependency_guard=dependency_guard,
             dependency_halt=dependency_halt,
             families={k.strip().lower(): dict(v)

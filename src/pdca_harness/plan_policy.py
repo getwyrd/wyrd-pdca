@@ -51,16 +51,17 @@ from __future__ import annotations
 import sys
 from typing import NamedTuple
 
-from . import doctor, sizing, split
+from . import doctor, size_budget, sizing, split
 
 #: `[driver].size_guard` values. `hold` is NOT among them, deliberately — see
 #: :func:`size_reasons`.
 OFF, WARN, HOLD = "off", "warn", "hold"
 
-#: Reason codes that STOP the beat. Deterministic verdicts only — a heuristic never earns
-#: a block (see :func:`size_reasons`): set membership (#333) and a detect cmd's exit code
-#: (#340) qualify; the size estimate does not.
-_BLOCKING = frozenset({"unregistered-dependency", "failed-dependency"})
+#: Reason codes that STOP the beat. Deterministic verdicts: set membership (#333) and a
+#: detect cmd's exit code (#340). The structural size band never blocks (see
+#: :func:`size_reasons`). ``over-budget`` is the one heuristic here, opt-in, and cleared by
+#: a single brief line — :func:`budget_reasons` says why that is tolerable.
+_BLOCKING = frozenset({"unregistered-dependency", "failed-dependency", "over-budget"})
 
 
 class PolicyHold(Exception):
@@ -274,6 +275,49 @@ def dependency_reasons(d, cfg) -> list[HoldReason]:
     return reasons
 
 
+def budget_reasons(d, cfg, *, before_do: bool = True) -> list[HoldReason]:
+    """The per-item size budget at Plan exit (getwyrd/wyrd-pdca#310).
+
+    ``[driver].size_budget_guard``: ``off`` (default) | ``warn`` | ``hold``. Reads the
+    sizer leaf's estimate in the budget's own units (``size_budget``); the structural score
+    never holds here — its precision against the budget is 12–17% on this corpus, see the
+    module docstring. Before Do only: at BUILT the patch exists and Check's backstop
+    measures it.
+
+    The one exception to "only deterministic verdicts block" (:data:`_BLOCKING`), and why
+    it is tolerable: clearing it costs one brief line (``Size budget: accepted — <why>``)
+    or a split, both of which are the decision the hold exists to make deliberate. A slice
+    that is large on purpose stays possible; one that is large by accident is not.
+    """
+    mode = str(getattr(cfg, "size_budget_guard", OFF) or OFF).strip().lower()
+    if mode not in (OFF, WARN, HOLD):
+        # A heuristic's typo fails toward NOT blocking (unlike dependency_guard's).
+        print(f"plan-policy: [driver].size_budget_guard = {mode!r} is not one of "
+              f"{OFF!r}/{WARN!r}/{HOLD!r} — treating it as {WARN!r}", file=sys.stderr)
+        mode = WARN
+    if mode == OFF or not before_do or not size_budget.active(cfg):
+        return []
+    from . import leaves  # lazy: leaves imports half the package
+    if cfg.sizer.mode != "command":
+        return [HoldReason("over-budget-unchecked",
+                           f"size_budget_guard = {mode!r}, but [leaves.sizer] is a stub — "
+                           "nothing estimates the brief against the budget")]
+    why = size_budget.over(
+        leaves.run_sizer(d, cfg), cfg,
+        structural_oversized=sizing.estimate(d / "brief.md", cfg).band == sizing.OVERSIZED)
+    if not why:
+        return []
+    reason = size_budget.accepted(d / "brief.md")
+    if reason is not None:
+        return [HoldReason("over-budget-accepted",
+                           f"over the size budget ({why}); kept whole — {reason}")]
+    kb, files = size_budget.budget(cfg)
+    detail = (f"over the size budget ({kb} KB / {files} production files per item): {why}. "
+              "Split it (`pdca split`, seams in sizing.json) or keep it whole on purpose "
+              f"with `- **{size_budget.FIELD}:** accepted — <why>` in the brief")
+    return [HoldReason("over-budget" if mode == HOLD else "over-budget-warn", detail)]
+
+
 def blocking(reasons) -> list[HoldReason]:
     """The subset that should stop the beat. Advisory reasons are reported and passed."""
     return [r for r in reasons if r.code in _BLOCKING]
@@ -294,4 +338,5 @@ def evaluate(d, cfg, *, before_do: bool = True) -> list[HoldReason]:
     deps = list(dependency_reasons(d, cfg))
     if blocking(deps):
         return deps
-    return list(size_reasons(d, cfg, before_do=before_do)) + deps
+    return (list(budget_reasons(d, cfg, before_do=before_do))
+            + list(size_reasons(d, cfg, before_do=before_do)) + deps)
