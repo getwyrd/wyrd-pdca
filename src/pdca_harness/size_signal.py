@@ -57,6 +57,7 @@ authored in Plan, and late discovery routes there through sign-off answering
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from . import state, waves
@@ -72,7 +73,17 @@ DEFAULT_THRESHOLDS = {
     "patch_kb": 100,     # 62% recall / 71% precision
     "patch_files": 20,   # 38% recall / 86% precision
     "rounds": 2,         # 76% precision that a third round follows
+    # Mutation-gate rules (getwyrd/wyrd-pdca#305, upstream #645). Off by default: only an
+    # instance with a cargo-mutants style row has the evidence. `mutants_found` is a count
+    # of mutants the row generated for the bundle diff; `mutants_timeout = 1` makes a row
+    # that ran out its gate timeout an oversize reason too.
+    "mutants_found": 0,
+    "mutants_timeout": 0,
 }
+
+#: The gate row whose log the mutation rules read (``[driver.size_signal] mutants_row``).
+DEFAULT_MUTANTS_ROW = "C5-mutants"
+_FOUND_RE = re.compile(r"^Found (\d+) mutants? to test", re.MULTILINE)
 
 #: A threshold of 0 (or less) switches its rule OFF. Needed because the rounds rule ships
 #: disabled, and "0" is the natural way to say that in a TOML table an instance edits.
@@ -384,7 +395,37 @@ def _has_fail_verdict_cell(text: str) -> bool:
     return False
 
 
-def measure(d: Path) -> dict:
+def _mutants_row(cfg) -> str:
+    value = (getattr(cfg, "size_signal", None) or {}).get("mutants_row", DEFAULT_MUTANTS_ROW)
+    return value if isinstance(value, str) and value else DEFAULT_MUTANTS_ROW
+
+
+def _mutants(d: Path, row_id: str) -> dict:
+    """What the mutation row saw on this bundle's diff: ``mutants_found`` (from its log's
+    ``Found N mutants to test`` line) and ``mutants_timeout`` (the row ran out its gate
+    timeout). Empty when the row is absent, still pending (#302), or its log is unreadable —
+    "not measured", never "measured small". Never raises."""
+    try:
+        rec = json.loads((d / "check-gates.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    row = next((r for r in rec.get("rows", []) if r.get("rule_id") == row_id), None)
+    if row is None or row.get("result") in ("pending", "none"):
+        return {}
+    out: dict = {"mutants_timeout": (row.get("result") == "unverifiable"
+                                     and "timeout" in str(row.get("path_line", "")))}
+    log = row.get("log")
+    if log:
+        try:
+            m = _FOUND_RE.search((d / log).read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            m = None
+        if m:
+            out["mutants_found"] = int(m.group(1))
+    return out
+
+
+def measure(d: Path, cfg=None) -> dict:
     """What the bundle has actually produced so far. Never raises.
 
     ``patch_files`` is counted through ``waves.diff_files`` rather than by splitting the
@@ -419,6 +460,7 @@ def measure(d: Path) -> dict:
         # will want, and it is the boundary `rounds` is measured from.
         "replans": replans,
         "auto_iters": autoiterate.count(d),
+        **_mutants(d, _mutants_row(cfg)),
     }
 
 
@@ -428,7 +470,7 @@ def record(d: Path, cfg) -> dict:
     The file is the artifact #324 asks for, but the caller gets the value back regardless
     so a read-only bundle directory degrades to "no record" rather than "no backstop".
     """
-    signal = measure(d)
+    signal = measure(d, cfg)
     try:
         (d / SIGNAL_FILE).write_text(json.dumps(signal, indent=2) + "\n", encoding="utf-8")
     except OSError:
@@ -450,7 +492,7 @@ def current(d: Path, cfg=None) -> dict:
 
     Measuring is a stat and a diff parse, so the fallback is cheap and deterministic.
     """
-    return read(d) or measure(d)
+    return read(d) or measure(d, cfg)
 
 
 def read(d: Path) -> dict | None:
@@ -496,6 +538,12 @@ def oversize_reasons(signal: dict | None, cfg) -> list[str]:
     rounds = _int(signal, "rounds")
     if t["rounds"] > _DISABLED and rounds >= t["rounds"]:
         reasons.append(f"{rounds} round(s) already spent (threshold {t['rounds']})")
+    found = _int(signal, "mutants_found")
+    if t["mutants_found"] > _DISABLED and found >= t["mutants_found"]:
+        reasons.append(f"the mutation gate generated {found} mutants for the bundle diff "
+                       f"(threshold {t['mutants_found']})")
+    if t["mutants_timeout"] > _DISABLED and signal.get("mutants_timeout") is True:
+        reasons.append("the mutation gate ran out its timeout on the bundle diff")
     return reasons
 
 
