@@ -63,6 +63,17 @@ class LogicSize(unittest.TestCase):
         cfg = self._cfg(logic_kb=150, patch_kb=0)
         self.assertEqual(size_signal.oversize_reasons(size_signal.measure(self.d, cfg), cfg), [])
 
+    def test_file_rule_counts_production_files_only(self) -> None:
+        self._patch(*[_file(f"src/m{i}.rs", 1) for i in range(15)],
+                    *[_file(f"tests/t{i}.rs", 1) for i in range(30)])
+        cfg = self._cfg(logic_files=15, patch_files=0)
+        reasons = size_signal.oversize_reasons(size_signal.measure(self.d, cfg), cfg)
+        self.assertEqual(reasons, ["patch touches 15 production file(s), 30 test file(s) "
+                                   "(threshold 15 production files)"])
+        self._patch(*[_file(f"src/m{i}.rs", 1) for i in range(14)],
+                    *[_file(f"tests/t{i}.rs", 1) for i in range(40)])
+        self.assertEqual(size_signal.oversize_reasons(size_signal.measure(self.d, cfg), cfg), [])
+
     def test_deleted_test_file_counts_as_test(self) -> None:
         p = self._patch(_file("tests/old.rs", 20, deleted=True))
         self.assertEqual(size_signal.split_bytes(p, size_signal.DEFAULT_TEST_GLOBS)["test_files"], 1)

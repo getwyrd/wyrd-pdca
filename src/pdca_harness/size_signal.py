@@ -84,6 +84,8 @@ DEFAULT_THRESHOLDS = {
     # only the files that are not tests (`test_globs`). Off by default; an instance that
     # adopts it usually switches `patch_kb` off.
     "logic_kb": 0,
+    # …and the file-count rule on production files only, for the same reason.
+    "logic_files": 0,
 }
 
 #: Paths counted as tests, not production logic (``[driver.size_signal] test_globs``).
@@ -590,6 +592,12 @@ def oversize_reasons(signal: dict | None, cfg) -> list[str]:
             reasons.append(f"production logic is {logic_kb:.0f} KB, tests "
                            f"{_int(signal, 'test_bytes') / 1024:.0f} KB "
                            f"(threshold {t['logic_kb']} KB of logic)")
+    if t["logic_files"] > _DISABLED and "logic_files" in signal:
+        lf = _int(signal, "logic_files")
+        if lf >= t["logic_files"]:
+            reasons.append(f"patch touches {lf} production file(s), "
+                           f"{_int(signal, 'test_files')} test file(s) "
+                           f"(threshold {t['logic_files']} production files)")
     files = _int(signal, "patch_files")
     if t["patch_files"] > _DISABLED and files >= t["patch_files"]:
         reasons.append(f"patch touches {files} files (threshold {t['patch_files']})")
