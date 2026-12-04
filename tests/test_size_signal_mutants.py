@@ -84,6 +84,12 @@ class MutantsSignal(unittest.TestCase):
         self._gate(log_text=None)
         self.assertNotIn("mutants_found", size_signal.measure(self.d))
 
+    def test_other_json_shapes_are_not_measured(self) -> None:
+        for body in ["[]", '{"rows": 7}', '{"rows": [1]}']:
+            (self.d / "check-gates.json").write_text(body, encoding="utf-8")
+            with self.subTest(body=body):
+                self.assertNotIn("mutants_found", size_signal.measure(self.d))
+
     def test_mutants_row_is_configurable(self) -> None:
         self._gate(rule_id="mut")
         sig = size_signal.measure(self.d, self._cfg(mutants_row="mut"))

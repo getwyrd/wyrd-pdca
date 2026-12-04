@@ -23,7 +23,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import revalidate, signoff, size_signal, sizing, state
+from . import cost, revalidate, signoff, size_signal, sizing, state
 from .config import Config
 
 # Cross-platform advisory file lock (#299 review): ``fcntl`` is Unix-only, and cli.py
@@ -82,6 +82,9 @@ class ActEntry:
     # as "not measured", never as "measured small".
     size_estimate: str = ""  # e.g. "watch (score 5)" — from the brief, pre-Do text only
     size_outcome: str = ""   # e.g. "34 KB / 3 file(s) / 1 round(s)" — size-signal.json
+    # Cycle cost (getwyrd/wyrd-pdca#306): gate/leaf wall time summed over the bundle's
+    # rounds (`cost.bundle_cost`). None = not measured, never 0.
+    cost: dict | None = None
 
 
 def frozen_bundles(cfg: Config) -> list[Path]:
@@ -564,8 +567,14 @@ def patterns(entries: list[ActEntry]) -> dict[str, list[str]]:
 
 # ----------------------------------------------------------------------------
 def render_index(entries: list[ActEntry], pats: dict[str, list[str]],
-                 ledger: list[dict] | None = None, recs: list[dict] | None = None) -> str:
+                 ledger: list[dict] | None = None, recs: list[dict] | None = None,
+                 trend: list[str] | None = None,
+                 budgets: dict[str, float] | None = None) -> str:
     lines = [f"# Act bundle index — {len(entries)} frozen cycle(s)", ""]
+    # Cycle cost trend first (#306): a slowdown is a cross-cycle signal no single bundle
+    # shows, so it leads rather than trailing the per-bundle detail.
+    if trend:
+        lines += [*trend, ""]
     if not entries:
         # NOT an early return (#299 review): with the frontier default, an empty scoped
         # set is common ("everything reviewed") while the FULL history still carries the
@@ -585,6 +594,7 @@ def render_index(entries: list[ActEntry], pats: dict[str, list[str]],
             # re-derives it by hand is wrong long before anyone finds out (the 0.56
             # 67%→62% episode). A blank side means "not measured", never "small".
             f"- sizing: estimate {e.size_estimate or '—'} → outcome {e.size_outcome or '—'}",
+            cost.line(e.cost, budgets),
         ]
         # Only when present — a frozen gate result the current engine now contradicts
         # (esp. a frozen FAIL now PASS = stale artifact, or a frozen PASS now FAIL =
@@ -776,8 +786,10 @@ def _extract(summary: Path, bundle: Path, cfg: Config | None = None) -> ActEntry
     # ``cfg=None`` keeps direct callers (tests) working; the sizing column then stays
     # blank, which is the honest reading for "not computed".
     size_est, size_out = _size_column(bundle, cfg) if cfg is not None else ("", "")
+    spent = cost.bundle_cost(bundle)
     if not summary.exists():
-        return ActEntry(bundle=bundle, size_estimate=size_est, size_outcome=size_out)
+        return ActEntry(bundle=bundle, size_estimate=size_est, size_outcome=size_out,
+                        cost=spent)
     # The fingerprint is captured HERE, at extraction time (#299 review round 17):
     # the entry's hash must attest the content the review/scaffold actually read,
     # not whatever a concurrent redo leaves on disk by the time the frontier writes.
@@ -804,6 +816,7 @@ def _extract(summary: Path, bundle: Path, cfg: Config | None = None) -> ActEntry
         fingerprint=fingerprint,
         size_estimate=size_est,
         size_outcome=size_out,
+        cost=spent,
     )
 
 

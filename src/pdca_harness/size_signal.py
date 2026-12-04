@@ -409,7 +409,9 @@ def _mutants(d: Path, row_id: str) -> dict:
         rec = json.loads((d / "check-gates.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    row = next((r for r in rec.get("rows", []) if r.get("rule_id") == row_id), None)
+    rows = rec.get("rows", []) if isinstance(rec, dict) else []
+    row = next((r for r in (rows if isinstance(rows, list) else [])
+                if isinstance(r, dict) and r.get("rule_id") == row_id), None)
     if row is None or row.get("result") in ("pending", "none"):
         return {}
     out: dict = {"mutants_timeout": (row.get("result") == "unverifiable"

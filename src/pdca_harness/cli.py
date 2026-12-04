@@ -19,7 +19,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from . import (act, brief, cleanup, doctor, drift, drive_claim, driver, flow, gates, leaves,
+from . import (act, brief, cleanup, cost, doctor, drift, drive_claim, driver, flow, gates, leaves,
                manual_test, merged, publish, queue, record, registry, revalidate, revert,
                signoff, sizing, split, state, sweep, triage, waves, worktree)
 # `_parse_opt_in` is config's strict boolean (#132: anything unrecognized fails CLOSED,
@@ -1425,7 +1425,11 @@ def _act_index(cfg: Config, args: argparse.Namespace) -> int:
         print(f"act index: {len(entries)} unreviewed of {len(all_entries)} frozen "
               "cycle(s) (--all for the full index)", file=sys.stderr)
     print(act.render_index(entries, act.patterns(all_entries),
-                           act.load_ledger(cfg), act.recurrences(cfg, all_entries)))
+                           act.load_ledger(cfg), act.recurrences(cfg, all_entries),
+                           # The trend spans the FULL history (#306): a slowdown is only
+                           # visible against the months before the unreviewed ones.
+                           trend=cost.trend_lines([e.bundle for e in all_entries]),
+                           budgets=cost.budgets(cfg.gates_checks)))
     return 0
 
 

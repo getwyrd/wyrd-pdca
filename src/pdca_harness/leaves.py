@@ -53,6 +53,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from . import act as act_mod
+from . import cost as cost_mod
 from . import rubric as rubric_mod
 from . import scratch, sizing, split
 from . import assemble
@@ -4736,7 +4737,11 @@ def _act_prompt(cfg: Config, date: str, bundles: list[Path] | None = None) -> st
     act_mod.register_signals(cfg, entries, date)  # track recurring signals (#149)
     recs = act_mod.recurrences(cfg, entries)
     index_md = act_mod.render_index(entries, act_mod.patterns(entries),
-                                    act_mod.load_ledger(cfg), recs)
+                                    act_mod.load_ledger(cfg), recs,
+                                    # Over every frozen bundle, not just this review's
+                                    # snapshot: the trend needs the months before (#306).
+                                    trend=cost_mod.trend_lines(act_mod.frozen_bundles(cfg)),
+                                    budgets=cost_mod.budgets(cfg.gates_checks))
     return (
         "You are the Act leaf — cross-cycle process review. Below is the read-only "
         "index of frozen cycles and recurring signals. With the human, decide which "
