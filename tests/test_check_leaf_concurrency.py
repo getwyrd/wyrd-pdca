@@ -124,3 +124,38 @@ class Cancellation(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MemoryBudget(unittest.TestCase):
+    def _cfg(self, width: int, lanes: int = 2, reviewer: str = "16G", adv=("8G", "8G", "4G")):
+        from pdca_harness.config import LeafConfig
+        return mock.Mock(check_leaf_concurrency=width, lanes=lanes, leaf_memory_max="",
+                         reviewer=LeafConfig(mode="command", family="claude", memory_max=reviewer),
+                         advisory_leaves=[{"id": f"a{i}", "family": "claude", "memory_max": m}
+                                          for i, m in enumerate(adv)])
+
+    def test_bytes_of(self) -> None:
+        from pdca_harness import doctor
+        g = 1 << 30
+        self.assertEqual(doctor._bytes_of("16G", 64 * g), 16 * g)
+        self.assertEqual(doctor._bytes_of("512M", 64 * g), 512 << 20)
+        self.assertEqual(doctor._bytes_of("50%", 64 * g), 32 * g)
+        self.assertIsNone(doctor._bytes_of("off", 64 * g))
+        self.assertIsNone(doctor._bytes_of("", 64 * g))
+
+    def test_concurrent_caps_add_up_against_ram(self) -> None:
+        from pdca_harness import doctor
+        g = 1 << 30
+        self.assertEqual(doctor.check_leaf_budget(self._cfg(1), 64 * g)[0], doctor.OK)
+        status, detail = doctor.check_leaf_budget(self._cfg(0), 64 * g)
+        self.assertEqual(status, doctor.WARN)
+        self.assertIn("36G per lane x 2 lane(s) = 72G", detail)
+        self.assertEqual(doctor.check_leaf_budget(self._cfg(0), 128 * g)[0], doctor.OK)
+        # width 2 takes the two LARGEST caps: 16G + 8G = 24G per lane
+        self.assertIn("24G per lane", doctor.check_leaf_budget(self._cfg(2), 128 * g)[1])
+
+    def test_an_uncapped_concurrent_leaf_warns(self) -> None:
+        from pdca_harness import doctor
+        status, detail = doctor.check_leaf_budget(self._cfg(0, adv=("off",)), 128 << 30)
+        self.assertEqual(status, doctor.WARN)
+        self.assertIn("a0 has no memory cap", detail)
