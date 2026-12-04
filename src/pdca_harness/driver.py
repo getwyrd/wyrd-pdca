@@ -206,7 +206,7 @@ def run_issue(d: Path, cfg: Config) -> str:
     # deferring flow, nothing else will settle it, so do it here; the deferring flow
     # settles after its auto-iterate decision (`flow._auto_iterate_or_settle`).
     if (not cfg.defer_settled_rows and state.state(d) == state.AWAITING_SIGNOFF
-            and settle.pending_ids(d)):
+            and settle.needs_settle(d)):
         settle.settle(d, cfg)
     return state.state(d)
 

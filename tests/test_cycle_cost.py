@@ -132,5 +132,19 @@ class BundleCost(unittest.TestCase):
         self.assertEqual(e.cost["rounds"], 3)
 
 
+class RetrySpawns(unittest.TestCase):
+    def test_elapsed_is_summed_across_spawns(self) -> None:
+        import tempfile
+        from pdca_harness import cost
+        with tempfile.TemporaryDirectory() as t:
+            p = Path(t) / "check-review.memory.jsonl"
+            lines = [{"event": "spawn"}, {"elapsed": 300.0}, {"elapsed": 600.0},
+                     {"event": "spawn"}, {"elapsed": 30.0}, {"elapsed": 60.0}]
+            p.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+            self.assertEqual(cost._leaf_elapsed(p), 660.0)
+            p.write_text(json.dumps({"event": "spawn"}) + "\n", encoding="utf-8")
+            self.assertIsNone(cost._leaf_elapsed(p))
+
+
 if __name__ == "__main__":
     unittest.main()

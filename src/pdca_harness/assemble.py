@@ -417,6 +417,12 @@ def collect_needs_human(d: Path, cfg: Config) -> list[NeedsHumanItem]:
     # for it — the C6 guard must refuse accept. `no_verdict`: the next Check runs it, so
     # auto-iterate never parks it in the deferral ledger.
     items += [NeedsHumanItem(t, HUMAN, no_verdict=True) for t in _pending_items(gates_json)]
+    if (d / settle.MARKER).is_file():
+        # Pass B ran its rows but was interrupted before the re-review and assembly
+        # finished: the reviewer may not have seen the settled evidence. Refuse accept.
+        items.append(NeedsHumanItem(
+            "settled round INTERRUPTED before its re-review and SUMMARY finished — "
+            "`pdca run <id>` completes it", HUMAN, no_verdict=True))
     # A gating row that failed and then passed its one confirm re-run (#371) is recorded
     # `pass` + `flaky`: it counts as the pass it recorded, but the red sample is not
     # dropped — the human acknowledges it. HUMAN whatever its element, because a rebuild

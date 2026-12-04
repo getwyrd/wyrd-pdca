@@ -58,21 +58,28 @@ def _secs(value) -> float | None:
 
 
 def _leaf_elapsed(path: Path) -> float | None:
-    """The last ``elapsed`` sample of a leaf's memory telemetry (≈ its wall time, to the
-    sampling interval)."""
-    last = None
+    """A leaf's wall time from its memory telemetry, to the sampling interval: the last
+    ``elapsed`` sample of EACH spawn, summed. A retry appends a fresh ``{"event": "spawn"}``
+    record and restarts ``elapsed`` at 0, so the last sample alone would drop every failed
+    attempt — and retry-heavy cycles are exactly the slow ones."""
+    total, last, seen = 0.0, None, False
     try:
         with path.open(encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 try:
-                    v = _secs(json.loads(line).get("elapsed"))
+                    rec = json.loads(line)
+                    if rec.get("event") == "spawn":
+                        total += last or 0.0
+                        last = None
+                        continue
+                    v = _secs(rec.get("elapsed"))
                 except (ValueError, AttributeError):
                     continue
                 if v is not None:
-                    last = v
+                    last, seen = v, True
     except OSError:
         return None
-    return last
+    return total + (last or 0.0) if seen else None
 
 
 def round_month(round_dir: Path) -> str:

@@ -189,6 +189,57 @@ class Settle(_Base):
         self._run("false").assert_called_once()
 
 
+class Resume(_Base):
+    """An interruption between Pass B's gates and its re-review/assembly (PR #308 review)."""
+
+    def _interrupted(self, cmd: str) -> tuple[Config, Path]:
+        cfg = _cfg(self.tmp, [_row("slow", cmd, rounds="settled")])
+        cfg.defer_settled_rows = True
+        d = self._bundle(cfg)
+        with contextlib.redirect_stderr(io.StringIO()):
+            gates.run_gates(d, cfg)
+        with mock.patch("pdca_harness.leaves.run_review", side_effect=KeyboardInterrupt), \
+             mock.patch("pdca_harness.driver._size_backstop"), \
+             contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(KeyboardInterrupt):
+                settle.settle(d, cfg)
+        return cfg, d
+
+    def test_marker_survives_and_blocks_accept(self) -> None:
+        cfg, d = self._interrupted("false")
+        self.assertEqual(settle.pending_ids(d), frozenset())
+        self.assertTrue(settle.needs_settle(d))
+        items = [it for it in assemble.collect_needs_human(d, cfg) if "INTERRUPTED" in it.text]
+        self.assertEqual(len(items), 1)
+        self.assertTrue(items[0].no_verdict)
+
+    def test_resume_reviews_and_assembles_without_rerunning_gates(self) -> None:
+        cfg, d = self._interrupted(f"touch {self.marker}; false")
+        self.marker.unlink()
+        with mock.patch("pdca_harness.leaves.run_review") as review, \
+             mock.patch("pdca_harness.assemble.assemble_summary") as asm, \
+             mock.patch("pdca_harness.driver._size_backstop"), \
+             contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(settle.settle(d, cfg))
+        self.assertFalse(self.marker.exists(), "the paid gate must not run again")
+        review.assert_called_once()
+        asm.assert_called_once()
+        self.assertFalse(settle.needs_settle(d))
+
+    def test_resume_skips_a_review_that_already_read_the_settled_record(self) -> None:
+        cfg, d = self._interrupted("false")
+        import os, time
+        (d / "check-review.md").write_text("review", encoding="utf-8")
+        later = time.time() + 5
+        os.utime(d / "check-review.md", (later, later))
+        with mock.patch("pdca_harness.leaves.run_review") as review, \
+             mock.patch("pdca_harness.assemble.assemble_summary"), \
+             mock.patch("pdca_harness.driver._size_backstop"), \
+             contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            settle.settle(d, cfg)
+        review.assert_not_called()
+
+
 class FlowDecision(unittest.TestCase):
     def _decide(self, decisions: list[bool], settled: bool) -> tuple[bool, int, int]:
         with mock.patch.object(flow, "_maybe_auto_iterate", side_effect=decisions) as mai, \
@@ -213,7 +264,7 @@ class RunIssueSafetyNet(unittest.TestCase):
     def _run(self, defer: bool) -> int:
         cfg = mock.Mock(defer_settled_rows=defer)
         with mock.patch.object(driver.state, "state", return_value=state.AWAITING_SIGNOFF), \
-             mock.patch.object(driver.settle, "pending_ids", return_value=frozenset({"x"})), \
+             mock.patch.object(driver.settle, "needs_settle", return_value=True), \
              mock.patch.object(driver.settle, "settle") as st:
             driver.run_issue(Path("x"), cfg)
         return st.call_count
