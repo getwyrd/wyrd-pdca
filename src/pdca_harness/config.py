@@ -346,6 +346,11 @@ class Config:
     # halts. It never auto-accepts. OFF by default. ``[driver].auto_iterate``;
     # ``PDCA_AUTO_ITERATE`` / ``--auto-iterate`` override.
     auto_iterate: bool = False
+    # Runtime only, never read from pdca.toml (#302): when set, Check's first pass records a
+    # ``rounds = "settled"`` gate row as pending instead of running it, and the flow runs it
+    # once the bundle is about to stop for the human (:mod:`settle`). ``pdca flow`` sets it
+    # iff auto-iterate is on — the only path that rebuilds without a human.
+    defer_settled_rows: bool = False
     # The per-bundle cap on those automatic rounds; on exhaustion the bundle halts at
     # AWAITING_SIGNOFF for the human. Clamped below ``max_passes``
     # (``max_auto_iters = min(max_auto_iters, max(1, max_passes - 1))``, ``config.py:686``)

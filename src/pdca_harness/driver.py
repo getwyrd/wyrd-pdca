@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 from . import (assemble, autoiterate, brief, dependency_halt, gates, leaves, plan_policy,
-               signoff, size_signal, state)
+               settle, signoff, size_signal, state)
 from .config import Config
 
 
@@ -200,6 +200,13 @@ def run_issue(d: Path, cfg: Config) -> str:
             # The bundle stays in-flight in a NON-halted state, so the loop must exit here
             # or spin forever: nothing about a hold changes the state it is held in.
             break
+    # A settled gate row still pending at the hand-over (#302): Pass B never ran — a flow
+    # died between the passes, or a deferring flow left it for a `pdca run`. Outside a
+    # deferring flow, nothing else will settle it, so do it here; the deferring flow
+    # settles after its auto-iterate decision (`flow._auto_iterate_or_settle`).
+    if (not cfg.defer_settled_rows and state.state(d) == state.AWAITING_SIGNOFF
+            and settle.pending_ids(d)):
+        settle.settle(d, cfg)
     return state.state(d)
 
 

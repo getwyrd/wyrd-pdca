@@ -653,6 +653,9 @@ def _flow_claimed(cfg: Config, args: argparse.Namespace, claims: drive_claim.Run
         cfg.override_max_passes(args.max_passes)   # issue #260; re-clamps auto budget (#132)
     if getattr(args, "auto_iterate", False):
         cfg.auto_iterate = True                    # issue #264 (flag only opts IN)
+    # Two-pass Check (#302): only a flow that may auto-iterate defers settled rows; every
+    # other path (`pdca run`, a flow with auto-iterate off) runs them in the first pass.
+    cfg.defer_settled_rows = cfg.auto_iterate
     ids = list(args.issue_ids)
 
     # Claim every NAMED id before anything below can touch the disk — the --from-briefs

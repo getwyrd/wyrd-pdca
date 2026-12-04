@@ -15,7 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
-from . import brief, doctor, size_signal, state
+from . import brief, doctor, settle, size_signal, state
 from .config import Config
 from .gates import canonical_elements
 
@@ -412,6 +412,11 @@ def collect_needs_human(d: Path, cfg: Config) -> list[NeedsHumanItem]:
     # auto-iterate round. It is no verdict either, so it is not deferred (#409): every Check
     # runs the gates again, and the next §6 carries it exactly while it still cannot run.
     items += [NeedsHumanItem(t, HUMAN, no_verdict=True) for t in _unverifiable_items(gates_json)]
+    # A settled row Pass A deferred (#302). In the normal flow Pass B runs it and this list
+    # is empty by the time anyone reads §6; one still here never ran, so nothing vouches
+    # for it — the C6 guard must refuse accept. `no_verdict`: the next Check runs it, so
+    # auto-iterate never parks it in the deferral ledger.
+    items += [NeedsHumanItem(t, HUMAN, no_verdict=True) for t in _pending_items(gates_json)]
     # A gating row that failed and then passed its one confirm re-run (#371) is recorded
     # `pass` + `flaky`: it counts as the pass it recorded, but the red sample is not
     # dropped — the human acknowledges it. HUMAN whatever its element, because a rebuild
@@ -633,6 +638,16 @@ def _gate_lines(gates: dict, *, prefix: str) -> str:
             ev = r["path_line"] or r["oracle"]
             lines.append(f"- {r['check']}: {r['result']} — {ev}")
     return "\n".join(lines)
+
+
+def _pending_items(gates: dict) -> list[str]:
+    """Settled gate rows still pending (#302) → §6 items: the row never ran on this patch."""
+    return [
+        f"{r['check']} NEVER RAN — deferred to the settled round, which did not run on "
+        f"this patch; `pdca run <id>` runs it"
+        for r in gates.get("rows", [])
+        if r.get("result") == settle.PENDING
+    ]
 
 
 def _unverifiable_items(gates: dict) -> list[str]:
