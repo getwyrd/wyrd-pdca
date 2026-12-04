@@ -57,6 +57,7 @@ authored in Plan, and late discovery routes there through sign-off answering
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from . import state, waves
@@ -72,7 +73,31 @@ DEFAULT_THRESHOLDS = {
     "patch_kb": 100,     # 62% recall / 71% precision
     "patch_files": 20,   # 38% recall / 86% precision
     "rounds": 2,         # 76% precision that a third round follows
+    # Mutation-gate rules (getwyrd/wyrd-pdca#305, upstream #645). Off by default: only an
+    # instance with a cargo-mutants style row has the evidence. `mutants_found` is a count
+    # of mutants the row generated for the bundle diff; `mutants_timeout = 1` makes a row
+    # that ran out its gate timeout an oversize reason too.
+    "mutants_found": 0,
+    "mutants_timeout": 0,
+    # Production-logic size (getwyrd/wyrd-pdca#275, upstream #719): `patch_kb` counts tests
+    # too, so a coherent change with a thorough test file read as oversized. `logic_kb` sizes
+    # only the files that are not tests (`test_globs`). Off by default; an instance that
+    # adopts it usually switches `patch_kb` off.
+    "logic_kb": 0,
+    # …and the file-count rule on production files only, for the same reason.
+    "logic_files": 0,
 }
+
+#: Paths counted as tests, not production logic (``[driver.size_signal] test_globs``).
+#: fnmatch patterns over the repo-relative path; ``*`` crosses ``/``. Inline
+#: ``#[cfg(test)] mod tests`` blocks in a source file still count as logic, so the logic
+#: number is an upper bound.
+DEFAULT_TEST_GLOBS = ("tests/*", "*/tests/*", "*_test.rs", "*/tests.rs", "test_*.py",
+                      "*/test_*.py")
+
+#: The gate row whose log the mutation rules read (``[driver.size_signal] mutants_row``).
+DEFAULT_MUTANTS_ROW = "C5-mutants"
+_FOUND_RE = re.compile(r"^Found (\d+) mutants? to test", re.MULTILINE)
 
 #: A threshold of 0 (or less) switches its rule OFF. Needed because the rounds rule ships
 #: disabled, and "0" is the natural way to say that in a TOML table an instance edits.
@@ -384,7 +409,76 @@ def _has_fail_verdict_cell(text: str) -> bool:
     return False
 
 
-def measure(d: Path) -> dict:
+def _test_globs(cfg) -> tuple[str, ...]:
+    value = (getattr(cfg, "size_signal", None) or {}).get("test_globs")
+    if isinstance(value, (list, tuple)) and all(isinstance(g, str) for g in value):
+        return tuple(value)
+    return DEFAULT_TEST_GLOBS
+
+
+def split_bytes(patch: Path, test_globs: tuple[str, ...]) -> dict:
+    """``patch.diff`` bytes and files split into production logic and tests, by the
+    ``diff --git`` header's new-side path (old side for a deletion). Never raises; an
+    unreadable diff is ``{}`` ("not measured")."""
+    from fnmatch import fnmatch
+    try:
+        data = patch.read_bytes() if patch.is_file() else b""
+    except OSError:
+        return {}
+    out = {"logic_bytes": 0, "test_bytes": 0, "logic_files": 0, "test_files": 0}
+    path, size = None, 0
+
+    def flush() -> None:
+        if path is None:
+            return
+        kind = "test" if any(fnmatch(path, g) for g in test_globs) else "logic"
+        out[f"{kind}_bytes"] += size
+        out[f"{kind}_files"] += 1
+
+    for line in data.split(b"\n"):
+        if line.startswith(b"diff --git "):
+            flush()
+            m = waves._DIFF_GIT_RE.match(line.decode("utf-8", errors="replace"))
+            old, new = (m.group(1).strip(), m.group(2).strip()) if m else ("", "")
+            path, size = (new if new and new != "/dev/null" else old) or "?", 0
+        size += len(line) + 1
+    flush()
+    return out
+
+
+def _mutants_row(cfg) -> str:
+    value = (getattr(cfg, "size_signal", None) or {}).get("mutants_row", DEFAULT_MUTANTS_ROW)
+    return value if isinstance(value, str) and value else DEFAULT_MUTANTS_ROW
+
+
+def _mutants(d: Path, row_id: str) -> dict:
+    """What the mutation row saw on this bundle's diff: ``mutants_found`` (from its log's
+    ``Found N mutants to test`` line) and ``mutants_timeout`` (the row ran out its gate
+    timeout). Empty when the row is absent, still pending (#302), or its log is unreadable —
+    "not measured", never "measured small". Never raises."""
+    try:
+        rec = json.loads((d / "check-gates.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    rows = rec.get("rows", []) if isinstance(rec, dict) else []
+    row = next((r for r in (rows if isinstance(rows, list) else [])
+                if isinstance(r, dict) and r.get("rule_id") == row_id), None)
+    if row is None or row.get("result") in ("pending", "none"):
+        return {}
+    out: dict = {"mutants_timeout": (row.get("result") == "unverifiable"
+                                     and "timeout" in str(row.get("path_line", "")))}
+    log = row.get("log")
+    if log:
+        try:
+            m = _FOUND_RE.search((d / log).read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            m = None
+        if m:
+            out["mutants_found"] = int(m.group(1))
+    return out
+
+
+def measure(d: Path, cfg=None) -> dict:
     """What the bundle has actually produced so far. Never raises.
 
     ``patch_files`` is counted through ``waves.diff_files`` rather than by splitting the
@@ -419,6 +513,8 @@ def measure(d: Path) -> dict:
         # will want, and it is the boundary `rounds` is measured from.
         "replans": replans,
         "auto_iters": autoiterate.count(d),
+        **split_bytes(patch, _test_globs(cfg)),
+        **_mutants(d, _mutants_row(cfg)),
     }
 
 
@@ -428,7 +524,7 @@ def record(d: Path, cfg) -> dict:
     The file is the artifact #324 asks for, but the caller gets the value back regardless
     so a read-only bundle directory degrades to "no record" rather than "no backstop".
     """
-    signal = measure(d)
+    signal = measure(d, cfg)
     try:
         (d / SIGNAL_FILE).write_text(json.dumps(signal, indent=2) + "\n", encoding="utf-8")
     except OSError:
@@ -450,7 +546,7 @@ def current(d: Path, cfg=None) -> dict:
 
     Measuring is a stat and a diff parse, so the fallback is cheap and deterministic.
     """
-    return read(d) or measure(d)
+    return read(d) or measure(d, cfg)
 
 
 def read(d: Path) -> dict | None:
@@ -490,12 +586,30 @@ def oversize_reasons(signal: dict | None, cfg) -> list[str]:
     kb = _int(signal, "patch_bytes") / 1024
     if t["patch_kb"] > _DISABLED and kb >= t["patch_kb"]:
         reasons.append(f"patch is {kb:.0f} KB (threshold {t['patch_kb']} KB)")
+    if t["logic_kb"] > _DISABLED and "logic_bytes" in signal:
+        logic_kb = _int(signal, "logic_bytes") / 1024
+        if logic_kb >= t["logic_kb"]:
+            reasons.append(f"production logic is {logic_kb:.0f} KB, tests "
+                           f"{_int(signal, 'test_bytes') / 1024:.0f} KB "
+                           f"(threshold {t['logic_kb']} KB of logic)")
+    if t["logic_files"] > _DISABLED and "logic_files" in signal:
+        lf = _int(signal, "logic_files")
+        if lf >= t["logic_files"]:
+            reasons.append(f"patch touches {lf} production file(s), "
+                           f"{_int(signal, 'test_files')} test file(s) "
+                           f"(threshold {t['logic_files']} production files)")
     files = _int(signal, "patch_files")
     if t["patch_files"] > _DISABLED and files >= t["patch_files"]:
         reasons.append(f"patch touches {files} files (threshold {t['patch_files']})")
     rounds = _int(signal, "rounds")
     if t["rounds"] > _DISABLED and rounds >= t["rounds"]:
         reasons.append(f"{rounds} round(s) already spent (threshold {t['rounds']})")
+    found = _int(signal, "mutants_found")
+    if t["mutants_found"] > _DISABLED and found >= t["mutants_found"]:
+        reasons.append(f"the mutation gate generated {found} mutants for the bundle diff "
+                       f"(threshold {t['mutants_found']})")
+    if t["mutants_timeout"] > _DISABLED and signal.get("mutants_timeout") is True:
+        reasons.append("the mutation gate ran out its timeout on the bundle diff")
     return reasons
 
 

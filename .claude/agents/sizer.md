@@ -50,6 +50,21 @@ imply the slice should be built first.)
 - `watch` — arguably two, or one outcome with a large uncertain surface.
 - `oversized` — two or more that could each ship alone.
 
+## The size budget (when the prompt states one — getwyrd/wyrd-pdca#310)
+
+The project caps one item at a fixed amount of **production** logic (KB of diff and
+number of files; tests, fixtures and test-only crates excluded). Check measures the final
+patch against it; you are asked **before Do**, so a slice that would blow it is split
+instead of built. Estimate what the brief, built as written, adds or changes in production
+code — open the files it names in the target checkout, because the cost of touching a
+6,000-line module is not the brief's word count. Report `logic_kb_estimate`,
+`logic_files_estimate`, `over_budget` and a one-line `budget_basis`. When `over_budget` is
+true, `proposed_seams` must cut the brief into pieces that each fit.
+
+An over-budget verdict **holds the bundle at Plan exit** until the human splits it or keeps
+it whole with a stated reason. Estimate honestly in both directions: an inflated estimate
+costs a human a needless decision, a deflated one costs a 40-minute Do round per attempt.
+
 Your verdict can only ever **raise** the driver's band, never lower it: a brief that
 structure scored calm and you find decomposable is exactly the case you exist for, but
 structure's evidence is never discarded on your say-so. Answer `low` confidence honestly. Where the instance has configured

@@ -76,7 +76,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import brief, lane, progress, scratch, state, worktree
+from . import brief, lane, progress, scratch, settle, state, worktree
 from .config import Config
 
 # A gate that cannot RUN its mechanical check (vs. running and failing) declares so:
@@ -194,8 +194,23 @@ def run_gates(d: Path, cfg: Config) -> dict:
     reconstructable from bundle files alone (the state-is-files doctrine). One file per
     rule id, overwritten per Check run."""
     rows = _run_checks(cfg, cwd=cfg.root, bundle=d, scopes=("repo", "bundle"),
-                       log_dir=d / GATE_LOGS_DIR, confirm=True)
+                       log_dir=d / GATE_LOGS_DIR, confirm=True,
+                       defer_settled=cfg.defer_settled_rows)
     return _finalize(rows, name=d.name, write_to=d)
+
+
+def run_settled(d: Path, cfg: Config, ids: frozenset[str]) -> dict:
+    """Pass B of a two-pass Check (#302, :mod:`settle`): run ONLY the rows named in ``ids``
+    (the bundle's pending settled rows) and splice their results into the bundle's
+    existing ``check-gates.json`` in place of the pending rows. Pass A's logs are kept —
+    ``gate-logs/`` gains these rows' files, it is not cleared."""
+    rows = _run_checks(cfg, cwd=cfg.root, bundle=d, scopes=("repo", "bundle"),
+                       log_dir=d / GATE_LOGS_DIR, confirm=True, only_ids=ids)
+    fresh = {r.get("rule_id"): r for r in rows if r.get("rule_id") in ids}
+    rec = json.loads((d / "check-gates.json").read_text(encoding="utf-8"))
+    merged = [fresh.get(r.get("rule_id"), r) if r.get("result") == settle.PENDING else r
+              for r in rec.get("rows", [])]
+    return _finalize(merged, name=d.name, write_to=d)
 
 
 def _close_matrix_rows() -> list[dict]:
@@ -340,7 +355,12 @@ def _applies(chk: dict, scopes: tuple[str, ...], labels: frozenset[str] | None) 
 
 def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[str, ...],
                 worktree_override: Path | None = None,
-                log_dir: Path | None = None, confirm: bool = False) -> list[dict]:
+                log_dir: Path | None = None, confirm: bool = False,
+                defer_settled: bool = False,
+                only_ids: frozenset[str] | None = None) -> list[dict]:
+    # ``defer_settled`` (#302): Pass A of a two-pass Check — a ``rounds = "settled"`` row is
+    # recorded PENDING instead of run (:mod:`settle`). ``only_ids``: Pass B — run just these
+    # rows, and keep the logs Pass A wrote.
     # ``confirm`` (issue #371): re-run a failed gating row once before recording it. Only
     # the Check matrix passes it (:func:`run_gates` / :func:`run_gates_dry`); the
     # working-tree and integration re-gates keep one run per row, so a red there blocks
@@ -389,15 +409,25 @@ def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[st
         # config leaves no stale log masquerading as current evidence. A non-directory
         # squatting on the path survives this (ignore_errors) and is surfaced per row as
         # ``log_error`` by _write_gate_log — visibly, never silently (#370 iteration 2).
-        shutil.rmtree(log_dir, ignore_errors=True)
+        if only_ids is None:
+            shutil.rmtree(log_dir, ignore_errors=True)
     configured: list[dict] = []
     try:
         for chk in cfg.gates_checks:
+            if only_ids is not None and chk.get("id", "") not in only_ids:
+                continue
             if not _applies(chk, scopes, labels):
                 if chk.get("scope", "repo") in scopes and chk.get("target") and labels is not None:
                     print(f"  · gate {chk.get('id', '')} skipped "
                           f"(target={chk.get('target')}, bundle labels {set(labels)})",
                           file=sys.stderr, flush=True)
+                continue
+            if defer_settled and bundle is not None and settle.is_settled(chk):
+                configured.append(_row(
+                    f"{chk.get('tier', '?')} {chk.get('label', chk.get('id', ''))}",
+                    settle.PENDING, oracle=chk.get("cmd", "") or chk.get("subcmd", ""),
+                    rule_id=chk.get("id", ""), path_line=settle.PENDING_REASON,
+                    gating=bool(chk.get("gating", True)), element=chk.get("tier", "")))
                 continue
             configured.append(_run_one(chk, cfg=cfg, cwd=cwd, bundle=bundle,
                                        runner=cfg.gates_runner,
@@ -421,7 +451,7 @@ def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[st
         # No patched tree (isolation off / target not a git checkout) ⇒ an UNVERIFIABLE
         # row (→ SUMMARY §6 NEEDS-HUMAN), never a run against the wrong tree — a green
         # over unpatched content is the exact lie this feature closes (#296 doctrine).
-        if bundle is not None:
+        if bundle is not None and only_ids is None:
             for chk in cfg.host_ci_checks:
                 if wt is None:
                     configured.append(_row(
@@ -933,8 +963,8 @@ def _merged_env(extra: dict | None) -> dict | None:
 
 # ----------------------------------------------------------------------------
 def _finalize(rows: list[dict], *, name: str, write_to: Path | None) -> dict:
-    # Only a hard `fail` gates. `unverifiable` (#46) and `deferred` (#401) are verdicts the
-    # gate did NOT reach — neither a green nor a gating red — so neither counts toward
+    # Only a hard `fail` gates. `unverifiable` (#46), `deferred` (#401) and `pending`
+    # (#302, a settled row Pass A did not run) are verdicts the gate did NOT reach — neither a green nor a gating red — so neither counts toward
     # `overall`; each has its own downstream route (§6 NEEDS-HUMAN / the later re-gate).
     gating_fail = any(r["gating"] and r["result"] == "fail" for r in rows)
     result = {"issue_dir": name, "overall": "fail" if gating_fail else "pass", "rows": rows}

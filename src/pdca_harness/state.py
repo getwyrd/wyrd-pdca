@@ -122,6 +122,9 @@ DOWNSTREAM_OF_BRIEF = [
     "check-gates.md",
     "check-review.md",
     "SUMMARY.md",
+    # An interrupted settled round's marker (getwyrd/wyrd-pdca#302): it belongs to the
+    # attempt whose gates it settled, never to the rebuild.
+    "settle-pending.json",
     # The rubric snapshot (#314): a Do/Check-era artifact, so an iterate archives it and
     # the rebuild takes a fresh one — a rubric that changed between attempts SHOULD apply
     # to the next.

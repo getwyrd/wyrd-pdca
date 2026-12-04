@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 from . import (assemble, autoiterate, brief, dependency_halt, gates, leaves, plan_policy,
-               signoff, size_signal, state)
+               settle, signoff, size_signal, state)
 from .config import Config
 
 
@@ -108,11 +108,12 @@ def advance(d: Path, cfg: Config) -> None:
             # read the same numbers the decision was made on. Advisory only: it raises a
             # §6 HUMAN item, and the human decides whether to split.
             _size_backstop(d, cfg)
-            _say(f"→ {d.name}: Check — advisory reviewer{_headless_note(cfg.reviewer)}…")
-            leaves.run_review(d, cfg)  # leaf 2 — reviewer (advisory)
-            if cfg.advisory_leaves:  # optional extra advisory reviewers (issue #64)
-                _say(f"→ {d.name}: Check — advisory reviewers ({len(cfg.advisory_leaves)})…")
-                leaves.run_advisory_leaves(d, cfg)
+            _say(f"→ {d.name}: Check — advisory reviewer{_headless_note(cfg.reviewer)}"
+                 + (f" + advisory reviewers ({len(cfg.advisory_leaves)})"
+                    if cfg.advisory_leaves else "") + "…")
+            # Leaf 2 — the reviewer — and the optional advisory reviewers (#64): one after
+            # another, or concurrently under [driver].check_leaf_concurrency (#309).
+            leaves.run_check_leaves(d, cfg)
     elif s == state.CHECKED:
         # Trap-door recovery (#369): `check-gates.json` IS the CHECKED marker
         # (state.state), but the BUILT branch above runs gates → reviewer → advisory
@@ -200,6 +201,13 @@ def run_issue(d: Path, cfg: Config) -> str:
             # The bundle stays in-flight in a NON-halted state, so the loop must exit here
             # or spin forever: nothing about a hold changes the state it is held in.
             break
+    # A settled gate row still pending at the hand-over (#302): Pass B never ran — a flow
+    # died between the passes, or a deferring flow left it for a `pdca run`. Outside a
+    # deferring flow, nothing else will settle it, so do it here; the deferring flow
+    # settles after its auto-iterate decision (`flow._auto_iterate_or_settle`).
+    if (not cfg.defer_settled_rows and state.state(d) == state.AWAITING_SIGNOFF
+            and settle.needs_settle(d)):
+        settle.settle(d, cfg)
     return state.state(d)
 
 

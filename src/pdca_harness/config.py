@@ -346,6 +346,11 @@ class Config:
     # halts. It never auto-accepts. OFF by default. ``[driver].auto_iterate``;
     # ``PDCA_AUTO_ITERATE`` / ``--auto-iterate`` override.
     auto_iterate: bool = False
+    # Runtime only, never read from pdca.toml (#302): when set, Check's first pass records a
+    # ``rounds = "settled"`` gate row as pending instead of running it, and the flow runs it
+    # once the bundle is about to stop for the human (:mod:`settle`). ``pdca flow`` sets it
+    # iff auto-iterate is on — the only path that rebuilds without a human.
+    defer_settled_rows: bool = False
     # The per-bundle cap on those automatic rounds; on exhaustion the bundle halts at
     # AWAITING_SIGNOFF for the human. Clamped below ``max_passes``
     # (``max_auto_iters = min(max_auto_iters, max(1, max_passes - 1))``, ``config.py:686``)
@@ -365,6 +370,11 @@ class Config:
     # ``test_an_adopted_wave_only_gets_what_is_left_of_the_run_budget``). A run that adopts
     # nothing cannot reach the pool at all, so the clamp holds there exactly as before.
     max_auto_iters: int = 3
+    # Check leaves run at once (getwyrd/wyrd-pdca#309): the reviewer and every applicable
+    # advisory leaf are independent, so a round can pay the slowest instead of the sum.
+    # 1 = one after another (default, today's behaviour); 0 = all at once; N = at most N.
+    # Memory: concurrent leaves' caps ADD UP — lanes x sum(leaf caps) must fit the host.
+    check_leaf_concurrency: int = 1
     # Worktree isolation (issue #94): run a cycle's Do/Check in a dedicated git worktree
     # off the target's base, so the host's primary checkout is never mutated in place.
     # On by default; ``[driver].worktree = false`` disables (then Do/Check edit the
@@ -485,6 +495,10 @@ class Config:
     # would change behaviour for every instance taking a `copier update` — the property
     # #342's update test asserts. An instance opts in.
     size_guard: str = "off"
+    # Plan-exit hold on the per-item size budget ([driver].size_budget_guard,
+    # getwyrd/wyrd-pdca#310): "off" (default) | "warn" | "hold". Acts on the sizer leaf's
+    # estimate against [driver.size_signal] logic_kb / logic_files (plan_policy).
+    size_budget_guard: str = "off"
     # Plan-exit reconciliation of brief-declared external dependencies
     # ([driver].dependency_guard, #333): "hold" (default) | "warn" | "off". Since #340
     # the same guard also EXECUTES the detect cmd of exactly the registered rows the
@@ -783,6 +797,17 @@ class Config:
         # clamp reaches 0 at max_passes = 1: with one allowed pass there is no next pass to
         # rebuild in, so the only budget below it is none at all (#132).
         max_auto_iters = max(1, int(driver_cfg.get("max_auto_iters", 3)))
+        try:
+            check_leaf_concurrency = int(driver_cfg.get("check_leaf_concurrency", 1))
+            if check_leaf_concurrency < 0:
+                raise ValueError(check_leaf_concurrency)
+        except (TypeError, ValueError):
+            # Fail safe toward the sequential path: a typo must never fan out leaves
+            # whose memory caps the operator did not budget for.
+            print(f"config: [driver].check_leaf_concurrency = "
+                  f"{driver_cfg.get('check_leaf_concurrency')!r} is not a non-negative "
+                  "integer; running Check leaves one at a time", file=sys.stderr)
+            check_leaf_concurrency = 1
         if os.environ.get("PDCA_MAX_AUTO_ITERS"):
             max_auto_iters = max(1, int(os.environ["PDCA_MAX_AUTO_ITERS"]))
         max_auto_iters = min(max_auto_iters, max(0, max_passes - 1))
@@ -851,6 +876,7 @@ class Config:
         sizing = dict(driver_cfg.get("sizing", {}))
         size_signal = dict(driver_cfg.get("size_signal", {}))
         size_guard = str(driver_cfg.get("size_guard", "off"))
+        size_budget_guard = str(driver_cfg.get("size_budget_guard", "off"))
         dependency_guard = str(driver_cfg.get("dependency_guard", "hold"))
         # Do-exit dependency halt (#341) — STRICT boolean, like [leaves.sandbox]
         # network_access (PR #292): this setting lets a confirmed claim skip the
@@ -926,6 +952,7 @@ class Config:
             lanes=lanes,
             max_passes=max_passes,
             auto_iterate=auto_iterate,
+            check_leaf_concurrency=check_leaf_concurrency,
             max_auto_iters=max_auto_iters,
             worktree=worktree,
             overflow=overflow,
@@ -944,6 +971,7 @@ class Config:
             sizing=sizing,
             size_signal=size_signal,
             size_guard=size_guard,
+            size_budget_guard=size_budget_guard,
             dependency_guard=dependency_guard,
             dependency_halt=dependency_halt,
             families={k.strip().lower(): dict(v)

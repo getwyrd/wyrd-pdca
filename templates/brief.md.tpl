@@ -47,6 +47,11 @@
   size estimate only (since 2026-09-20): the builder tier is the attempt ladder and the
   adversary and code-review lenses run on every bundle, so a `high` rating buys no stronger
   first build by itself — pin `Do model:` below for that. Optional; absent skips nothing.>
+- **Size budget:** <optional — only for a slice the sizer estimates OVER the per-item
+  budget (`[driver.size_signal]` logic_kb / logic_files), which holds the bundle before Do
+  under `size_budget_guard = "hold"`. Split it (`pdca split`), or keep it whole on purpose by
+  writing `accepted — <why it must ship as one>` here; a bare `accepted` does not clear the
+  hold. getwyrd/wyrd-pdca#310.>
 - **Do model:** <optional — the builder for the FIRST attempt, by `[[leaves.builder_variant]]`
   `model` name: `opus` (opus/xhigh, tier 2 from the start — the pin for a brief rated `high`),
   `fable` (start on the other lineage), `opus-max` (max effort), `codex` (cross-vendor,

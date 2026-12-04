@@ -29,7 +29,7 @@ from pathlib import Path
 
 from . import (act, assemble, autoiterate, brief, drive_claim, driver, gates, integrate, lane,
                leaves, merge, merged, preflight, publish, queue, signoff, size_signal, sources,
-               split, state, sweep, waves)
+               settle, split, state, sweep, waves)
 from .config import Config
 
 
@@ -300,6 +300,22 @@ def _signoff_and_apply(
     return _apply_decision(cfg, d, by=by, today=today, apply_now=apply_now)
 
 
+def _auto_iterate_or_settle(
+    cfg: Config, d: Path, *, by: str, today: str, apply_now: bool
+) -> bool:
+    """Decide auto-iterate on Pass A's §6; when the bundle would stop for the human
+    instead, run Pass B (:func:`settle.settle`) and decide ONCE more on the settled §6.
+
+    Returns True iff the bundle was routed to ITERATE_DO. A rebuild never pays for the
+    settled rows; a hand-over always has them (#302). The second decision is what keeps a
+    gating settled row gating: its hard fail is an IMPL item, so it rebuilds as before."""
+    if _maybe_auto_iterate(cfg, d, by=by, today=today, apply_now=apply_now):
+        return True
+    if state.state(d) == state.AWAITING_SIGNOFF and settle.settle(d, cfg):
+        return _maybe_auto_iterate(cfg, d, by=by, today=today, apply_now=apply_now)
+    return False
+
+
 def _maybe_auto_iterate(
     cfg: Config, d: Path, *, by: str, today: str, apply_now: bool
 ) -> bool:
@@ -466,7 +482,7 @@ def flow(
             break  # reached COMPLETE, or halted somewhere the human must look at
         # Implementation-only findings? Rebuild without spending the human's attention
         # (#264). The `for` bounds this, and so does the per-bundle auto budget.
-        if _maybe_auto_iterate(cfg, d, by=by, today=today, apply_now=True):
+        if _auto_iterate_or_settle(cfg, d, by=by, today=today, apply_now=True):
             continue
         applied = _signoff_and_apply(cfg, d, by=by, today=today)
         if applied == REASSEMBLE:
@@ -1783,7 +1799,7 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
         auto_iterated = False
         if cfg.auto_iterate:
             for d in wave:
-                if _isolate(d, "auto-iterate", lambda d=d: _maybe_auto_iterate(
+                if _isolate(d, "auto-iterate", lambda d=d: _auto_iterate_or_settle(
                         cfg, d, by=by, today=today, apply_now=False)):
                     auto_iterated = True
         pending = [e.bundle for e in queue.awaiting_signoff(cfg) if e.bundle.name in names]
