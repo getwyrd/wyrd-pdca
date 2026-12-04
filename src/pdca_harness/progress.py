@@ -31,6 +31,32 @@ from pathlib import Path
 # pass/fail verdict the child itself could have expressed.
 TIMEOUT_RC = -1001
 
+
+class Cancelled(BaseException):
+    """A wait abandoned because its cancel scope was set (getwyrd/wyrd-pdca#309).
+
+    Raised from :func:`run_with_heartbeat` in a thread whose :func:`cancel_scope` event a
+    sibling set — concurrent Check leaves, where Ctrl-C (or a raising leaf) reaches only
+    the main thread, while the other leaves run in their own sessions and would otherwise
+    keep working. A ``BaseException`` like ``KeyboardInterrupt``, deliberately: every leaf
+    runner catches ``Exception`` only, so this unwinds as an interruption — no retry, no
+    settled error log — and the CHECKED recovery (#369) re-runs the leaf later."""
+
+
+_scope = threading.local()
+
+
+@contextlib.contextmanager
+def cancel_scope(event: threading.Event):
+    """Every :func:`run_with_heartbeat` in this thread kills its process group and raises
+    :class:`Cancelled` within about a second of ``event`` being set."""
+    prev = getattr(_scope, "event", None)
+    _scope.event = event
+    try:
+        yield
+    finally:
+        _scope.event = prev
+
 #: The highest signal number a POSIX host delivers (``SIGRTMAX``: 64 on Linux, lower on
 #: the BSDs — the wider bound is the safe one, since a hit only ever buys "not transient").
 _MAX_SIGNUM = 64
@@ -335,8 +361,12 @@ def run_with_heartbeat(
     start = time.monotonic()
     deadline = None if timeout is None else start + timeout
     timed_out = False
+    cancel: threading.Event | None = getattr(_scope, "event", None)
+    last_beat = start
     try:
         while True:
+            if cancel is not None and cancel.is_set():
+                raise Cancelled(label or str(cmd)[:80])
             wait_for = interval
             if deadline is not None:
                 remaining = deadline - time.monotonic()
@@ -349,10 +379,16 @@ def run_with_heartbeat(
                     _terminate_group(proc)
                     break
                 wait_for = min(interval, remaining)
+            if cancel is not None:
+                # Wake often enough to notice a cancel; the heartbeat keeps its own pace.
+                wait_for = min(wait_for, 1.0)
             try:
                 proc.wait(timeout=wait_for)
                 break
             except subprocess.TimeoutExpired:
+                if cancel is not None and time.monotonic() - last_beat < interval:
+                    continue
+                last_beat = time.monotonic()
                 mins, secs = divmod(int(time.monotonic() - start), 60)
                 bits: list[str] = []
                 if stream_json and latest_tool["label"]:
@@ -381,6 +417,15 @@ def run_with_heartbeat(
         # it, however the wait ends.
         if sessionize:
             _terminate_group(proc)
+        # The group is dead, so the drain threads reach EOF: join them briefly and close
+        # the pipes, rather than leave them to the GC — routine now that concurrent Check
+        # leaves cancel each other (#309), not just on a rare Ctrl-C.
+        for reader in readers:
+            reader.join(timeout=2)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(Exception):
+                    stream.close()
         raise
     if sessionize and not timed_out:
         # Normal exit — the overwhelmingly common path — sweeps too (#372), and it

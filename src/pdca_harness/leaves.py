@@ -35,7 +35,9 @@ subprocess in the working dir; ``interactive`` leaves inherit the terminal.
 from __future__ import annotations
 
 import collections.abc
+import concurrent.futures
 import contextlib
+import functools
 import hashlib
 import io
 import json
@@ -46,6 +48,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from collections import deque
 from collections.abc import Callable
@@ -53,8 +56,9 @@ from pathlib import Path
 from typing import NamedTuple
 
 from . import act as act_mod
+from . import cost as cost_mod
 from . import rubric as rubric_mod
-from . import scratch, sizing, split
+from . import scratch, size_budget, sizing, split
 from . import assemble
 from . import brief
 from . import families
@@ -2029,6 +2033,8 @@ def _sizer_prompt(d: Path, cfg: Config) -> str:
         "surface. `oversized` = two or more that could each ship alone.\n"
         "Propose seams; do NOT cut them — the split is authored in PLAN, by the human, "
         "before Do dispatches."
+        # The per-item budget, in Check's units (#310).
+        + size_budget.prompt_clause(cfg, rubric_mod._target_root(d, cfg))
     )
 
 
@@ -2157,6 +2163,8 @@ def _sizer_key(d: Path, cfg: Config, bp: Path) -> str:
         # that used to win was returned instead of running the one now promoted.
         tuple(tuple(sorted((k, repr(v)) for k, v in spec.items()))
               for spec in cfg.sizer_escalation),
+        # The budget the prompt states (#310): retuning it must earn a fresh estimate.
+        size_budget.budget(cfg),
     ]).encode("utf-8"))
     # The prose style is configuration too (INSTANCE DELTA, eduralph/pdca-harness#535 —
     # instance #235): wiring `style_file` onto the sizer, or editing the style's body,
@@ -3835,6 +3843,16 @@ def run_advisory_leaves(d: Path, cfg: Config, *, only_missing: bool = False) -> 
     absent artifact is legitimate, never "missing"; filtering the pool by absence
     before selecting would instead promote an excluded leaf. On an uninterrupted
     bundle every selected leaf's artifact exists, so this mode is a no-op."""
+    for _leaf_id, job in _advisory_jobs(d, cfg, only_missing=only_missing):
+        job()
+
+
+def _advisory_jobs(d: Path, cfg: Config, *,
+                   only_missing: bool = False) -> list[tuple[str, Callable[[], None]]]:
+    """The advisory leaves :func:`run_advisory_leaves` would run, as ``(id, thunk)`` pairs
+    — selection decided here, up front, so a concurrent run (:func:`run_check_leaves`)
+    selects exactly what the sequential one does."""
+    jobs: list[tuple[str, Callable[[], None]]] = []
     applicable = [spec for spec in cfg.advisory_leaves if _advisory_applies(spec, d)]
     for spec in _select_advisory(applicable, d, cfg):
         leaf_id = spec.get("id") or "advisory"
@@ -3843,9 +3861,58 @@ def run_advisory_leaves(d: Path, cfg: Config, *, only_missing: bool = False) -> 
             continue
         leaf = _advisory_leaf(spec, "advisory", leaf_id)
         if leaf.mode == "command":
-            _run_advisory_sandboxed(d, cfg, leaf, spec, leaf_id)
+            jobs.append((leaf_id, functools.partial(
+                _run_advisory_sandboxed, d, cfg, leaf, spec, leaf_id)))
         else:
-            _stub_advisory(d, spec, leaf_id)
+            jobs.append((leaf_id, functools.partial(_stub_advisory, d, spec, leaf_id)))
+    return jobs
+
+
+def run_check_leaves(d: Path, cfg: Config) -> None:
+    """Check's model leaves for a normal bundle: the reviewer, then every applicable
+    advisory leaf — one after another, or concurrently when
+    ``[driver].check_leaf_concurrency`` allows (getwyrd/wyrd-pdca#309).
+
+    They are independent by construction: each reads the same frozen inputs into its own
+    temp sandbox and writes only its own artifact, error log and telemetry. The one shared
+    write — the rubric snapshot every reviewer prompt reads (``rubric.load`` snapshots on
+    first use) — is taken HERE, once, before any leaf starts, so concurrent first uses
+    cannot race on it.
+
+    Concurrency changes timing, never outcomes: the same leaves, the same artifacts. On
+    Ctrl-C, or a leaf that raises, the siblings still running are cancelled
+    (:func:`progress.cancel_scope`) — each kills its own process group and unwinds as an
+    interruption, leaving no settled error log, so the CHECKED recovery (#369) re-runs
+    exactly the leaves that did not finish — and the original exception propagates."""
+    jobs: list[tuple[str, Callable[[], None]]] = [("reviewer", functools.partial(run_review, d, cfg))]
+    jobs += _advisory_jobs(d, cfg)
+    width = cfg.check_leaf_concurrency
+    width = len(jobs) if width == 0 else min(width, len(jobs))
+    if width <= 1:
+        for _leaf_id, job in jobs:
+            job()
+        return
+    rubric_mod.load(d, cfg)
+    print(f"leaves: {d.name} — running {len(jobs)} Check leaves, {width} at a time: "
+          + ", ".join(i for i, _ in jobs), file=sys.stderr, flush=True)
+    cancel = threading.Event()
+
+    def scoped(job: Callable[[], None]) -> None:
+        with progress.cancel_scope(cancel):
+            job()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=width,
+                                               thread_name_prefix="check-leaf") as pool:
+        futures = {pool.submit(scoped, job): leaf_id for leaf_id, job in jobs}
+        try:
+            for fut in concurrent.futures.as_completed(futures):
+                fut.result()
+        except BaseException:
+            cancel.set()
+            for fut in futures:
+                fut.cancel()  # not yet started: never starts
+            concurrent.futures.wait(futures)  # started: each notices within ~1s
+            raise
 
 
 def _run_advisory_sandboxed(d: Path, cfg: Config, leaf: LeafConfig, spec: dict, leaf_id: str) -> None:
@@ -4736,7 +4803,11 @@ def _act_prompt(cfg: Config, date: str, bundles: list[Path] | None = None) -> st
     act_mod.register_signals(cfg, entries, date)  # track recurring signals (#149)
     recs = act_mod.recurrences(cfg, entries)
     index_md = act_mod.render_index(entries, act_mod.patterns(entries),
-                                    act_mod.load_ledger(cfg), recs)
+                                    act_mod.load_ledger(cfg), recs,
+                                    # Over every frozen bundle, not just this review's
+                                    # snapshot: the trend needs the months before (#306).
+                                    trend=cost_mod.trend_lines(act_mod.frozen_bundles(cfg)),
+                                    budgets=cost_mod.budgets(cfg.gates_checks))
     return (
         "You are the Act leaf — cross-cycle process review. Below is the read-only "
         "index of frozen cycles and recurring signals. With the human, decide which "

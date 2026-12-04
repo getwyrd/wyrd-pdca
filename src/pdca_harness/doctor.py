@@ -61,6 +61,67 @@ class _Report:
                 self.required_failed = True
 
 
+def _bytes_of(value: str, ram: int) -> int | None:
+    """A systemd memory value as bytes: ``"16G"``, ``"512M"``, ``"50%"`` (of ``ram``).
+    None for unbounded (``""``, ``"off"``, ``"infinity"``) or anything unparseable."""
+    v = str(value or "").strip()
+    if not v or v.lower() in ("off", "infinity"):
+        return None
+    if v.endswith("%"):
+        try:
+            return int(ram * float(v[:-1]) / 100)
+        except ValueError:
+            return None
+    units = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
+    try:
+        return int(float(v[:-1]) * units[v[-1].upper()]) if v[-1].upper() in units else int(v)
+    except (ValueError, KeyError):
+        return None
+
+
+def _host_ram() -> int | None:
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def check_leaf_budget(cfg: Config, ram: int | None) -> tuple[str, str]:
+    """``(status, detail)`` for the Check leaves' memory budget (getwyrd/wyrd-pdca#309).
+
+    Concurrent leaves' caps add up: per lane, the sum of the ``width`` largest caps of the
+    reviewer + advisory pool; times ``lanes``. WARN when that exceeds host RAM, or when a
+    leaf that would run concurrently has no cap at all (nothing bounds the sum)."""
+    from . import leaves  # lazy: leaves is heavy and imports half the package
+    if ram is None:
+        return WARN, "host RAM unknown (no /proc/meminfo) — cannot check the leaf budget"
+    specs = [("reviewer", cfg.reviewer.memory_max or cfg.leaf_memory_max)]
+    for spec in cfg.advisory_leaves:
+        leaf_id = spec.get("id") or "advisory"
+        specs.append((leaf_id, leaves._advisory_leaf(spec, "advisory", leaf_id).memory_max
+                      or cfg.leaf_memory_max))
+    width = cfg.check_leaf_concurrency
+    width = len(specs) if width == 0 else max(1, min(width, len(specs)))
+    caps = [(name, _bytes_of(v, ram)) for name, v in specs]
+    unbounded = [name for name, b in caps if b is None]
+    gib = 1 << 30
+    mode = "sequential" if width == 1 else f"{width} at a time"
+    if unbounded and width > 1:
+        return WARN, (f"Check leaves run {mode}, but {', '.join(unbounded)} "
+                      "has no memory cap — nothing bounds the concurrent total")
+    per_lane = sum(sorted((b for _, b in caps if b is not None), reverse=True)[:width])
+    total = per_lane * max(1, cfg.lanes)
+    detail = (f"{mode}: {per_lane / gib:.0f}G per lane x {cfg.lanes} lane(s) = "
+              f"{total / gib:.0f}G against {ram / gib:.0f}G RAM")
+    if total > ram:
+        return WARN, (detail + " — lower check_leaf_concurrency, lanes, or a leaf's "
+                      "memory_max, or systemd-oomd may kill the run")
+    return OK, detail
+
+
 def _have(cmd: str) -> bool:
     return shutil.which(cmd) is not None
 
@@ -528,6 +589,10 @@ def run(cfg: Config, *, strict: bool = False) -> int:
                       else f"{eff:.1f} GiB {what}{caveat}")
             except OSError as exc:
                 r.row(WARN, label, f"could not stat {where}: {exc}")
+    # Concurrent Check leaves' memory caps add up (#309): say so before a run, not as an
+    # oomd kill mid-Check.
+    status, detail = check_leaf_budget(cfg, _host_ram())
+    r.row(status, "Check leaf memory budget", detail)
     lanes_n, integs, ovfs = _footprint_counts(cfg)
     if ovfs:
         r.row(WARN, "harness worktree footprint",
