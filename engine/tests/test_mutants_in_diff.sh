@@ -53,4 +53,12 @@ out="$(run NO_SYSTEMD=1)"
 check "no user systemd: unwrapped, warned"    "running WITHOUT a memory bound" "$out"
 check "no user systemd: cargo runs directly"  "cargo mutants --in-diff" "$out"
 
+printf -- '- **Slug:** s\n- **Move-only:** yes\n' > "$TMP/bundle/brief.md"
+out="$(run)"
+check "move-only brief: deferred"             "PDCA-DEFERRED: move-only refactor" "$out"
+case "$out" in *"cargo mutants"*) echo "FAIL move-only brief still ran cargo mutants"; fail=1 ;; esac
+printf -- '- **Slug:** s\n- **Move-only:** no\n' > "$TMP/bundle/brief.md"
+out="$(run)"
+check "Move-only: no still runs"              "cargo mutants --in-diff" "$out"
+
 exit $fail
