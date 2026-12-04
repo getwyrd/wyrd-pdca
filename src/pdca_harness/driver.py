@@ -108,11 +108,12 @@ def advance(d: Path, cfg: Config) -> None:
             # read the same numbers the decision was made on. Advisory only: it raises a
             # §6 HUMAN item, and the human decides whether to split.
             _size_backstop(d, cfg)
-            _say(f"→ {d.name}: Check — advisory reviewer{_headless_note(cfg.reviewer)}…")
-            leaves.run_review(d, cfg)  # leaf 2 — reviewer (advisory)
-            if cfg.advisory_leaves:  # optional extra advisory reviewers (issue #64)
-                _say(f"→ {d.name}: Check — advisory reviewers ({len(cfg.advisory_leaves)})…")
-                leaves.run_advisory_leaves(d, cfg)
+            _say(f"→ {d.name}: Check — advisory reviewer{_headless_note(cfg.reviewer)}"
+                 + (f" + advisory reviewers ({len(cfg.advisory_leaves)})"
+                    if cfg.advisory_leaves else "") + "…")
+            # Leaf 2 — the reviewer — and the optional advisory reviewers (#64): one after
+            # another, or concurrently under [driver].check_leaf_concurrency (#309).
+            leaves.run_check_leaves(d, cfg)
     elif s == state.CHECKED:
         # Trap-door recovery (#369): `check-gates.json` IS the CHECKED marker
         # (state.state), but the BUILT branch above runs gates → reviewer → advisory

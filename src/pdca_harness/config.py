@@ -370,6 +370,11 @@ class Config:
     # ``test_an_adopted_wave_only_gets_what_is_left_of_the_run_budget``). A run that adopts
     # nothing cannot reach the pool at all, so the clamp holds there exactly as before.
     max_auto_iters: int = 3
+    # Check leaves run at once (getwyrd/wyrd-pdca#309): the reviewer and every applicable
+    # advisory leaf are independent, so a round can pay the slowest instead of the sum.
+    # 1 = one after another (default, today's behaviour); 0 = all at once; N = at most N.
+    # Memory: concurrent leaves' caps ADD UP — lanes x sum(leaf caps) must fit the host.
+    check_leaf_concurrency: int = 1
     # Worktree isolation (issue #94): run a cycle's Do/Check in a dedicated git worktree
     # off the target's base, so the host's primary checkout is never mutated in place.
     # On by default; ``[driver].worktree = false`` disables (then Do/Check edit the
@@ -788,6 +793,17 @@ class Config:
         # clamp reaches 0 at max_passes = 1: with one allowed pass there is no next pass to
         # rebuild in, so the only budget below it is none at all (#132).
         max_auto_iters = max(1, int(driver_cfg.get("max_auto_iters", 3)))
+        try:
+            check_leaf_concurrency = int(driver_cfg.get("check_leaf_concurrency", 1))
+            if check_leaf_concurrency < 0:
+                raise ValueError(check_leaf_concurrency)
+        except (TypeError, ValueError):
+            # Fail safe toward the sequential path: a typo must never fan out leaves
+            # whose memory caps the operator did not budget for.
+            print(f"config: [driver].check_leaf_concurrency = "
+                  f"{driver_cfg.get('check_leaf_concurrency')!r} is not a non-negative "
+                  "integer; running Check leaves one at a time", file=sys.stderr)
+            check_leaf_concurrency = 1
         if os.environ.get("PDCA_MAX_AUTO_ITERS"):
             max_auto_iters = max(1, int(os.environ["PDCA_MAX_AUTO_ITERS"]))
         max_auto_iters = min(max_auto_iters, max(0, max_passes - 1))
@@ -931,6 +947,7 @@ class Config:
             lanes=lanes,
             max_passes=max_passes,
             auto_iterate=auto_iterate,
+            check_leaf_concurrency=check_leaf_concurrency,
             max_auto_iters=max_auto_iters,
             worktree=worktree,
             overflow=overflow,
