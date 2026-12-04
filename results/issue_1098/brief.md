@@ -1,0 +1,390 @@
+# Design proposal — issue 1098 / multipart-reaper-completing-exit
+
+> Do reads ONLY this file. Split from #1017 (the third slice of #625) on 2026-11-23, after three
+> build rounds whose `Completing` design held. Plan of record: proposal 0016,
+> `docs/design/proposals/draft/0016-multipart-commit-protocol.md`. Read these before writing code:
+> - the exit table (`0016:568-580`);
+> - the `Completing` exits (`0016:1913-1932`) and `W_completing`'s origin (`0016:1005-1009`);
+> - the reaper pseudocode (`0016:2188-2199`);
+> - the knob rows (`0016:1478-1481`);
+> - the clock-lifecycle rows (`0016:2514-2520`).
+>
+> The sibling child (#1099) owns the `Completed` exit. Do not touch the tombstone.
+>
+> **Citations are re-verified on `origin/main` @ `48057b1`** (2026-12-03), which carries #1015,
+> #1016 and #1018. This bundle builds in the **last wave** (wave 2 since the plan review made 1083
+> and 1019 conflict), on the integration branch that also folds
+> #1083 and #1019. Re-locate every anchor on the base you are given (see Ordering note).
+
+- **Slug:** multipart-reaper-completing-exit
+- **Track:** alpha
+- **Kind:** enhancement (design proposal)
+- **Goal:** every `Completing` multipart session has an actor that drives it out without a
+  client, and the orphan grace the teardown relies on has one owner.
+
+  After #1015 the reaper judges `Open` sessions only. Every later state is skipped
+  (`crates/custodian/src/reaper.rs:845-850`, "deferred: #1017"). Four gaps follow.
+  - **A dead completer's `Completing` session stays `Completing` forever.**
+    - It is never rolled back once its fence is older than `W_completing`.
+    - When it is over-age, it is never sent to `Aborting`.
+    - Its admission slot, and the `seg:` records that attempt wrote, are held for good.
+  - **A foreign-clocked `Completing` session is skipped without being held.** A foreign-clocked
+    `Open` session is held and named for an operator (`reaper.rs:826-843`). A `Completing` one
+    only gets the generic foreign-clock event (`emit_foreign`, `reaper.rs:1338-1350`), and the
+    pass reports nothing held.
+  - **`G_orphan` has no owner.**
+    - The strict late-write bound is held at compile time against the server's private grace
+      constant (`crates/server/src/custodian.rs:115`, the check at `:117-124`).
+    - But 0016 names the value as #625's knob (`0016:1480`). Nothing in `wyrd-custodian` owns or
+      documents it.
+    - Nothing pins the tick at which a fence's mark becomes reclaimable under GC's inclusive check
+      (`crates/custodian/src/gc.rs:695-698`: held while `now < orphaned_at + grace`, so
+      reclaimable at equality).
+  - **`B_ops` rests on an assumed per-operation latency.** `SLOWEST_OP_MILLIS` is "assumed, not
+    measured" (`crates/core/src/multipart.rs:5925-5931`), and 0016 assigns its replacement to
+    #625.
+- **Success criterion:** a NEW test file, `crates/server/tests/multipart_reaper_completing.rs`.
+  - It drives the reaper through #1015's one-shot, `wyrd custodian --data-dir <dir>
+    --reap-abandoned-uploads`, as a bounded subprocess.
+  - Every leg seeds raw records, drops the store, runs the one-shot, reopens the store, and
+    asserts on durable state.
+  - Assert on the session's own records (`mpu:`, `seg:`, `retire:`, `slot:`, `mpuctl`), **not a
+    whole-store snapshot**. On a base carrying #1083, a pass may also write #1083's cleanup
+    records.
+
+  **(D) `Completing` exits, both ways.**
+  - A local-clock `Completing@E` session whose `fenced_at_millis` is older than `W_completing`, and
+    which is **not** over-age, ends at `Open@E+1`. The same commit installs
+    `retire:records:{seg:<g>:<E>}`.
+  - A `Completing@E` session that **is** over-age (`now - created_at > W_session`) ends at
+    `Aborting@E+1`, in **one** batch that installs both teardown obligations. It is never rolled
+    back first (`0016:1924-1927`).
+  - After the drain, that attempt's `seg:<g>:<E>:` range is empty, and a **later** epoch's
+    segments are untouched.
+  - A `Completing` session fenced inside `W_completing` is left exactly as seeded.
+
+  **(E) The clock guard on `Completing`.** A foreign-clocked `Completing` session whose fence is
+  far past `W_completing` keeps its state, epoch, `seg:` range and `retire:` records. It is **held
+  and named**: one output line carries `reaper-session-held`, the `foreign-clock` reason and
+  `mpu:<id>` together, as a foreign `Open` session's does.
+
+  **(H) The profile guard.** With a mismatched `mpuctl.profile`, a stale `Completing` session is not
+  rolled back.
+
+  **(F) Teardown over the reaper's path is idempotent and waits for GC.** Both legs run on the
+  drain's existing schedule. The session leg runs **before** the ledger walk
+  (`crates/custodian/src/retirement.rs:585-591`) and keeps the session while any obligation
+  stands (`crates/custodian/src/retirement/sessions.rs:930-935`). So the terminal delete lands at
+  the earliest on the one-shot **after** the one whose walk drains the last obligation. Assert
+  bounded convergence, never a same-pass delete. This child MUST NOT reorder the drain.
+  - **Idempotence.** Over a partly drained obligation of a session the reaper fenced, run
+    one-shots until the session is gone, at most `CONVERGE_RUNS`. Use the copied `reap_until`
+    (`crates/server/tests/multipart_reaper.rs:65-68`, `:172-191`). Then run one more one-shot,
+    which changes none of the session's records. Read `mpuctl.count` after every one-shot: it is
+    exactly one lower once the session is gone, and **never lower** (no double-decrement).
+  - **Waiting for GC.** An `Aborting` session's obligation has one position carrying a
+    `reclaiming` mark.
+    1. After the one-shot, the `mpu:` record, the count, the mark (byte for byte) and the
+       obligation are all unchanged.
+    2. Delete that key, as GC's blind delete would, and run the one-shot again. That position now
+       carries a fresh mark in the obligation's own event, written under `require_absent` (arm
+       (c), `retirement/marks.rs:30-47`). This is the drain's progress.
+    3. Converge with further one-shots, at most `CONVERGE_RUNS`. The obligation, then the session,
+       are gone. The count, read after every one-shot, is the seeded value until the terminal
+       delete, then exactly one lower, and never lower.
+
+  **`G_orphan` boundary** (C4-ci evidence, appended to the existing
+  `crates/custodian/tests/gc.rs`).
+  - Pin the tick at which a mark written by a fence's drain becomes reclaimable.
+  - Show that `G_orphan > W_write + δ_clock` and `G_orphan > W_repoint + W_write + δ_clock` hold
+    **strictly**.
+  - The deployed GC pass reads that same constant, so the test pins the deployed value, not a
+    copy.
+  - On a base carrying #1083's closed GC gate, GC reclaims no marked fragment until the cleanup
+    marker is valid **and one grace window has passed since its lap certified** (1083's revised
+    gate). So this leg gets a valid marker first and pins its tick past that delay, as the base's
+    own GC tests do then. The boundary pinned is still the mark's own `orphaned_at + G_orphan`,
+    measured once the gate is open.
+- **Falsifiability:** RED on this bundle's last-wave base, which is `main` plus #1083 and #1019
+  folded. Neither touches the reaper's state arms.
+  - **D fails:** the `Completing` sessions are untouched (`reaper.rs:845-850`).
+  - **E fails:** the foreign `Completing` session is never named held (`reaper.rs:826-843` holds
+    only `Open`).
+  - **F's fenced fixtures cannot reach teardown:** the reaper never fences a `Completing` session.
+  - **H is vacuous on the base.** Evidence it with the negations below.
+
+  The gate:
+  - The verify gate classifies on **added** test files (`engine/scripts/run-verify.sh:138-144`).
+    The dry run on this child's file set returns `ADDED_TEST
+    crates/server/tests/multipart_reaper_completing.rs`, so the new file is the discriminator.
+  - Round 3 earned a real red with this shape (6 of 8 legs failed without the fix).
+  - **The file MUST compile against the base.** It reaches production only through the CLI and
+    raw seeded records, and imports no symbol this slice adds. A test calling a new symbol cannot
+    build on the red run, which the gate reports as UNVERIFIABLE, not red.
+  - The one-shot runs in-process over redb on the base toolchain.
+  - The gate resolves the last-wave base from `$PDCA_VERIFY_BASE` (`run-verify.sh:265`).
+- **Invariant to restore:** every state in 0016's exit table (`0016:568-580`) has an actor that
+  drives it out without a client. Nothing a teardown orphans is reclaimed before a write
+  authorized ahead of the fence can land (`0016:1480`, `0016:2518`).
+  - After this child, that holds for `Completing` as well as `Open`.
+  - **C-1** applies (`docs/principles.md` §6, *Storage lifecycle / reclamation*: "every state has
+    an actor that exits it in bounded time").
+- **Repo + branch target:** getwyrd/wyrd @ main
+- **Depends on:**
+- **Conflicts with:** 1083, 1019
+- **Ordering note:** **Intake-cap override (wyrd-pdca-P1).** Eduard Ralph, in this Plan session
+  (2026-12-03), for this batch of 1083, 1098 and 1019: "ignore the cap".
+  `scripts/plan-cap --track alpha --need 3` read `planned 4/6 (cap, track alpha) — room for 2,
+  need 3`. (The earlier override for #1017's split, dated 2026-11-23, is at the top of
+  `results/issue_1017/split-proposal.md`.)
+
+  **Scheduling.** Last wave (wave 2), after 1083 and 1019. At plan review (2026-12-03), 1019's
+  predicate fix made 1083 and 1019 conflict on `reconciliation.rs`/`retirement.rs`, so they now
+  take waves 0 and 1 in either order. This child's own conflicts and position are unchanged.
+  - **No `Depends on`.** The prerequisites the notes named — 1015 (the one-shot and the `Open`
+    arms), and 1016/1018 (the deployed shapes and the operator abort) — are all merged on `main`
+    (`48057b1`).
+  - **`Conflicts with: 1083`.** Both edit `crates/custodian/src/gc.rs` (1083: the GC gate; this
+    child: `G_ORPHAN`'s definition) and `crates/custodian/tests/gc.rs`.
+  - **`Conflicts with: 1019`.** Both edit `crates/core/src/multipart.rs` and the single
+    multipart bullet of `docs/design/architecture/08-crosscutting-concepts.md:113`.
+  - The driver orients both conflicts so that this child builds last.
+  - **Out of batch:** #1099 (child-2) conflicts with this child on `reaper.rs` and runs after it.
+
+  This child owns:
+  - the `Completing` arms in `crates/custodian/src/reaper.rs` and their unit tests;
+  - `G_ORPHAN`'s definition in `crates/custodian/src/gc.rs`;
+  - in `crates/server/src/custodian.rs`, **only** the GC grace constant (`:115`) and its
+    compile-time check (`:117-124`), so the deployed pass reads `G_orphan`. This exception was
+    granted at the round-2 sign-off;
+  - in `crates/core/src/multipart.rs`: the `pub` budget constants, `SLOWEST_OP_MILLIS`'s doc, and
+    the `(#1017, not yet built)` note in the payload table (`:4157`). Any `Completing`-rollback
+    constructor goes beside `SessionRecord::completing_teardown` (`:2767`), and the build-notes
+    say why it is in core;
+  - `crates/metadata-conformance/src/lib.rs`; the `conformance.rs` files of `crates/metadata-fdb`
+    and `crates/metadata-tikv`; their dev-dependencies; and the mechanical `Cargo.lock` change;
+  - `crates/dst/tests/custodian.rs`, `crates/custodian/tests/gc.rs`, and the new test file;
+  - the `Completing` and `G_orphan` text in `docs/design/architecture/08-crosscutting-concepts.md`.
+- **Surfaces:** data
+- **Difficulty:** high
+- **Do model:** opus
+- **Scope:**
+  - the `W_completing` rollback (`Completing@E → Open@E+1`) and the over-age edge
+    (`Completing@E → Aborting@E+1`), each committing its teardown obligations in its fencing
+    batch, exactly as 0016's pseudocode spells them (`0016:2188-2199`);
+  - the clock guard and the profile guard, applied to both;
+  - a foreign-clocked `Completing` session held and named, as a foreign `Open` one is;
+  - the knob `W_completing` (15 minutes, measured from `fenced_at_millis`, never from part
+    progress, `0016:1005-1009`) in `ReaperPolicy` (`reaper.rs:293-328`), cited at its definition;
+  - `G_orphan` (60 s) owned by `wyrd-custodian`, both strict bounds held at compile time, and the
+    deployed grace reading it. The deployed value is already 60 s (`LEASE_TTL_MILLIS`,
+    `crates/server/src/cli.rs:81`), so the owner moves and the value does not;
+  - the calibration experiment;
+  - the matching text in `08-crosscutting-concepts.md`.
+
+  **Not this child's to choose:** `W_ref`, `B_bytes`, `B_ops`, the profile tuple and
+  `MAX_SESSIONS` are #655's single value set, consumed unchanged.
+
+  Out of scope:
+  - anything about `Completed` sessions: the tombstone window, its stamp, the retirement leg's
+    tombstone input, and the Complete path in `crates/core/src/multipart/complete.rs` (#1099);
+  - the operator abort (#1018, merged) and the terminal-expiry verb (#1019);
+  - #1016's deployed shapes, and any other line of `crates/server/src/*`;
+  - the `orphan:` mark guard (#1061/#1062) and #1083's cleanup gate; X56 (#660);
+  - ADRs, specs, and any edit to 0016.
+- **Repro instruction:** on `origin/main` @ `48057b1` (and equally on the last-wave base):
+  1. Seed a local-clock `Completing@E` session whose `fenced_at_millis` is past `W_completing` and
+     whose `created_at` is inside `W_session`. Add its `seg:<g>:<E>:` records and `mpuctl`.
+  2. Seed a second one that is over-age.
+  3. Drop the store, run `wyrd custodian --data-dir <dir> --reap-abandoned-uploads`, and reopen.
+
+  Both sessions are exactly as seeded.
+- **External dependencies:** `typos`, `docs-renderer`, `docker`, `libfdb_c loadable`, `fdb headers (bindgen)`, `openssl dev (pkg-config + libssl)`, `cmake (tikv-client build dep)`
+  - The binding criterion needs only the base toolchain.
+  - The backend tokens serve the off-Check calibration leg.
+    - `cargo xtask fdb-conformance` brings up its own single-node FoundationDB in Docker and
+      writes its own cluster file (`xtask/src/main.rs:376-404`), so no host cluster is needed.
+      `libfdb_c loadable` and `fdb headers (bindgen)` build the `fdb` feature.
+    - `openssl dev`, `cmake` and `docker` build and run the `tikv` feature.
+  - `cmake` is also needed by the gating `host-tikv` row on every Check. It was not installed on
+    this host on 2026-12-03.
+- **Test file:** `crates/server/tests/multipart_reaper_completing.rs`, a **NEW** file, not
+  `#![cfg]`-gated.
+  - **Copy, don't share,** the one-shot driver and seeding helpers from
+    `crates/server/tests/multipart_reaper.rs`:
+    - the store wrapper (`:88-193`);
+    - `reap_once_at` and its bounded runner (`:195-255`);
+    - the seeders (`:302-417`);
+    - the output readers `reported`/`tally` (`:419-441`), which the held-line assertion needs.
+  - A shared `tests/` module would itself count as an added test file.
+  - Boundary ticks are unit tests beside the code.
+  - DST rows go into the EXISTING `crates/dst/tests/custodian.rs`. The calibration is appended to
+    the existing backend `conformance.rs` files. Neither adds a new file, because an added
+    `tests/*.rs` joins C4-verify's run.
+- **Verification posture:** red→green at Check for D, E and F (see Falsifiability). Also:
+  - **Boundary unit tests** (C4-ci): exact and neighbouring ticks for `W_session` on a
+    `Completing` session, and for `W_completing`.
+  - **Negations**, recorded in `build-notes.md`, each turning the named leg red:
+    - (6′) skip the clock guard for `Completing` ⇒ E;
+    - (15) roll back an over-age `Completing` session before aborting it ⇒ D;
+    - (9) delete and decrement while a `retire:` obligation stands ⇒ F;
+    - (8) on a scratch tree only, against #1062's code: treat `reclaiming` as a different-event
+      mark ⇒ F's wait fixture;
+    - drop the profile check for `Completing` ⇒ H.
+  - **Seeded DST**, appended to `crates/dst/tests/custodian.rs`:
+    - **A crash at each step** of the rollback and of the over-age edge. A crash stops ALL I/O at
+      the crash point, not just one transient error. Assert the state at that point, then
+      converge with the count at its true value.
+    - **The Complete/rollback race, in both interleavings,** over a **multi-segment** upload, not
+      a one-chunk flat one. The flip must land between the rollback's read and its commit, with
+      no fallback publish. When the rollback wins, the attempt's staged segments drain. When the
+      flip wins, they stay with the published root.
+    - Not here: the drain-vs-GC race and drain crash rows (#1061/#1062); X56, two drainers (#660);
+      any tombstone row (#1099).
+  - **Off-Check: the `B_ops` calibration.**
+    - **Fixture.** One `#[test]` per networked backend, appended to the existing
+      `crates/metadata-fdb/tests/conformance.rs` and `crates/metadata-tikv/tests/conformance.rs`,
+      and gated exactly as the trait-contract test beside it.
+    - **Shared code.** Make the batch builder and the timing loop one `pub` function in
+      `crates/metadata-conformance/src/lib.rs`, outside `run_all` (`:1526`).
+    - **Constants.** Take `MAX_BATCH_OPS` (`crates/core/src/multipart.rs:5949`), `MAX_BATCH_BYTES`
+      (`:5910`) and `SLOWEST_OP_MILLIS` (`:5931`) from `wyrd-core` as a dev-dependency. The first
+      two are already `pub`; make `SLOWEST_OP_MILLIS` `pub` with its value unchanged. Never copy
+      them as literals.
+    - **Charge each batch the way production does.** Every precondition, put and delete is one
+      operation. Every key and every value is counted: a put's key and value, and a precondition's
+      key and its expected value (`fence_cost`, `crates/custodian/src/reaper.rs:1112-1130`; the
+      budget doc, `crates/core/src/multipart.rs:5900-5910`, `:5925-5949`). So a guarded put costs
+      **two** operations. The tracker notes' "`MAX_BATCH_OPS` `require_absent` puts" would send
+      1,000 operations against a budget of 500. Plan review (2026-12-03) replaced it with the
+      accounting below. `fence_cost` is private to `wyrd-custodian`, so the shared function
+      computes the same charge itself and asserts it before timing.
+    - **Two batches, each exactly inside both budgets.**
+      - (i) **Operation-full.** `MAX_BATCH_OPS / 2` puts on distinct keys with small values, each
+        guarded by `require_absent` on its own key: `MAX_BATCH_OPS` operations in all.
+      - (ii) **Byte-full.** The same `MAX_BATCH_OPS` operations, with the guards split between
+        `require_absent` and exact-value guards on pre-seeded keys. Value sizes are chosen so that
+        the charged bytes (keys, values and expected values together) come as close to
+        `MAX_BATCH_BYTES` as the item granularity allows, without exceeding it.
+      - Before the first timed run, assert ops `== MAX_BATCH_OPS` and charged bytes
+        `≤ MAX_BATCH_BYTES` for each batch, and print both.
+    - **Per-run identity.** Each run gets its own identity in the TiKV namespace, as the FDB leg
+      already has.
+    - **Assertion.** Each batch commits, and its slowest wall time over at least five runs is at
+      most *operations charged* × `SLOWEST_OP_MILLIS`, which is `MAX_BATCH_OPS × SLOWEST_OP_MILLIS`
+      (2.5 s at today's values). Print every measurement, the operations and the bytes charged.
+    - **Stress, separate and optional.** A larger batch (for example twice the budget, against
+      the five-second transaction deadline) may be run for information. Label it a stress
+      experiment in the output and in `build-notes.md`. It asserts nothing about calibration, and
+      an over-bound result there raises no §6 item.
+    - **Running it.** The legs are already wired: the TiKV loop is `xtask/src/main.rs:301`, with
+      retries at `:342`, and the FDB loop is at `:578`. Do runs `cargo xtask fdb-conformance` and
+      `cargo xtask tikv-conformance` where the host allows.
+    - **Evidence retention** (decided 2026-11-23). Keep the **first** attempt's raw output
+      verbatim in `build-notes.md`: the command, backend version, host, date, every run's time and
+      the operations sent. If no cluster was available, say so plainly and quote no figures.
+      Otherwise Eduard Ralph runs both before merge and records the raw output in SUMMARY §9.
+    - **Results.** These apply only to the two in-budget batches above. If the slowest batch is
+      within the bound, replace only the "assumed, not measured" wording, citing the retained
+      figures. If it is over the bound, change no constant and raise a §6 item: re-valuing is
+      #655's value set and the human's call.
+    - Check only compiles the TiKV test (`host-tikv`).
+  - **What is built and exercised at Check:** the reaper arms (D, E, F, H), the `G_orphan`
+    boundary, the DST rows, and the calibration function compiled. Only the calibration's
+    measurement is deferred.
+- **Production reach:** the new arms live inside #1015's reaper pass. Every shape of the deployed
+  custodian reaches it through one dispatch, `reaper_pass` (`crates/server/src/custodian.rs:497-537`):
+  - the fleet loop (`:847`);
+  - the no-fleet loop (`:756`);
+  - the operator one-shot the test drives (`reap_abandoned_uploads_once`, `:476-490`).
+
+  All go through `reconcile_step`. No new entry point. Do records the call path.
+- **Citations expected:** `path:line` for every change. Mirror these peers:
+  - **The over-age edge** is the restore fence's `Completing` arm:
+    `SessionRecord::completing_teardown` (`crates/core/src/multipart.rs:2767`), committed through
+    `wyrd_core::multipart::abort::fence_batch` (`crates/core/src/multipart/abort.rs:95`). Build
+    it as `plan_fence` does (`crates/custodian/src/restore.rs:1111-1131`, committed at `:1056`).
+    #1018's operator abort crosses the same edge (`abort.rs:405`); reuse the builder, don't fork
+    it.
+  - **The rollback** is Complete's own release, taken by another actor: `release_batch`
+    (`crates/core/src/multipart/complete.rs:1309-1320`) with `RetireObligation::attempt_segments`
+    (`crates/core/src/multipart.rs:4635`).
+  - **The foreign hold** is the `Open` arm at `reaper.rs:826-843`; the hold helper is at
+    `reaper.rs:1267-1279`.
+  - **The one-shot test mechanics** are `crates/server/tests/multipart_reaper.rs:195-255`.
+  - **GC's inclusive grace check** is `gc.rs:695-698`. The late-write deadline is `gc.rs:289`
+    (`W_REPOINT_MILLIS` `:218`, `W_WRITE_MILLIS` `:202`, `DELTA_CLOCK_MILLIS` `:231`).
+- **Prior-art check (triage cycles):** searched by path on `origin/main` @ `48057b1`, and in
+  open and closed PRs.
+  - `crates/custodian/src/reaper.rs` has one commit, `427e5ec` (#1015, PR #1097), which defers
+    these arms to #1017. `git grep W_COMPLETING\|G_ORPHAN` under `crates/` finds no constant.
+  - The peer for the `Completing → Aborting` edge is #856 (merged, restore fence) and #1018
+    (merged, PR #1103, operator abort).
+  - No open PR exists. No closed or rejected PR covers a `Completing` reaper arm. The only earlier
+    attempts are #1017's own three unmerged rounds (`results/issue_1017/iteration-v1..v3`), whose
+    `Completing` design held.
+- **Disposition hint:** new-feature
+
+## Motivation
+
+0016 invariant (3): no state is absorbing. `Completing` is the one in-flight state with no
+reaper arm today. A completer that dies after its fence holds an admission slot and its attempt's
+`seg:` records forever, and `MAX_SESSIONS` of them is a permanent `503 SlowDown`. The
+foreign-clocked case is worse: it is silently skipped rather than held for an operator.
+
+## Design
+
+The pseudocode at `0016:2188-2199` is normative.
+- **Over-age first.** `now - created_at > W_session` takes `Completing@E → Aborting@E+1` directly,
+  installing both teardown obligations in the one fence batch (the restore fence's shape).
+- **Otherwise roll back.** `now - fenced_at > W_completing` takes `Completing@E → Open@E+1` with
+  `retire:records:{seg:<g>:<E>}`, so only this attempt's segments.
+- **Guards.** The clock guard and the profile guard run first, as for `Open`. A foreign-clocked
+  `Completing` session is held and named.
+- **`G_orphan`** becomes a `wyrd-custodian` constant beside `W_WRITE_MILLIS`, with both strict
+  bounds as compile-time checks. The server's deployed grace reads it.
+
+## Alternatives considered
+
+- **Roll back an over-age session first, then abort it on a later pass.** Rejected by 0016
+  (`0016:1919-1927`). It spends a pass, re-opens a condemned session, and makes the `W_session`
+  promise false by up to `W_completing`.
+- **Leave `G_orphan` in the server crate.** Rejected: 0016 names it #625's knob, and the custodian
+  owns the reclaim it bounds.
+
+## Impact & compatibility
+
+- **Behaviour.** A stuck `Completing` session now exits. A crashed completer's late publication
+  is invalidated by the epoch bump (`0016:1927-1928`).
+- **Values.** No deployed value changes: `G_orphan` stays 60 s, and the budget constants keep
+  their values.
+- **Last wave.** This child builds on #1083's closed GC gate and #1019's session-record field.
+  Neither changes a `Completing` record. The `G_orphan` boundary leg needs #1083's marker first,
+  with the clock one grace window past its certification. 1019's clock-identity plumbing in the
+  retirement leg does not touch the reaper's state arms.
+
+## Open questions
+
+- None open for Plan. The calibration's outcome is §6 if over the bound (see Verification posture).
+
+## STOP discipline
+
+Draft only until Check sign-off. Pushing to a feature/draft branch and opening a draft PR MAY
+happen during the cycle (useful for CI feedback). The PR MUST NOT be marked ready before
+sign-off accepts.
+
+Plan-review response: both findings were accepted and fixed in place on 2026-12-03, each
+re-verified on `48057b1`.
+- **(1) F.** F now runs on the drain's existing schedule. The one-shot after the key delete must
+  show the fresh `require_absent` mark. The obligation and the session then go within
+  `CONVERGE_RUNS` one-shots, with the count read after each one-shot and released exactly once.
+  The idempotence leg converges the same way, and reordering the drain is forbidden.
+- **(2) Calibration.** The calibration now charges as production's `fence_cost` does: every
+  precondition, put, key and expected value. Batch (i) is `MAX_BATCH_OPS / 2` guarded puts.
+  Batch (ii) fills `MAX_BATCH_BYTES` by the same charge. Both are asserted in-budget before
+  timing, against a bound of *ops charged × `SLOWEST_OP_MILLIS`*. Any larger stress batch is
+  labelled separately and cannot trigger the §6 re-valuing.
+
+Unchanged except for one sync: this child stays in the last wave, now wave 2 because 1083 and
+1019 conflict. Its `G_orphan` leg now advances one grace window past the marker, to match 1083's
+revised gate.
