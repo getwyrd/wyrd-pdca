@@ -1,0 +1,7 @@
+Assets: metadata/namespace, commit integrity, lease/fencing state, and fragment liveness; boundaries: metadata decoding in L4, multipart admission, and custodian retirement/GC inputs (§14.1–§14.2).
+
+- No security findings; this diff has no security effect. The relocated production blocks preserve their contents and ordering apart from module wiring and visibility needed within the existing multipart scope (`crates/core/src/multipart.rs:181`). Admission bounds (`crates/core/src/multipart/admission.rs:212`), canonical-byte validation (`crates/core/src/multipart/fence.rs:105`), ownership checks (`crates/core/src/multipart/owned.rs:263`), and session/epoch validation (`crates/core/src/multipart/session.rs:757`) remain intact. No defence is weakened against §14.5 Write-path DoS / resource exhaustion, Torn write / half-commit observable, or Premature GC.
+- Abuse-case assertions remain intact: malformed admission records are refused (`crates/core/tests/multipart_budget_admission.rs:212`), referenced fragments remain protected (`crates/custodian/tests/gc.rs:288`), and the relocated deadline test still rejects starting expired work (`crates/core/src/multipart/stage/tests.rs:184`). No new test gap or threat-model update is warranted by these moves (§14.6–§14.7).
+
+Read-only review of the patch, target source, security policy, threat model, and relevant ADRs. Frozen `gate-logs/C4-ci.log` records passing relevant tests and the overall CI gate. No builds or tests were run for this review.
+<!-- pdca:leaf-complete -->
