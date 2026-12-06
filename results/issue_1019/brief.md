@@ -467,3 +467,19 @@ What needs the human:
 - **Ordering.** That plumbing edits `reconciliation.rs`/`retirement.rs`, which 1083's dispatch
   also edits. `Conflicts with` now names 1083, and the batch runs in three waves instead of two.
 - **Size.** The estimate rose to ≈90–140 KB.
+
+## Iteration 1 — carry-forward (from the previous attempt)
+- Sign-off rationale: Close the reproduced bug and the two test gaps; change nothing else (production logic and scope are sound, size is mostly tests). 1. Fix Doubt::settle (crates/core/src/multipart/expire.rs:429): once a successful read finds none of `puts` and nothing is still in flight, drop the cancelled attempts from `puts`, keeping any attempt that may still commit. Today a cancelled attempt that never landed, followed by a rival authorization, wrongly returns AuthorizedUnattributed and emits the operator-expire-authorized-unattributed audit line (cli.rs:3780); it must return AlreadyAuthorized. 2. Add (X) rows to crates/core/tests/multipart_abort.rs: - [Unknown{applied:false,may_still_commit:false}, RivalExpireFirst] -> AlreadyAuthorized (two commits attempted, no write attributed to this verb); - [Unknown{applied:false,may_still_commit:false}, Fail{transient:true}] -> Err(Stopped), not InDoubt; - [Unknown{applied:false,may_still_commit:false}, DeletedFirst] -> NoSuchUpload, not AbsentAfterDoubt. These must kill the "replace Doubt::settle with ()" mutant. 3. Add a relative --data-dir leg to crates/server/tests/multipart_operator_expire.rs, copied from abort's (crates/server/tests/multipart_operator_abort.rs:928-986), so the printed one-shot names the right store; must kill the cli.rs:3699 `==`->`!=` mutant.
+- Sign-off session carry-forward (captured live, before §9 flattened it):
+  Close the reproduced bug and the two test gaps; change nothing else (production logic and scope are sound, size is mostly tests).
+  1. Fix Doubt::settle (crates/core/src/multipart/expire.rs:429): once a successful read finds none of `puts` and nothing is still in flight, drop the cancelled attempts from `puts`, keeping any attempt that may still commit. Today a cancelled attempt that never landed, followed by a rival authorization, wrongly returns AuthorizedUnattributed and emits the operator-expire-authorized-unattributed audit line (cli.rs:3780); it must return AlreadyAuthorized.
+  2. Add (X) rows to crates/core/tests/multipart_abort.rs:
+     - [Unknown{applied:false,may_still_commit:false}, RivalExpireFirst] -> AlreadyAuthorized (two commits attempted, no write attributed to this verb);
+     - [Unknown{applied:false,may_still_commit:false}, Fail{transient:true}] -> Err(Stopped), not InDoubt;
+     - [Unknown{applied:false,may_still_commit:false}, DeletedFirst] -> NoSuchUpload, not AbsentAfterDoubt.
+     These must kill the "replace Doubt::settle with ()" mutant.
+  3. Add a relative --data-dir leg to crates/server/tests/multipart_operator_expire.rs, copied from abort's (crates/server/tests/multipart_operator_abort.rs:928-986), so the printed one-shot names the right store; must kill the cli.rs:3699 `==`->`!=` mutant.
+- Failing gate: C5 surviving mutants on the bundle diff (cargo mutants --in-diff) (advisory) — 76 mutants tested in 51m: 6 missed, 57 caught, 13 unviable
+- Failing gate: T4 batched multi-pass rubric review (3x codex, union, triaged) — review-branch: 1 blocking, 0 recorded-rejected, 0 noise-dropped -> /home/eddie/development/wyrd/wyrd-pdca/results/issue_
+- Full previous attempt preserved in `iteration-v1/` (patch.diff, build-notes.md, SUMMARY.md, check-*).
+- Address the above; do NOT re-attempt the rejected approach unchanged. Satisfy the brief's Success criterion (the end result).
