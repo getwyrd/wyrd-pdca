@@ -1,0 +1,7 @@
+Assets/boundaries touched: test-only D-server fragment availability and coordination registration leases (§14.1), exercising the D-server, operator-probe, and coordination boundaries (§14.2); no production boundary changes.
+
+- No security findings; this test-only diff has no production security effect. The retry helper accepts only `AddrInUse` failures and bounds attempts (`crates/server/tests/health_probe.rs:276`, `crates/server/tests/health_probe.rs:331`); the witness preserves backend health results (`crates/server/tests/health_probe.rs:192`). Existing assertions still require fail-closed readiness after errors and stalls, rejection beyond the probe concurrency bound, and registration revocation after a failed bind (`crates/server/tests/health_probe.rs:494`, `crates/server/tests/health_probe.rs:677`, `crates/server/tests/health_probe.rs:746`, `crates/server/tests/health_probe.rs:1029`). No defence is weakened under §14.4 Denial of service or §14.5 Write-path DoS / resource exhaustion; no abuse-case assertion is removed or newly required by this change (§14.6–§14.7). No dependency, credential handling, transport policy, or threat-model update is introduced.
+
+Read-only review against the target threat model, SECURITY.md, and relevant ADRs. Frozen `gate-logs/C4-ci.log` records all 14 health-probe tests passing. No builds or tests were run for this review.
+
+<!-- pdca:leaf-complete -->
