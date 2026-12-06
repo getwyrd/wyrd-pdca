@@ -1,0 +1,5 @@
+- NEEDS-HUMAN [impl] — `.github/workflows/mutants.yml:69`: A `move-only` label change on a merged PR can cancel an active nightly/manual full sweep. GitHub sets `github.ref` to the branch a merged PR was merged into ([GitHub ref documentation](https://docs.github.com/en/actions/reference/workflows-and-actions/variables)). Adding or removing `move-only` therefore selects `mutants-refs/heads/main` for a PR merged into `main`: this condition gives a unique suffix only to other labels. Workflow-level `cancel-in-progress` can cancel the full sweep before the closed-PR job guard skips `mutants-pr`. Isolate closed/merged PR label events as well, preserving the existing nightly/manual group. The two entries in the frozen T4 review log describe this same defect.
+
+No additional correctness, reuse, simplification, or efficiency findings. YAML parsing passed, all diff hunks match the target, and both job bodies remain unchanged apart from the PR job condition. GitHub runtime behavior was not exercised locally.
+
+<!-- pdca:leaf-complete -->
