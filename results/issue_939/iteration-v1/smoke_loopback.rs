@@ -1,0 +1,1894 @@
+//! Issue #939 (743.3): the `smoke` scenario, the capability matrix run against a live endpoint,
+//! touching only what it wrote.
+//!
+//! Every leg runs the **real binary** (`CARGO_BIN_EXE_wyrd-validate`) against a real Wyrd S3
+//! gateway served in-process on loopback (redb + `MemCoordination` + a local `FsChunkStore`,
+//! the composition `s3_client_roundtrip.rs` uses, with the buckets' markers seeded as
+//! `crates/server/tests/s3_list_objects.rs` seeds them), through a **recording relay**: a
+//! loopback forwarder that reads each whole request (the client opens one connection per
+//! request), records it, and then forwards it and records the gateway's answer, edits that
+//! answer on its way back (one byte of a body, one header), or answers the request itself. The
+//! relay's record is the oracle: what reached the wire, and who answered it. One worker and a
+//! one-second `--duration`, unless a leg says otherwise.
+//!
+//! * **(A)** against the gateway as it is: exit 0; the summary names every `required` and
+//!   `unsupported` row of `pre-0.1` with at least one pass; the relay saw each unsupported
+//!   operation answered by the gateway with the row's declared status and code, and each
+//!   required row's wire forms answered by the gateway (a PUT under the run prefix; a whole GET,
+//!   200; a ranged GET, 206; a GET with `If-None-Match` of the object's `ETag`, 304, and of
+//!   another strong tag, 200; a HEAD, 200; a single DELETE with no operation query, 204, then a
+//!   HEAD of that key, 404; a `POST ?delete`, 200, then a HEAD of each key it named, 404; both
+//!   listings of the run prefix, 200). Afterwards nothing is under the run prefix, and every key
+//!   outside it, in both of the test's buckets, holds the bytes it held before.
+//! * **(B)** a wrong success fails the run (exit 4, FAIL): the relay answers `CopyObject` 200 with
+//!   a `<CopyObjectResult>`; answers `GetBucketLocation` with a 200 head and cuts the body; flips
+//!   one byte of a whole GET's body; flips one byte of a 206 body. After a byte flip the run
+//!   sends nothing more, and every object it wrote is still on the gateway, as it PUT it, listed
+//!   as left in place.
+//! * **(C)** the release: `Server: wyrd/0.0.0+git.<sha>` is used `(from Server header)`;
+//!   `--server-version` wins `(given)`; `wyrd/unknown`, `+git.unknown`, `+git.unknown.dirty`
+//!   or no `Server` header is INCONCLUSIVE naming `--server-version`, nothing written;
+//!   `--server-version banana` is a usage error with no connection; `9.0.0` is INCONCLUSIVE
+//!   naming it, nothing written.
+//! * **(D)** it touches only what it wrote: an occupied run prefix refuses the run (exit 2,
+//!   nothing written, the planted object untouched); a bulk delete acknowledged in full and not
+//!   done is `oracle` with the keys left in place and named; `CreateBucket`, then `DeleteBucket`,
+//!   answered 2xx by the relay is `unexpected-support`, naming a bucket S3's rules forbid that is
+//!   not `--bucket`, every test bucket intact; a `--bucket` equal to the probe name is refused
+//!   with no connection; a probe-bucket listing answered 200 stops the run before any write; a
+//!   malformed `ETag` (`*`, `bare-etag`) on PUT and HEAD is `protocol` on `PutObject` and is never
+//!   sent back; every conditional GET answered 304 is `protocol` on the non-matching one.
+//! * **(E)** scale and arguments: `--duration 2s` passes after at least 2 s; `--workers 3` is
+//!   INCONCLUSIVE after the echo with no connection; `--duration 7x` and `--scenario endurance`
+//!   are usage errors with no connection; `s`, `m`, `h` and `d` each echo the right seconds.
+//!
+//! RED before #939: the binary resolves its configuration and exits 3 without a request, so
+//! every exit-0 and exit-4 assertion fails, as does every assertion on what the relay saw.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io::Read as _;
+use std::net::SocketAddr;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use futures_util::stream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+use wyrd_chunkstore_fs::FsChunkStore;
+use wyrd_coordination_mem::MemCoordination;
+use wyrd_gateway_s3::sigv4::Credentials as GatewayCredentials;
+use wyrd_gateway_s3::{S3Config, S3Gateway};
+use wyrd_metadata_redb::RedbMetadataStore;
+use wyrd_server::Gateway;
+use wyrd_traits::{MetadataStore, WriteBatch};
+use wyrd_validate::matrix::{DeclaredCode, Expected, Operation, PRE_0_1};
+use wyrd_validate::s3::{ListingError, NoResult};
+use wyrd_validate::{resolve_config, Deadlines, PutSource, S3Client};
+
+const ACCESS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
+const SECRET_KEY: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+const REGION: &str = "us-east-1";
+/// `--bucket`.
+const BUCKET: &str = "validate";
+/// A second bucket the test holds an object in, which no run names.
+const OTHER_BUCKET: &str = "validate-other";
+/// The gateway's chunk size: a realistic one, as `s3_client_roundtrip.rs`'s.
+const GATEWAY_CHUNK: usize = 256 * 1024;
+/// A build identity the gateway advertises as an untagged build would.
+const BUILD: &str = "0.0.0+git.0123abc";
+
+/// The FAIL exit status. `wyrd-validate` declares 0 to 3 already; FAIL is the next.
+const EXIT_FAIL: i32 = 4;
+const EXIT_OK: i32 = 0;
+const EXIT_USAGE: i32 = 2;
+const EXIT_INCONCLUSIVE: i32 = 3;
+
+/// The test's own bound on one run of the binary: far past what any leg takes.
+const RUN_LIMIT: Duration = Duration::from_secs(180);
+/// The test's own bound on one direct call.
+const STALL: Duration = Duration::from_secs(30);
+
+/// Keys planted outside every run prefix, with their bytes: in [`BUCKET`] one that shares the
+/// run id's text but not its `/` and one elsewhere, and one in [`OTHER_BUCKET`].
+fn planted(run_id: &str) -> Vec<(&'static str, String, Vec<u8>)> {
+    vec![
+        (
+            BUCKET,
+            "foreign/keep".to_string(),
+            b"not the run's".to_vec(),
+        ),
+        (BUCKET, format!("{run_id}x/neighbour"), vec![7u8; 3000]),
+        (OTHER_BUCKET, "held/object".to_string(), vec![9u8; 5000]),
+    ]
+}
+
+// --- the in-process gateway ----------------------------------------------------------------
+
+/// A Wyrd S3 gateway on an ephemeral loopback port. Field order is drop order: the serving task
+/// is aborted before its chunk store's directory is removed.
+struct GatewayFixture {
+    _tasks: JoinSet<()>,
+    addr: SocketAddr,
+    _dir: tempfile::TempDir,
+}
+
+/// Seed a `bucket:{name}` marker on the store, as `crates/server/tests/s3_list_objects.rs` does.
+async fn seed_bucket(meta: &RedbMetadataStore, name: &str) {
+    let key = format!("bucket:{name}").into_bytes();
+    let value = format!("{{\"name\":\"{name}\",\"created_millis\":0}}").into_bytes();
+    meta.commit(WriteBatch::new().put(key, value))
+        .await
+        .expect("commit bucket marker");
+}
+
+/// As `s3_client_roundtrip.rs`'s `start_gateway_with_chunk`, advertising `Server: wyrd/<version>`,
+/// with [`BUCKET`] and [`OTHER_BUCKET`] seeded and `run_id`'s [`planted`] objects written.
+async fn start_gateway(version: &str, run_id: &str) -> GatewayFixture {
+    let meta = RedbMetadataStore::in_memory().expect("redb");
+    for bucket in [BUCKET, OTHER_BUCKET] {
+        seed_bucket(&meta, bucket).await;
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let gateway = Arc::new(
+        Gateway::new(
+            meta,
+            FsChunkStore::open(dir.path()).expect("fs store"),
+            MemCoordination::new(),
+        )
+        .with_chunk_size(GATEWAY_CHUNK),
+    );
+    let mut config = S3Config::new(vec![GatewayCredentials {
+        access_key_id: ACCESS_KEY.to_string(),
+        secret_access_key: SECRET_KEY.to_string(),
+    }]);
+    config.server_version = version.to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = S3Gateway::new(gateway, config);
+    let mut tasks = JoinSet::new();
+    tasks.spawn(async move {
+        server.serve(listener).await.expect("serve");
+    });
+    let fixture = GatewayFixture {
+        _tasks: tasks,
+        addr,
+        _dir: dir,
+    };
+    for (bucket, key, bytes) in planted(run_id) {
+        put(&direct(&fixture, bucket), &key, &bytes).await;
+    }
+    fixture
+}
+
+// --- the test's own client, straight to the gateway ----------------------------------------
+
+/// A client for `bucket` on the gateway itself, never through a relay.
+fn direct(gateway: &GatewayFixture, bucket: &str) -> S3Client {
+    let endpoint = format!("http://{}", gateway.addr);
+    let pairs = [
+        ("--endpoint", endpoint.as_str()),
+        ("--region", REGION),
+        ("--bucket", bucket),
+        ("--scenario", "smoke"),
+        ("--duration", "1m"),
+        ("--workers", "1"),
+        ("--seed", "939"),
+        ("--out", "unused"),
+        ("--run-id", "smoke-loopback-test-client"),
+        ("--driver-placement", "loopback"),
+    ];
+    let args: Vec<String> = pairs
+        .iter()
+        .flat_map(|(flag, value)| [flag.to_string(), value.to_string()])
+        .collect();
+    let lookup = |name: &str| -> Option<OsString> {
+        match name {
+            "AWS_ACCESS_KEY_ID" => Some(ACCESS_KEY.into()),
+            "AWS_SECRET_ACCESS_KEY" => Some(SECRET_KEY.into()),
+            _ => None,
+        }
+    };
+    let config = resolve_config(&args, &lookup).expect("the configuration resolves");
+    S3Client::with_deadlines(
+        &config,
+        Deadlines {
+            connect: Duration::from_secs(5),
+            operation: Duration::from_secs(60),
+            body_idle: Duration::from_secs(10),
+            body: Duration::from_secs(60),
+        },
+    )
+}
+
+async fn put(client: &S3Client, key: &str, body: &[u8]) {
+    let piece = Bytes::copy_from_slice(body);
+    let source = PutSource::new(
+        body.len() as u64,
+        stream::iter([Ok::<_, std::io::Error>(piece)]),
+    );
+    timeout(STALL, client.put_object(key, source))
+        .await
+        .unwrap_or_else(|_| panic!("PUT {key} stalled"))
+        .unwrap_or_else(|e| panic!("PUT {key}: {e}"));
+}
+
+/// The object at `key`, or `None` when the gateway answers that there is none.
+async fn object(client: &S3Client, key: &str) -> Option<Vec<u8>> {
+    let mut body = match timeout(STALL, client.get_object(key))
+        .await
+        .unwrap_or_else(|_| panic!("GET {key} stalled"))
+    {
+        Ok(body) => body,
+        Err(wyrd_validate::S3Error::Service { status: 404, .. }) => return None,
+        Err(e) => panic!("GET {key}: {e}"),
+    };
+    let mut held = Vec::new();
+    while let Some(piece) = timeout(STALL, body.next_piece())
+        .await
+        .unwrap_or_else(|_| panic!("GET {key} body stalled"))
+        .unwrap_or_else(|e| panic!("GET {key} body: {e}"))
+    {
+        held.extend_from_slice(&piece);
+    }
+    Some(held)
+}
+
+/// Every key in `bucket` under `prefix` with its bytes, or `None` when the bucket has no record.
+async fn contents(
+    gateway: &GatewayFixture,
+    bucket: &str,
+    prefix: &str,
+) -> Option<BTreeMap<String, Vec<u8>>> {
+    let client = direct(gateway, bucket);
+    let listing = match timeout(STALL, client.list_objects_v2(prefix, 500))
+        .await
+        .expect("the listing stalled")
+    {
+        Ok(listing) => listing,
+        Err(ListingError::Page {
+            cause: NoResult::Answered(answer),
+            ..
+        }) if answer.head.status == 404 => return None,
+        Err(e) => panic!("listing {bucket}: {e}"),
+    };
+    let mut held = BTreeMap::new();
+    for entry in listing.entries {
+        let bytes = object(&client, &entry.key)
+            .await
+            .unwrap_or_else(|| panic!("{bucket}/{} listed and then not found", entry.key));
+        held.insert(entry.key, bytes);
+    }
+    Some(held)
+}
+
+/// Every key outside `run_id`'s prefix, in both buckets, with its bytes.
+async fn outside_the_run(gateway: &GatewayFixture, run_id: &str) -> BTreeMap<String, Vec<u8>> {
+    let prefix = format!("{run_id}/");
+    let mut all = BTreeMap::new();
+    for bucket in [BUCKET, OTHER_BUCKET] {
+        let held = contents(gateway, bucket, "")
+            .await
+            .unwrap_or_else(|| panic!("bucket {bucket} no longer exists"));
+        for (key, bytes) in held {
+            if !(bucket == BUCKET && key.starts_with(&prefix)) {
+                all.insert(format!("{bucket}/{key}"), bytes);
+            }
+        }
+    }
+    all
+}
+
+// --- the binary ----------------------------------------------------------------------------
+
+/// What one run of the binary did.
+#[derive(Debug)]
+struct Ran {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    wall: Duration,
+}
+
+impl Ran {
+    fn both(&self) -> String {
+        format!("{}\n{}", self.stdout, self.stderr)
+    }
+
+    fn expect_code(&self, code: i32, case: &str) {
+        assert_eq!(
+            self.code,
+            Some(code),
+            "{case}: exit status\nstdout:\n{}\nstderr:\n{}",
+            self.stdout,
+            self.stderr
+        );
+    }
+
+    fn expect_in_output(&self, needle: &str, case: &str) {
+        assert!(
+            self.both().contains(needle),
+            "{case}: {needle:?} not in the output\nstdout:\n{}\nstderr:\n{}",
+            self.stdout,
+            self.stderr
+        );
+    }
+}
+
+/// The ten required flags for a run against `endpoint` under `run_id`, with `overrides` in place
+/// of a flag's value, then `extra` flags appended.
+fn argv(
+    endpoint: SocketAddr,
+    run_id: &str,
+    overrides: &[(&str, &str)],
+    extra: &[(&str, &str)],
+) -> Vec<String> {
+    let endpoint = format!("http://{endpoint}");
+    let base = [
+        ("endpoint", endpoint.as_str()),
+        ("region", REGION),
+        ("bucket", BUCKET),
+        ("scenario", "smoke"),
+        ("duration", "1s"),
+        ("workers", "1"),
+        ("seed", "939"),
+        ("out", "unused"),
+        ("run-id", run_id),
+        ("driver-placement", "loopback"),
+    ];
+    let mut args = Vec::new();
+    for (flag, value) in base {
+        let value = overrides
+            .iter()
+            .find(|(name, _)| *name == flag)
+            .map_or(value, |(_, value)| value);
+        args.extend([format!("--{flag}"), value.to_string()]);
+    }
+    for (flag, value) in extra {
+        args.extend([format!("--{flag}"), (*value).to_string()]);
+    }
+    args
+}
+
+/// Run the real binary with `args` and only the AWS credential pair in its environment (plus
+/// `LLVM_PROFILE_FILE` under a coverage run, as `cli_surface.rs` passes it), bounded by
+/// [`RUN_LIMIT`]: past it the child is killed and the test fails.
+async fn run(args: Vec<String>) -> Ran {
+    tokio::task::spawn_blocking(move || {
+        let started = Instant::now();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_wyrd-validate"));
+        command
+            .args(&args)
+            .env_clear()
+            .env("AWS_ACCESS_KEY_ID", ACCESS_KEY)
+            .env("AWS_SECRET_ACCESS_KEY", SECRET_KEY)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            command.env("LLVM_PROFILE_FILE", profile);
+        }
+        let mut child = command.spawn().expect("spawn wyrd-validate");
+        let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut held = Vec::new();
+                if let Some(mut pipe) = pipe {
+                    let _ = pipe.read_to_end(&mut held);
+                }
+                String::from_utf8_lossy(&held).into_owned()
+            })
+        };
+        let stdout = drain(child.stdout.take().map(|p| Box::new(p) as _));
+        let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("wait for wyrd-validate") {
+                break status;
+            }
+            if started.elapsed() > RUN_LIMIT {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("wyrd-validate ran past {RUN_LIMIT:?}: {args:?}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        Ran {
+            code: status.code(),
+            stdout: stdout.join().expect("stdout reader"),
+            stderr: stderr.join().expect("stderr reader"),
+            wall: started.elapsed(),
+        }
+    })
+    .await
+    .expect("the run's task")
+}
+
+/// Run `smoke` through `relay` under `run_id`.
+async fn smoke(
+    relay: &Relay,
+    run_id: &str,
+    overrides: &[(&str, &str)],
+    extra: &[(&str, &str)],
+) -> Ran {
+    run(argv(relay.addr, run_id, overrides, extra)).await
+}
+
+// --- the relay -----------------------------------------------------------------------------
+
+/// One request as the relay read it.
+#[derive(Debug, Clone)]
+struct Request {
+    method: String,
+    /// The path, percent-decoded.
+    path: String,
+    /// Each query parameter, name and value percent-decoded, in order.
+    query: Vec<(String, String)>,
+    /// Each header line, the name lowercased.
+    headers: Vec<(String, String)>,
+    /// The body with its framing off (a chunked or an `aws-chunked` one's chunks put together).
+    body: Vec<u8>,
+}
+
+impl Request {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(field, _)| field == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn param(&self, name: &str) -> Option<&str> {
+        self.query
+            .iter()
+            .find(|(field, _)| field == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Whether the query carries a parameter beyond `x-id`, which the SDK adds to name the
+    /// operation and which no S3 server routes by.
+    fn has_operation_query(&self) -> bool {
+        self.query.iter().any(|(name, _)| name != "x-id")
+    }
+
+    /// The bucket the path names, and the key when it names one.
+    fn target(&self) -> (&str, Option<&str>) {
+        let trimmed = self.path.trim_start_matches('/');
+        match trimmed.split_once('/') {
+            Some((bucket, key)) if !key.is_empty() => (bucket, Some(key)),
+            Some((bucket, _)) => (bucket, None),
+            None => (trimmed, None),
+        }
+    }
+
+    /// The key, when the request names one in [`BUCKET`].
+    fn key(&self) -> Option<&str> {
+        match self.target() {
+            (bucket, key) if bucket == BUCKET => key,
+            _ => None,
+        }
+    }
+
+    fn is_mutating(&self) -> bool {
+        matches!(self.method.as_str(), "PUT" | "POST" | "DELETE")
+    }
+
+    /// The operation the request is, by its method, target, query and copy-source header.
+    fn operation(&self) -> Operation {
+        let (bucket, key) = self.target();
+        let has = |name: &str| self.param(name).is_some();
+        match (key.is_some(), self.method.as_str()) {
+            (true, "PUT") if self.header("x-amz-copy-source").is_some() => Operation::CopyObject,
+            (true, "PUT") if has("partNumber") || has("uploadId") => Operation::UploadPart,
+            (true, "PUT") => Operation::PutObject,
+            (true, "POST") if has("uploads") => Operation::CreateMultipartUpload,
+            (true, "POST") => Operation::CompleteMultipartUpload,
+            (true, "DELETE") if has("uploadId") => Operation::AbortMultipartUpload,
+            (true, "DELETE") => Operation::DeleteObject,
+            (true, "GET") if has("uploadId") => Operation::ListParts,
+            (true, "GET") if self.header("range").is_some() => Operation::GetObjectRanged,
+            (true, "GET") => Operation::GetObject,
+            (true, _) => Operation::HeadObject,
+            (false, "GET") if bucket.is_empty() => Operation::ListBuckets,
+            (false, "GET") if has("location") => Operation::GetBucketLocation,
+            (false, "GET") if has("uploads") => Operation::ListMultipartUploads,
+            (false, "GET") if self.param("list-type") == Some("2") => Operation::ListObjectsV2,
+            (false, "GET") => Operation::ListObjects,
+            (false, "POST") => Operation::DeleteObjects,
+            (false, "PUT") => Operation::CreateBucket,
+            (false, "DELETE") => Operation::DeleteBucket,
+            (false, _) => Operation::HeadBucket,
+        }
+    }
+
+    /// The `<Key>`s a `<Delete>` body names.
+    fn delete_keys(&self) -> Vec<String> {
+        let text = String::from_utf8_lossy(&self.body).into_owned();
+        let document = roxmltree::Document::parse(&text).expect("a <Delete> document");
+        document
+            .descendants()
+            .filter(|node| node.has_tag_name("Key"))
+            .map(|node| node.text().unwrap_or_default().to_string())
+            .collect()
+    }
+}
+
+/// An answer as the client got it.
+#[derive(Debug, Clone)]
+struct Reply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(field, _)| field == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// The `<Code>` of an `<Error>` body, if it is one.
+    fn code(&self) -> Option<String> {
+        let text = String::from_utf8_lossy(&self.body).into_owned();
+        let document = roxmltree::Document::parse(&text).ok()?;
+        document
+            .descendants()
+            .find(|node| node.has_tag_name("Code"))
+            .and_then(|node| node.text())
+            .map(str::to_string)
+    }
+}
+
+/// Who answered a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum By {
+    Gateway,
+    Relay,
+}
+
+/// One request and the answer the client got.
+#[derive(Debug, Clone)]
+struct Exchange {
+    request: Request,
+    reply: Option<Reply>,
+    by: By,
+    /// Whether the relay changed a byte of the gateway's body.
+    flipped: bool,
+}
+
+/// What the relay does with the gateway's answer on its way back.
+#[derive(Clone)]
+enum Edit {
+    None,
+    /// Change one byte of the body (the first), status and every header kept, while `armed`;
+    /// the first body with a byte in it disarms it. A `Content-Length` body only.
+    FlipByte(Arc<AtomicBool>),
+    /// Set header `name` to `value`, in place.
+    SetHeader(&'static str, String),
+    /// Remove every line of header `name`.
+    Strip(&'static str),
+}
+
+/// What the relay does with one request.
+enum Act {
+    Forward(Edit),
+    /// Answer with exactly these bytes and close: the request never reaches the gateway.
+    Answer(Vec<u8>),
+}
+
+type Policy = Arc<dyn Fn(&Request) -> Act + Send + Sync>;
+
+/// The recording relay in front of the gateway: owned, and aborted on drop.
+struct Relay {
+    addr: SocketAddr,
+    exchanges: Arc<Mutex<Vec<Exchange>>>,
+    accepted: Arc<AtomicUsize>,
+    _task: JoinSet<()>,
+}
+
+impl Relay {
+    async fn start(upstream: SocketAddr, policy: Policy) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("relay bind");
+        let addr = listener.local_addr().expect("relay addr");
+        let exchanges = Arc::new(Mutex::new(Vec::new()));
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let (record, count) = (Arc::clone(&exchanges), Arc::clone(&accepted));
+        let mut task = JoinSet::new();
+        task.spawn(async move {
+            // Owned by the accept loop, so every connection's task goes with the relay.
+            let mut connections = JoinSet::new();
+            while let Ok((client, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                connections.spawn(relay_one(
+                    client,
+                    upstream,
+                    Arc::clone(&policy),
+                    Arc::clone(&record),
+                ));
+            }
+        });
+        Self {
+            addr,
+            exchanges,
+            accepted,
+            _task: task,
+        }
+    }
+
+    /// A relay that forwards everything as the gateway answers it.
+    async fn free(upstream: SocketAddr) -> Self {
+        Self::start(upstream, Arc::new(|_: &Request| Act::Forward(Edit::None))).await
+    }
+
+    fn exchanges(&self) -> Vec<Exchange> {
+        self.exchanges.lock().expect("relay lock").clone()
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+
+    fn mutating(&self) -> Vec<Exchange> {
+        self.exchanges()
+            .into_iter()
+            .filter(|exchange| exchange.request.is_mutating())
+            .collect()
+    }
+}
+
+/// One connection: read the whole request and record it, then act on it. The reply is recorded
+/// before it is written, so the record holds it by the time the client has it.
+async fn relay_one(
+    mut client: TcpStream,
+    upstream: SocketAddr,
+    policy: Policy,
+    record: Arc<Mutex<Vec<Exchange>>>,
+) {
+    let Ok((request, raw)) = read_request(&mut client).await else {
+        return;
+    };
+    let act = policy(&request);
+    let head_request = request.method == "HEAD";
+    let index = {
+        let mut record = record.lock().expect("relay lock");
+        record.push(Exchange {
+            request,
+            reply: None,
+            by: By::Gateway,
+            flipped: false,
+        });
+        record.len() - 1
+    };
+    let (bytes, by, flipped) = match act {
+        Act::Answer(bytes) => (bytes, By::Relay, false),
+        Act::Forward(edit) => {
+            let Ok(mut gateway) = TcpStream::connect(upstream).await else {
+                return;
+            };
+            if gateway.write_all(&raw).await.is_err() {
+                return;
+            }
+            let Ok(mut bytes) = read_response(&mut gateway, head_request).await else {
+                return;
+            };
+            let flipped = apply(&edit, &mut bytes);
+            (bytes, By::Gateway, flipped)
+        }
+    };
+    {
+        let mut record = record.lock().expect("relay lock");
+        let exchange = &mut record[index];
+        exchange.reply = Some(parse_reply(&bytes, head_request));
+        exchange.by = by;
+        exchange.flipped = flipped;
+    }
+    let _ = client.write_all(&bytes).await;
+    let _ = client.shutdown().await;
+}
+
+async fn read_more(stream: &mut TcpStream, buf: &mut Vec<u8>) -> std::io::Result<()> {
+    if stream.read_buf(buf).await? == 0 {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// The index of the next CRLF at or after `from`, reading more as needed.
+async fn line_end(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    from: usize,
+) -> std::io::Result<usize> {
+    loop {
+        if let Some(i) = find(&buf[from..], b"\r\n") {
+            return Ok(from + i);
+        }
+        read_more(stream, buf).await?;
+    }
+}
+
+/// The size a chunk's size line gives.
+fn chunk_size(line: &[u8]) -> usize {
+    let line = String::from_utf8_lossy(line);
+    let size = line.split(';').next().unwrap_or_default().trim();
+    usize::from_str_radix(size, 16).expect("a hex chunk size")
+}
+
+/// Read a chunked body starting at `pos` to the end of its trailer section; the index past it.
+async fn read_chunked(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    mut pos: usize,
+) -> std::io::Result<usize> {
+    loop {
+        let end = line_end(stream, buf, pos).await?;
+        let size = chunk_size(&buf[pos..end]);
+        if size == 0 {
+            let mut line = end + 2;
+            loop {
+                let end = line_end(stream, buf, line).await?;
+                if end == line {
+                    return Ok(end + 2);
+                }
+                line = end + 2;
+            }
+        }
+        let next = end + 2 + size + 2;
+        while buf.len() < next {
+            read_more(stream, buf).await?;
+        }
+        pos = next;
+    }
+}
+
+/// Header lines of a head (after its first line), names lowercased.
+fn header_lines(head: &str) -> Vec<(String, String)> {
+    head.split("\r\n")
+        .skip(1)
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            Some((name.trim().to_ascii_lowercase(), value.trim().to_string()))
+        })
+        .collect()
+}
+
+fn header_of<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(field, _)| field == name)
+        .map(|(_, value)| value.as_str())
+}
+
+fn is_chunked(headers: &[(String, String)]) -> bool {
+    header_of(headers, "transfer-encoding").is_some_and(|te| te.eq_ignore_ascii_case("chunked"))
+}
+
+/// A chunked body's payload.
+fn unchunked(mut rest: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    while let Some(end) = find(rest, b"\r\n") {
+        let size = chunk_size(&rest[..end]);
+        if size == 0 || rest.len() < end + 2 + size {
+            break;
+        }
+        payload.extend_from_slice(&rest[end + 2..end + 2 + size]);
+        rest = rest.get(end + 2 + size + 2..).unwrap_or_default();
+    }
+    payload
+}
+
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .and_then(|pair| std::str::from_utf8(pair).ok())
+            .and_then(|pair| u8::from_str_radix(pair, 16).ok());
+        match (bytes[i], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Read one whole request, head and body, and parse it; with every byte as read. A request
+/// that asks for `100-continue` is told to go on, so its body follows.
+async fn read_request(stream: &mut TcpStream) -> std::io::Result<(Request, Vec<u8>)> {
+    let mut buf = Vec::with_capacity(8192);
+    let head_end = loop {
+        if let Some(i) = find(&buf, b"\r\n\r\n") {
+            break i + 4;
+        }
+        read_more(stream, &mut buf).await?;
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let headers = header_lines(&head);
+    if header_of(&headers, "expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue")) {
+        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+    }
+    let end = if is_chunked(&headers) {
+        read_chunked(stream, &mut buf, head_end).await?
+    } else {
+        let len: usize = header_of(&headers, "content-length").map_or(0, |len| {
+            len.parse().expect("a numeric request Content-Length")
+        });
+        while buf.len() < head_end + len {
+            read_more(stream, &mut buf).await?;
+        }
+        head_end + len
+    };
+    buf.truncate(end);
+    let framed = &buf[head_end..];
+    let aws_chunked = header_of(&headers, "content-encoding")
+        .is_some_and(|ce| ce.to_ascii_lowercase().contains("aws-chunked"));
+    let body = if is_chunked(&headers) || aws_chunked {
+        unchunked(framed)
+    } else {
+        framed.to_vec()
+    };
+    let line = head.split("\r\n").next().unwrap_or_default();
+    let mut parts = line.split(' ');
+    let method = parts.next().unwrap_or_default().to_string();
+    let target = parts.next().unwrap_or_default();
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let query = query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            (percent_decoded(name), percent_decoded(value))
+        })
+        .collect();
+    let request = Request {
+        method,
+        path: percent_decoded(path),
+        query,
+        headers,
+        body,
+    };
+    Ok((request, buf))
+}
+
+/// Read one whole response, every byte as sent, past any interim `1xx`.
+async fn read_response(stream: &mut TcpStream, head_request: bool) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(8192);
+    loop {
+        let head_end = loop {
+            if let Some(i) = find(&buf, b"\r\n\r\n") {
+                break i + 4;
+            }
+            read_more(stream, &mut buf).await?;
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+        let status = status_of(&head);
+        if (100..200).contains(&status) {
+            buf.drain(..head_end);
+            continue;
+        }
+        let headers = header_lines(&head);
+        let end = if head_request || status == 204 || status == 304 {
+            head_end
+        } else if is_chunked(&headers) {
+            read_chunked(stream, &mut buf, head_end).await?
+        } else if let Some(len) = header_of(&headers, "content-length") {
+            let len: usize = len.parse().expect("a numeric response Content-Length");
+            while buf.len() < head_end + len {
+                read_more(stream, &mut buf).await?;
+            }
+            head_end + len
+        } else {
+            while read_more(stream, &mut buf).await.is_ok() {}
+            buf.len()
+        };
+        buf.truncate(end);
+        return Ok(buf);
+    }
+}
+
+fn status_of(head: &str) -> u16 {
+    head.split(' ')
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .expect("a status line")
+}
+
+/// What the client got, read back from the bytes written to it.
+fn parse_reply(bytes: &[u8], head_request: bool) -> Reply {
+    let head_end = find(bytes, b"\r\n\r\n").map_or(bytes.len(), |i| i + 4);
+    let head = String::from_utf8_lossy(&bytes[..head_end]).into_owned();
+    let headers = header_lines(&head);
+    let framed = if head_request {
+        &[][..]
+    } else {
+        &bytes[head_end..]
+    };
+    let body = if is_chunked(&headers) {
+        unchunked(framed)
+    } else {
+        framed.to_vec()
+    };
+    Reply {
+        status: status_of(&head),
+        headers,
+        body,
+    }
+}
+
+/// Apply `edit` to the response `bytes`; whether a body byte was changed.
+fn apply(edit: &Edit, bytes: &mut Vec<u8>) -> bool {
+    let head_end = find(bytes, b"\r\n\r\n").expect("a response head") + 4;
+    let head = String::from_utf8_lossy(&bytes[..head_end]).into_owned();
+    let rewrite = |bytes: &mut Vec<u8>, lines: Vec<String>| {
+        let mut new_head = lines.join("\r\n");
+        new_head.push_str("\r\n\r\n");
+        bytes.splice(..head_end, new_head.into_bytes());
+    };
+    let lines: Vec<String> = head
+        .trim_end_matches("\r\n")
+        .split("\r\n")
+        .map(str::to_string)
+        .collect();
+    let named = |line: &str, name: &str| {
+        line.split_once(':')
+            .is_some_and(|(field, _)| field.trim().eq_ignore_ascii_case(name))
+    };
+    match edit {
+        Edit::None => false,
+        Edit::FlipByte(armed) => {
+            if bytes.len() == head_end || !armed.load(Ordering::SeqCst) {
+                return false;
+            }
+            assert!(
+                !is_chunked(&header_lines(&head)),
+                "the gateway framed this body chunked; the flip edits a Content-Length body"
+            );
+            armed.store(false, Ordering::SeqCst);
+            bytes[head_end] ^= 0x01;
+            true
+        }
+        Edit::SetHeader(name, value) => {
+            let lines = lines
+                .into_iter()
+                .map(|line| {
+                    if named(&line, name) {
+                        format!("{name}: {value}")
+                    } else {
+                        line
+                    }
+                })
+                .collect();
+            rewrite(bytes, lines);
+            false
+        }
+        Edit::Strip(name) => {
+            let lines = lines
+                .into_iter()
+                .filter(|line| !named(line, name))
+                .collect();
+            rewrite(bytes, lines);
+            false
+        }
+    }
+}
+
+/// A complete answer of the relay's own: status line, an `x-amz-request-id`, `headers`, a
+/// `Content-Length` of `body`, and `body`.
+fn answer(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+    let mut text =
+        format!("HTTP/1.1 {status}\r\nx-amz-request-id: 0123456789ABCDEF0123456789ABCDEF\r\n");
+    for (name, value) in headers {
+        text.push_str(&format!("{name}: {value}\r\n"));
+    }
+    text.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+    let mut bytes = text.into_bytes();
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+const XML_DECL: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+const S3_NS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
+
+// --- checks on the record --------------------------------------------------------------------
+
+/// Whether S3's bucket-naming rules allow `name` (the general-purpose bucket rules): 3 to 63
+/// bytes of lower-case letters, digits, `.` and `-`, starting and ending with a letter or digit,
+/// no two adjacent dots, not an IPv4 address, and none of the reserved prefixes and suffixes.
+fn s3_allows_bucket_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let allowed = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'.' || *b == b'-';
+    let edge = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let ip = name.split('.').count() == 4 && name.split('.').all(|part| part.parse::<u8>().is_ok());
+    (3..=63).contains(&bytes.len())
+        && bytes.iter().all(allowed)
+        && edge(bytes.first())
+        && edge(bytes.last())
+        && !name.contains("..")
+        && !ip
+        && !["xn--", "sthree-", "amzn-s3-demo-"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        && !["-s3alias", "--ol-s3", ".mrap", "--x-s3", "--table-s3"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+}
+
+/// `smoke`'s report names `row` with at least one pass.
+fn assert_row_passed(ran: &Ran, operation: Operation) {
+    let lead = format!("  row {operation:?} (");
+    let line = ran
+        .stdout
+        .lines()
+        .find(|line| line.starts_with(&lead))
+        .unwrap_or_else(|| panic!("the summary does not name {operation:?}:\n{}", ran.stdout));
+    let passes: usize = line
+        .rsplit_once(": ")
+        .and_then(|(_, tail)| tail.strip_suffix(" passed"))
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| panic!("{operation:?}'s line states no pass count: {line:?}"));
+    assert!(passes >= 1, "{operation:?} passed no exercise: {line:?}");
+}
+
+/// The run's report lists `key` as left in place.
+fn assert_left_in_place(ran: &Ran, key: &str) {
+    ran.expect_in_output(&format!("left in place: {key:?}"), "left in place");
+}
+
+/// The answer the client got to `exchange`, which must exist.
+fn reply(exchange: &Exchange) -> &Reply {
+    exchange
+        .reply
+        .as_ref()
+        .unwrap_or_else(|| panic!("no answer reached the client: {:?}", exchange.request))
+}
+
+/// Some exchange in `record` the gateway answered, of `what`, with `status`.
+fn assert_gateway_answered(
+    record: &[Exchange],
+    what: &str,
+    status: u16,
+    is: impl Fn(&Exchange) -> bool,
+) {
+    let found: Vec<&Exchange> = record.iter().filter(|e| is(e)).collect();
+    assert!(!found.is_empty(), "the relay saw no {what}");
+    assert!(
+        found
+            .iter()
+            .any(|e| e.by == By::Gateway && reply(e).status == status),
+        "no {what} was answered {status} by the gateway: {:?}",
+        found
+            .iter()
+            .map(|e| (e.by, reply(e).status))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// The PUT of `key` the relay saw, and what it sent.
+fn put_body(record: &[Exchange], key: &str) -> Vec<u8> {
+    record
+        .iter()
+        .find(|e| e.request.operation() == Operation::PutObject && e.request.key() == Some(key))
+        .map(|e| e.request.body.clone())
+        .unwrap_or_else(|| panic!("the relay saw no PUT of {key:?}"))
+}
+
+/// The keys of every object PUT the relay saw under `run_id`'s prefix.
+fn put_keys(record: &[Exchange], run_id: &str) -> Vec<String> {
+    let prefix = format!("{run_id}/");
+    record
+        .iter()
+        .filter(|e| e.request.operation() == Operation::PutObject)
+        .filter_map(|e| e.request.key())
+        .filter(|key| key.starts_with(&prefix))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A FAIL that stopped at a byte flip: nothing after the flipped exchange, and every object the
+/// run PUT still on the gateway as it sent it, listed as left in place.
+async fn assert_stopped_and_preserved(
+    ran: &Ran,
+    relay: &Relay,
+    gateway: &GatewayFixture,
+    run_id: &str,
+) {
+    let record = relay.exchanges();
+    let flipped = record
+        .iter()
+        .position(|e| e.flipped)
+        .expect("the relay flipped a byte");
+    assert_eq!(
+        flipped,
+        record.len() - 1,
+        "the run sent requests after the wrong bytes: {:?}",
+        record[flipped + 1..]
+            .iter()
+            .map(|e| (&e.request.method, &e.request.path))
+            .collect::<Vec<_>>()
+    );
+    let client = direct(gateway, BUCKET);
+    let keys = put_keys(&record, run_id);
+    assert!(!keys.is_empty(), "the run PUT nothing");
+    for key in keys {
+        let sent = put_body(&record, &key);
+        assert_eq!(
+            object(&client, &key).await.as_deref(),
+            Some(sent.as_slice()),
+            "{key:?} is not on the gateway as the run PUT it"
+        );
+        assert_left_in_place(ran, &key);
+    }
+    assert!(
+        !ran.stdout.contains("left in place: nothing"),
+        "the report says nothing was left:\n{}",
+        ran.stdout
+    );
+}
+
+// --- (A) PASS against loopback -------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_smoke_run_passes_against_loopback_and_leaves_nothing_but_what_was_there() {
+    let run_id = "smoke-a";
+    let gateway = start_gateway(BUILD, run_id).await;
+    let before = outside_the_run(&gateway, run_id).await;
+    let relay = Relay::free(gateway.addr).await;
+
+    let ran = smoke(&relay, run_id, &[], &[]).await;
+    ran.expect_code(EXIT_OK, "(A)");
+    ran.expect_in_output(
+        &format!("server-version = {BUILD} (from Server header)"),
+        "(A)/(C) the Server header is used",
+    );
+    for row in PRE_0_1.rows() {
+        if matches!(
+            row.expected,
+            Expected::Required | Expected::Unsupported { .. }
+        ) {
+            assert_row_passed(&ran, row.operation);
+        }
+    }
+
+    let record = relay.exchanges();
+    let prefix = format!("{run_id}/");
+    let under_run = |e: &Exchange| e.request.key().is_some_and(|key| key.starts_with(&prefix));
+
+    // Every unsupported operation, answered by the gateway as its row declares.
+    for row in PRE_0_1.rows() {
+        let Expected::Unsupported { status, code, .. } = row.expected else {
+            continue;
+        };
+        let sent: Vec<&Exchange> = record
+            .iter()
+            .filter(|e| e.request.operation() == row.operation)
+            .collect();
+        assert!(
+            !sent.is_empty(),
+            "the relay saw no {:?} request",
+            row.operation
+        );
+        for exchange in sent {
+            assert_eq!(exchange.by, By::Gateway, "{:?}", row.operation);
+            let got = reply(exchange);
+            assert_eq!(got.status, status, "{:?} status", row.operation);
+            match code {
+                DeclaredCode::Code(code) => {
+                    assert_eq!(
+                        got.code().as_deref(),
+                        Some(code),
+                        "{:?} code",
+                        row.operation
+                    )
+                }
+                DeclaredCode::NoBody => {
+                    assert!(got.body.is_empty(), "{:?} carried a body", row.operation)
+                }
+            }
+        }
+    }
+
+    // Every required row's wire forms, answered by the gateway.
+    let etag_of = |key: &str| -> String {
+        record
+            .iter()
+            .find(|e| e.request.operation() == Operation::PutObject && e.request.key() == Some(key))
+            .and_then(|e| reply(e).header("etag").map(str::to_string))
+            .unwrap_or_else(|| panic!("no PUT of {key:?} answered with an ETag"))
+    };
+    assert_gateway_answered(&record, "PUT under the run prefix", 200, |e| {
+        e.request.operation() == Operation::PutObject && under_run(e)
+    });
+    assert_gateway_answered(&record, "whole GET", 200, |e| {
+        e.request.operation() == Operation::GetObject
+            && under_run(e)
+            && e.request.header("if-none-match").is_none()
+            && !e.request.has_operation_query()
+    });
+    assert_gateway_answered(&record, "ranged GET", 206, |e| {
+        e.request.operation() == Operation::GetObjectRanged
+            && under_run(e)
+            && e.request.header("range").is_some_and(|range| {
+                range
+                    .strip_prefix("bytes=")
+                    .and_then(|span| span.split_once('-'))
+                    .is_some_and(|(a, b)| a.parse::<u64>().is_ok() && b.parse::<u64>().is_ok())
+            })
+    });
+    assert_gateway_answered(
+        &record,
+        "If-None-Match GET of the object's ETag",
+        304,
+        |e| {
+            e.request.operation() == Operation::GetObject
+                && under_run(e)
+                && e.request.header("if-none-match")
+                    == Some(etag_of(e.request.key().unwrap_or_default()).as_str())
+        },
+    );
+    assert_gateway_answered(
+        &record,
+        "If-None-Match GET of another strong tag",
+        200,
+        |e| {
+            e.request.operation() == Operation::GetObject
+                && under_run(e)
+                && e.request.header("if-none-match").is_some_and(|tag| {
+                    tag.len() >= 2
+                        && tag.starts_with('"')
+                        && tag.ends_with('"')
+                        && tag != etag_of(e.request.key().unwrap_or_default())
+                })
+        },
+    );
+    assert_gateway_answered(&record, "HEAD of a run key", 200, |e| {
+        e.request.operation() == Operation::HeadObject && under_run(e)
+    });
+    // A single DELETE with no operation query, 204, then a HEAD of that key, 404.
+    let deletes: Vec<usize> = record
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            e.request.operation() == Operation::DeleteObject
+                && under_run(e)
+                && !e.request.has_operation_query()
+                && e.by == By::Gateway
+                && reply(e).status == 204
+        })
+        .map(|(i, _)| i)
+        .collect();
+    assert!(
+        !deletes.is_empty(),
+        "the relay saw no single DELETE answered 204"
+    );
+    assert!(
+        deletes.iter().any(|&i| {
+            let key = record[i].request.key();
+            record[i + 1..].iter().any(|e| {
+                e.request.operation() == Operation::HeadObject
+                    && e.request.key() == key
+                    && e.by == By::Gateway
+                    && reply(e).status == 404
+            })
+        }),
+        "no single DELETE was followed by a HEAD of its key answered 404"
+    );
+    // A `POST ?delete`, 200, then a HEAD of each key it named, 404.
+    let bulk: Vec<usize> = record
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            e.request.operation() == Operation::DeleteObjects
+                && e.request.target().0 == BUCKET
+                && e.request.param("delete").is_some()
+                && e.by == By::Gateway
+                && reply(e).status == 200
+        })
+        .map(|(i, _)| i)
+        .collect();
+    assert!(
+        !bulk.is_empty(),
+        "the relay saw no POST ?delete answered 200"
+    );
+    assert!(
+        bulk.iter().any(|&i| {
+            let keys = record[i].request.delete_keys();
+            !keys.is_empty()
+                && keys.iter().all(|key| {
+                    record[i + 1..].iter().any(|e| {
+                        e.request.operation() == Operation::HeadObject
+                            && e.request.key() == Some(key.as_str())
+                            && e.by == By::Gateway
+                            && reply(e).status == 404
+                    })
+                })
+        }),
+        "no bulk delete was followed by a 404 HEAD of every key it named"
+    );
+    for (operation, what) in [
+        (Operation::ListObjectsV2, "ListObjectsV2 (list-type=2)"),
+        (Operation::ListObjects, "ListObjects v1 (no list-type)"),
+    ] {
+        assert_gateway_answered(&record, what, 200, |e| {
+            e.request.operation() == operation
+                && e.request.target().0 == BUCKET
+                && e.request.param("prefix") == Some(prefix.as_str())
+        });
+    }
+
+    // Nothing is left under the run prefix, and nothing outside it changed.
+    assert_eq!(
+        contents(&gateway, BUCKET, &prefix).await,
+        Some(BTreeMap::new()),
+        "keys are left under {prefix}"
+    );
+    assert_eq!(
+        outside_the_run(&gateway, run_id).await,
+        before,
+        "a key outside the run prefix was written or changed"
+    );
+    for exchange in record.iter().filter(|e| e.request.is_mutating()) {
+        let request = &exchange.request;
+        let (bucket, key) = request.target();
+        let mine = match (request.operation(), key) {
+            (_, Some(key)) => bucket == BUCKET && key.starts_with(&prefix),
+            (Operation::DeleteObjects, None) => {
+                bucket == BUCKET
+                    && request
+                        .delete_keys()
+                        .iter()
+                        .all(|key| key.starts_with(&prefix))
+            }
+            (Operation::CreateBucket | Operation::DeleteBucket, None) => {
+                bucket != BUCKET && bucket != OTHER_BUCKET && !s3_allows_bucket_name(bucket)
+            }
+            _ => false,
+        };
+        assert!(mine, "a write reached past the run's own keys: {request:?}");
+    }
+}
+
+// --- (B) a wrong success fails the run -----------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b_a_copy_object_answered_200_is_unexpected_support() {
+    let run_id = "smoke-b1";
+    let gateway = start_gateway(BUILD, run_id).await;
+    let body = format!(
+        "{XML_DECL}<CopyObjectResult xmlns=\"{S3_NS}\"><LastModified>2026-11-04T00:00:00.000Z\
+         </LastModified><ETag>\"d41d8cd98f00b204e9800998ecf8427e\"</ETag></CopyObjectResult>"
+    );
+    let policy: Policy = Arc::new(move |request: &Request| {
+        if request.operation() == Operation::CopyObject {
+            Act::Answer(answer(
+                "200 OK",
+                &[("Content-Type", "application/xml")],
+                body.as_bytes(),
+            ))
+        } else {
+            Act::Forward(Edit::None)
+        }
+    });
+    let relay = Relay::start(gateway.addr, policy).await;
+    let ran = smoke(&relay, run_id, &[], &[]).await;
+    ran.expect_code(EXIT_FAIL, "(B)(i)");
+    ran.expect_in_output("fatal: unexpected-support on CopyObject", "(B)(i)");
+    assert!(
+        relay
+            .exchanges()
+            .iter()
+            .any(|e| e.request.operation() == Operation::CopyObject && e.by == By::Relay),
+        "(B)(i): the run sent no CopyObject"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b_a_get_bucket_location_200_cut_mid_body_is_still_unexpected_support() {
+    let run_id = "smoke-b2";
+    let gateway = start_gateway(BUILD, run_id).await;
+    let policy: Policy = Arc::new(|request: &Request| {
+        if request.operation() == Operation::GetBucketLocation {
+            // A 200 head declaring 200 bytes, 40 of them, then the connection closed.
+            let mut cut = answer(
+                "200 OK",
+                &[("Content-Type", "application/xml")],
+                &[b' '; 200],
+            );
+            cut.truncate(cut.len() - 160);
+            Act::Answer(cut)
+        } else {
+            Act::Forward(Edit::None)
+        }
+    });
+    let relay = Relay::start(gateway.addr, policy).await;
+    let ran = smoke(&relay, run_id, &[], &[]).await;
+    ran.expect_code(EXIT_FAIL, "(B)(ii)");
+    ran.expect_in_output("fatal: unexpected-support on GetBucketLocation", "(B)(ii)");
+    assert!(
+        !ran.both().contains("INCONCLUSIVE"),
+        "(B)(ii): a 2xx head is never read as INCONCLUSIVE:\n{}",
+        ran.both()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b_one_wrong_byte_in_a_whole_get_is_integrity_and_stops_the_run() {
+    let run_id = "smoke-b3";
+    let gateway = start_gateway(BUILD, run_id).await;
+    let armed = Arc::new(AtomicBool::new(true));
+    let policy: Policy = Arc::new(move |request: &Request| {
+        let whole = request.operation() == Operation::GetObject
+            && request.header("if-none-match").is_none();
+        if whole {
+            Act::Forward(Edit::FlipByte(Arc::clone(&armed)))
+        } else {
+            Act::Forward(Edit::None)
+        }
+    });
+    let relay = Relay::start(gateway.addr, policy).await;
+    let ran = smoke(&relay, run_id, &[], &[]).await;
+    ran.expect_code(EXIT_FAIL, "(B)(iii)");
+    ran.expect_in_output("fatal: integrity on GetObject:", "(B)(iii)");
+    assert_stopped_and_preserved(&ran, &relay, &gateway, run_id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b_one_wrong_byte_in_a_range_is_integrity_and_stops_the_run() {
+    let run_id = "smoke-b4";
+    let gateway = start_gateway(BUILD, run_id).await;
+    let armed = Arc::new(AtomicBool::new(true));
+    let policy: Policy = Arc::new(move |request: &Request| {
+        if request.operation() == Operation::GetObjectRanged {
+            Act::Forward(Edit::FlipByte(Arc::clone(&armed)))
+        } else {
+            Act::Forward(Edit::None)
+        }
+    });
+    let relay = Relay::start(gateway.addr, policy).await;
+    let ran = smoke(&relay, run_id, &[], &[]).await;
+    ran.expect_code(EXIT_FAIL, "(B)(iv)");
+    ran.expect_in_output("fatal: integrity on GetObjectRanged:", "(B)(iv)");
+    let record = relay.exchanges();
+    let flipped = record
+        .iter()
+        .find(|e| e.flipped)
+        .expect("a 206 was flipped");
+    let got = reply(flipped);
+    assert_eq!(got.status, 206, "(B)(iv) flipped a 206");
+    assert!(
+        got.header("content-range").is_some(),
+        "(B)(iv) the Content-Range was kept"
+    );
+    assert_stopped_and_preserved(&ran, &relay, &gateway, run_id).await;
+}
+
+// --- (C) the version source ----------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c_the_release_comes_from_the_server_header_or_the_flag_and_an_unknown_one_writes_nothing()
+{
+    // `--server-version` wins over a header that names no release, and the run passes.
+    let run_id = "smoke-c-given";
+    let gateway = start_gateway("unknown", run_id).await;
+    let relay = Relay::free(gateway.addr).await;
+    let ran = smoke(&relay, run_id, &[], &[("server-version", BUILD)]).await;
+    ran.expect_code(EXIT_OK, "(C) --server-version given");
+    ran.expect_in_output(&format!("server-version = {BUILD} (given)"), "(C) given");
+    assert!(
+        !ran.both().contains("(from Server header)"),
+        "(C) the flag did not win:\n{}",
+        ran.both()
+    );
+
+    // A header that names no release, or none at all, and no flag: nothing is written.
+    let mut cases: Vec<(&str, &str, bool)> = vec![
+        ("unknown", "smoke-c-unknown", false),
+        ("0.0.0+git.unknown", "smoke-c-git-unknown", false),
+        (
+            "0.0.0+git.unknown.dirty",
+            "smoke-c-git-unknown-dirty",
+            false,
+        ),
+    ];
+    cases.push((BUILD, "smoke-c-no-header", true));
+    for (version, run_id, strip) in cases {
+        let gateway = start_gateway(version, run_id).await;
+        let policy: Policy = if strip {
+            Arc::new(|_: &Request| Act::Forward(Edit::Strip("server")))
+        } else {
+            Arc::new(|_: &Request| Act::Forward(Edit::None))
+        };
+        let relay = Relay::start(gateway.addr, policy).await;
+        let ran = smoke(&relay, run_id, &[], &[]).await;
+        let case = format!("(C) Server {version:?}, stripped {strip}");
+        ran.expect_code(EXIT_INCONCLUSIVE, &case);
+        ran.expect_in_output("`--server-version`", &case);
+        assert!(
+            !relay.exchanges().is_empty(),
+            "{case}: the run never asked the endpoint"
+        );
+        assert!(relay.mutating().is_empty(), "{case}: a write was sent");
+    }
+
+    // A value that names no version is a usage error, before any connection.
+    let gateway = start_gateway(BUILD, "smoke-c-banana").await;
+    let relay = Relay::free(gateway.addr).await;
+    let ran = smoke(
+        &relay,
+        "smoke-c-banana",
+        &[],
+        &[("server-version", "banana")],
+    )
+    .await;
+    ran.expect_code(EXIT_USAGE, "(C) banana");
+    ran.expect_in_output("`--server-version`", "(C) banana");
+    ran.expect_in_output("banana", "(C) banana");
+    assert!(
+        !ran.stderr.contains("unrecognised flag"),
+        "(C) banana: the flag itself was refused:\n{}",
+        ran.stderr
+    );
+    assert_eq!(relay.accepted(), 0, "(C) banana opened a connection");
+
+    // A release no profile covers: nothing is written.
+    let gateway = start_gateway(BUILD, "smoke-c-nine").await;
+    let relay = Relay::free(gateway.addr).await;
+    let ran = smoke(&relay, "smoke-c-nine", &[], &[("server-version", "9.0.0")]).await;
+    ran.expect_code(EXIT_INCONCLUSIVE, "(C) 9.0.0");
+    ran.expect_in_output("9.0.0", "(C) 9.0.0");
+    assert!(relay.mutating().is_empty(), "(C) 9.0.0: a write was sent");
+}
+
+// --- (D) it touches only what it wrote ------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d_an_occupied_run_prefix_refuses_the_run_and_writes_nothing() {
+    let run_id = "smoke-d-occupied";
+    let gateway = start_gateway(BUILD, run_id).await;
+    let planted_key = format!("{run_id}/planted");
+    let planted_bytes = b"someone else's".to_vec();
+    put(&direct(&gateway, BUCKET), &planted_key, &planted_bytes).await;
+    let relay = Relay::free(gateway.addr).await;
+
+    let ran = smoke(&relay, run_id, &[], &[]).await;
+    ran.expect_code(EXIT_USAGE, "(D) occupied prefix");
+    ran.expect_in_output(
+        &format!("{run_id}/"),
+        "(D) occupied prefix names the prefix",
+    );
+    ran.expect_in_output("`--run-id`", "(D) occupied prefix names --run-id");
+    assert!(
+        !relay.exchanges().is_empty(),
+        "(D) occupied prefix: the run never asked the endpoint"
+    );
+    assert!(
+        relay.mutating().is_empty(),
+        "(D) occupied prefix: a write was sent"
+    );
+    let mut only = BTreeMap::new();
+    only.insert(planted_key, planted_bytes);
+    assert_eq!(
+        contents(&gateway, BUCKET, &format!("{run_id}/")).await,
+        Some(only),
+        "(D) the planted object is not untouched and alone"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d_a_bulk_delete_acknowledged_and_not_done_is_oracle_and_leaves_the_keys_listed() {
+    let run_id = "smoke-d-ack";
+    let gateway = start_gateway(BUILD, run_id).await;
+    let policy: Policy = Arc::new(|request: &Request| {
+        if request.operation() == Operation::DeleteObjects {
+            let mut body = format!("{XML_DECL}<DeleteResult xmlns=\"{S3_NS}\">");
+            for key in request.delete_keys() {
+                body.push_str(&format!("<Deleted><Key>{key}</Key></Deleted>"));
+            }
+            body.push_str("</DeleteResult>");
+            Act::Answer(answer(
+                "200 OK",
+                &[("Content-Type", "application/xml")],
+                body.as_bytes(),
+            ))
+        } else {
+            Act::Forward(Edit::None)
+        }
+    });
+    let relay = Relay::start(gateway.addr, policy).await;
+    let ran = smoke(&relay, run_id, &[], &[]).await;
+    ran.expect_code(EXIT_FAIL, "(D) acknowledged, not done");
+    ran.expect_in_output(
+        "fatal: oracle on DeleteObjects",
+        "(D) acknowledged, not done",
+    );
+    let record = relay.exchanges();
+    let faked = record
+        .iter()
+        .find(|e| e.request.operation() == Operation::DeleteObjects && e.by == By::Relay)
+        .expect("(D) the run sent a bulk delete");
+    let keys = faked.request.delete_keys();
+    assert!(!keys.is_empty(), "(D) the bulk delete named no key");
+    let client = direct(&gateway, BUCKET);
+    for key in &keys {
+        assert_left_in_place(&ran, key);
+        assert_eq!(
+            object(&client, key).await.as_deref(),
+            Some(put_body(&record, key).as_slice()),
+            "(D) {key:?} is not still on the gateway as the run PUT it"
+        );
+    }
+    assert!(
+        !ran.stdout.contains("left in place: nothing"),
+        "(D) the report says nothing was left:\n{}",
+        ran.stdout
+    );
+}
+
+/// One bucket-probe run: the relay answers `operation` (CreateBucket or DeleteBucket) with
+/// `status` and forwards everything else.
+async fn bucket_probe_answered_2xx(operation: Operation, status: &'static str, run_id: &str) {
+    let gateway = start_gateway(BUILD, run_id).await;
+    let before = outside_the_run(&gateway, run_id).await;
+    let policy: Policy = Arc::new(move |request: &Request| {
+        if request.operation() == operation {
+            Act::Answer(answer(status, &[], b""))
+        } else {
+            Act::Forward(Edit::None)
+        }
+    });
+    let relay = Relay::start(gateway.addr, policy).await;
+    let ran = smoke(&relay, run_id, &[], &[]).await;
+    let case = format!("(D) {operation:?} answered {status}");
+    let record = relay.exchanges();
+    let probe = record
+        .iter()
+        .find(|e| e.request.operation() == operation)
+        .unwrap_or_else(|| panic!("{case}: the targeted verb never reached the relay"));
+    ran.expect_code(EXIT_FAIL, &case);
+    ran.expect_in_output(
+        &format!("fatal: unexpected-support on {operation:?}"),
+        &case,
+    );
+    let (name, key) = probe.request.target();
+    assert!(
+        key.is_none(),
+        "{case}: the probe named a key: {:?}",
+        probe.request
+    );
+    assert_ne!(name, BUCKET, "{case}: the probe named --bucket");
+    assert!(
+        !s3_allows_bucket_name(name),
+        "{case}: the probe named {name:?}, which S3's bucket-naming rules allow"
+    );
+    assert_eq!(
+        outside_the_run(&gateway, run_id).await,
+        before,
+        "{case}: a test bucket or its objects changed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d_create_bucket_answered_2xx_is_unexpected_support_on_a_forbidden_name() {
+    bucket_probe_answered_2xx(Operation::CreateBucket, "200 OK", "smoke-d-create").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d_delete_bucket_answered_2xx_is_unexpected_support_on_a_forbidden_name() {
+    bucket_probe_answered_2xx(Operation::DeleteBucket, "204 No Content", "smoke-d-delete").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d_a_bucket_equal_to_the_probe_name_is_refused_before_any_request() {
+    let run_id = "smoke-d-same";
+    let gateway = start_gateway(BUILD, run_id).await;
+    let relay = Relay::free(gateway.addr).await;
+    // The echo names the probe bucket; `--workers 7` keeps that run off the network.
+    let echo = smoke(&relay, run_id, &[("workers", "7")], &[]).await;
+    let probe = echo
+        .stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("  bucket-probe = "))
+        .unwrap_or_else(|| panic!("(D) the echo names no probe bucket:\n{}", echo.stdout))
+        .to_string();
+    let ran = smoke(&relay, run_id, &[("bucket", &probe)], &[]).await;
+    ran.expect_code(EXIT_USAGE, "(D) --bucket is the probe name");
+    ran.expect_in_output("`--bucket`", "(D) --bucket is the probe name");
+    assert_eq!(
+        relay.accepted(),
+        0,
+        "(D) --bucket is the probe name: a connection was opened"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d_a_probe_bucket_listing_answered_200_stops_the_run_before_any_write() {
+    let run_id = "smoke-d-absence";
+    let gateway = start_gateway(BUILD, run_id).await;
+    let policy: Policy = Arc::new(|request: &Request| {
+        let (bucket, key) = request.target();
+        if request.operation() == Operation::ListObjectsV2 && key.is_none() && bucket != BUCKET {
+            let body = format!(
+                "{XML_DECL}<ListBucketResult xmlns=\"{S3_NS}\"><Name>{bucket}</Name><Prefix></Prefix>\
+                 <KeyCount>0</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated>\
+                 </ListBucketResult>"
+            );
+            Act::Answer(answer(
+                "200 OK",
+                &[("Content-Type", "application/xml")],
+                body.as_bytes(),
+            ))
+        } else {
+            Act::Forward(Edit::None)
+        }
+    });
+    let relay = Relay::start(gateway.addr, policy).await;
+    let ran = smoke(&relay, run_id, &[], &[]).await;
+    let record = relay.exchanges();
+    let listing = record
+        .iter()
+        .find(|e| e.by == By::Relay && e.request.operation() == Operation::ListObjectsV2)
+        .expect("(D) the run listed no probe bucket");
+    let probe = listing.request.target().0.to_string();
+    ran.expect_code(EXIT_INCONCLUSIVE, "(D) probe bucket listed 200");
+    ran.expect_in_output(&probe, "(D) probe bucket listed 200 names the probe bucket");
+    assert!(
+        relay.mutating().is_empty(),
+        "(D) probe bucket listed 200: a write was sent"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d_a_malformed_etag_is_protocol_on_put_and_never_sent_back() {
+    for (tag, run_id) in [("*", "smoke-d-star"), ("bare-etag", "smoke-d-bare")] {
+        let gateway = start_gateway(BUILD, run_id).await;
+        let policy: Policy = Arc::new(move |request: &Request| {
+            let op = request.operation();
+            if op == Operation::PutObject || op == Operation::HeadObject {
+                Act::Forward(Edit::SetHeader("ETag", tag.to_string()))
+            } else {
+                Act::Forward(Edit::None)
+            }
+        });
+        let relay = Relay::start(gateway.addr, policy).await;
+        let ran = smoke(&relay, run_id, &[], &[]).await;
+        let case = format!("(D) ETag {tag:?}");
+        ran.expect_code(EXIT_FAIL, &case);
+        ran.expect_in_output("fatal: protocol on PutObject", &case);
+        let record = relay.exchanges();
+        assert!(
+            record
+                .iter()
+                .any(|e| e.request.operation() == Operation::PutObject),
+            "{case}: the run sent no PUT"
+        );
+        for exchange in &record {
+            if let Some(sent) = exchange.request.header("if-none-match") {
+                assert!(
+                    sent != "*" && !sent.contains(tag),
+                    "{case}: the malformed tag was sent back: If-None-Match {sent:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d_a_304_to_every_conditional_get_is_protocol_on_the_non_matching_one() {
+    let run_id = "smoke-d-304";
+    let gateway = start_gateway(BUILD, run_id).await;
+    let policy: Policy = Arc::new(|request: &Request| {
+        match request.header("if-none-match") {
+            Some(tag) if request.method == "GET" => Act::Answer(
+                format!(
+                    "HTTP/1.1 304 Not Modified\r\nx-amz-request-id: 0123456789ABCDEF0123456789ABCDEF\r\n\
+                     ETag: {tag}\r\n\r\n"
+                )
+                .into_bytes(),
+            ),
+            _ => Act::Forward(Edit::None),
+        }
+    });
+    let relay = Relay::start(gateway.addr, policy).await;
+    let ran = smoke(&relay, run_id, &[], &[]).await;
+    ran.expect_code(EXIT_FAIL, "(D) 304 to every conditional GET");
+    ran.expect_in_output(
+        "fatal: protocol on GetObjectIfNoneMatchMiss",
+        "(D) 304 to every conditional GET",
+    );
+}
+
+// --- (E) scale and arguments ----------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e_smoke_repeats_its_sweep_until_the_duration_has_passed() {
+    let run_id = "smoke-e-duration";
+    let gateway = start_gateway(BUILD, run_id).await;
+    let relay = Relay::free(gateway.addr).await;
+    let ran = smoke(&relay, run_id, &[("duration", "2s")], &[]).await;
+    ran.expect_code(EXIT_OK, "(E) --duration 2s");
+    let field = |name: &str| -> String {
+        ran.stdout
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("  {name} = ")))
+            .unwrap_or_else(|| panic!("(E) the summary states no {name}:\n{}", ran.stdout))
+            .to_string()
+    };
+    let sweeps: u64 = field("sweeps").parse().expect("(E) a sweep count");
+    let elapsed: f64 = field("elapsed")
+        .strip_suffix(" s")
+        .and_then(|seconds| seconds.parse().ok())
+        .expect("(E) an elapsed time in seconds");
+    assert!(sweeps >= 1, "(E) no sweep");
+    assert!(
+        elapsed >= 2.0,
+        "(E) the run stated {elapsed} s of the 2 s asked"
+    );
+    assert!(
+        ran.wall >= Duration::from_secs(2),
+        "(E) the run took {:?} of the 2 s asked",
+        ran.wall
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e_workers_scenario_and_duration_are_typed_before_any_request() {
+    let run_id = "smoke-e-args";
+    let gateway = start_gateway(BUILD, run_id).await;
+    let relay = Relay::free(gateway.addr).await;
+
+    let ran = smoke(&relay, run_id, &[("workers", "3")], &[]).await;
+    ran.expect_code(EXIT_INCONCLUSIVE, "(E) --workers 3");
+    ran.expect_in_output("`--workers`", "(E) --workers 3");
+    ran.expect_in_output("resolved configuration", "(E) --workers 3 echoes first");
+
+    let ran = smoke(&relay, run_id, &[("duration", "7x")], &[]).await;
+    ran.expect_code(EXIT_USAGE, "(E) --duration 7x");
+    ran.expect_in_output("`--duration`", "(E) --duration 7x");
+
+    let ran = smoke(&relay, run_id, &[("scenario", "endurance")], &[]).await;
+    ran.expect_code(EXIT_USAGE, "(E) --scenario endurance");
+    ran.expect_in_output("`--scenario`", "(E) --scenario endurance");
+    ran.expect_in_output("`smoke`", "(E) --scenario endurance names the scenarios");
+
+    for (duration, seconds) in [("90s", 90), ("15m", 900), ("2h", 7200), ("1d", 86_400)] {
+        let ran = smoke(
+            &relay,
+            run_id,
+            &[("duration", duration), ("workers", "7")],
+            &[],
+        )
+        .await;
+        ran.expect_code(EXIT_INCONCLUSIVE, &format!("(E) --duration {duration}"));
+        assert!(
+            ran.stdout
+                .lines()
+                .any(|line| line == format!("  duration-seconds = {seconds}")),
+            "(E) --duration {duration} is not echoed as {seconds} s:\n{}",
+            ran.stdout
+        );
+    }
+
+    assert_eq!(
+        relay.accepted(),
+        0,
+        "(E) an argument check opened a connection"
+    );
+}
