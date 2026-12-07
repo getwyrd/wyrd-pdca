@@ -1,59 +1,36 @@
-# Adversarial review — issue 1163 (hyper 1.13: Transfer-Encoding overrides Content-Length)
+# Adversarial review — issue 1163 (iteration 4)
 
-I re-ran all three legs myself on a scratch copy of `$PDCA_TARGET` (base `359fbbe` plus the patch; I checked that `patch.diff` matches the target's diff byte for byte), `--offline --locked`:
+**Result: I could not refute the fix.** I reproduced RED (a), RED (b) and GREEN myself, in a scratch clone of the base with `--offline --locked`. One finding is about the verification recipe, not the fix.
 
-- **RED (a)**: base tests, patched `Cargo.lock` only (hyper 1.13.0). 5 tests fail, and nothing else in `wyrd-validate` moves (so hyper#4270 changes nothing here).
-  - In `s3_client_nonconforming_responses`: 3 + 9 = 12 cases at the `Verdicts::finish` assert.
-  - In `s3_client_smoke_verbs`: the 3 tests in (i)–(iii).
-- **RED (b)**: patched tests, with `Cargo.lock` **and** `Cargo.toml` reverted (hyper 1.12.0). The same 5 tests fail, in the expected direction. For example, `chunked-and-length-over [GET]: expected success, got Body(Framing{chunked, 13293})`, and the `both` rows come back `BodyFailed(Framing{…, Some(..)})`.
-- **GREEN**: the full patch. All 11 `wyrd-validate` test binaries pass.
+- NEEDS-HUMAN [human] — **RED (b), as the brief words it, no longer goes red. The patch's floor bump at `Cargo.toml:106` (`hyper = "1.13.0"`) is the cause.** brief.md:16 and :43-44 say to apply the patch and then run `git checkout 359fbbe -- Cargo.lock`. I did exactly that.
+  - With `cargo test --offline --locked`, cargo stops with "cannot update the lock file … because --locked was passed". Nothing compiles, so nothing goes red.
+  - Without `--locked`, cargo prints "Updating hyper v1.12.0 -> v1.13.0" and relocks. The run is then GREEN. Online, it would pick the newest 1.x at or above 1.13.0.
 
-The tests use the production path: the real `S3Client` and real hyper, against a scripted loopback endpoint, with nothing mocked. Each `both` fixture sends a `Content-Length` that differs from the bytes on the wire, so reading the body by length instead of by chunks would truncate it or overrun. The tests therefore tell the two readings apart.
+  RED (b) does reproduce once `Cargo.toml:106` is also set back to `"1.10.1"`. Five tests then fail: `s3_client_nonconforming_responses.rs:732` twice, and `s3_client_smoke_verbs.rs:3876`, `:4277` and `:4150`. Only the `both` / `both headers` / `chunked-and-length-*` cases fail; every `gzip` case stays green. So the two-way test really does tell the hyper versions apart. But any claim that RED (b) was shown by reverting `Cargo.lock` alone is unwarranted. The human-decided posture (Check reproduces the REDs by hand) needs the corrected recipe: revert `Cargo.lock` **and** `Cargo.toml:106`. Note that the C4-verify row's "pass" in check-gates.json is green-only by design, so it does not cover this.
+- **RED (a) and GREEN reproduce, and the tests run the production code.**
+  - **RED (a):** base plus the `Cargo.lock` hunk alone. Two tests fail at `s3_client_nonconforming_responses.rs:728`, and three in smoke-verbs (base `:3848`, `:4149`, `:4059`). This matches the brief.
+  - **GREEN:** the full patch with `cargo test -p wyrd-validate --no-fail-fast`. All 10 test binaries pass on hyper 1.13.0. C4-ci also ran both binaries under `hyper v1.13.0` (`gate-logs/C4-ci.log:3949`, `:4004`).
+  - **Production path:** every case drives the real `S3Client` against raw scripted socket bytes, not a copy of the client's logic.
+  - **Lockfile:** the `Cargo.lock` hunk contains only hyper.
+- **I tried to show the rewritten tests could pass for the wrong reason. Could not.**
+  - **Listing 200:** the `both` case uses a path that can succeed: `list_objects_v1` / `list_objects_v2` directly (`s3_client_smoke_verbs.rs:4098-4116`). `error_answer` was not widened. The case asserts the entries are `[("list/a", 7)]`, the status, the request id, and that the head has no `Content-Length`.
+  - **Malformed GET body:** `FailsWhenDrained` goes through `assert_body_cut` (`:4374-4392`). It requires `Transport { declared: None, received == held }`, not just any error.
+  - **Well-formed sibling:** the new case (`:4249`) requires the exact bytes as sent.
+  - **Error body:** `Expect::Service` also compares the request id (`s3_client_nonconforming_responses.rs:741-757`).
+  - Every one of these cases goes red under hyper 1.12 (see above).
+- **I tried edge inputs against hyper 1.13's header drop and `Framing::of`. No failing case.** I checked them by reading hyper 1.13.0 `proto/h1/role.rs:1171-1173` and its decoder (`:1329-1351`), and `Framing::of` (`crates/validate/src/s3/response.rs:102-133`).
+  - `Transfer-Encoding: gzip` beside a `Content-Length` is still refused, as `Untrusted { gzip, None }`. That matches the doc at `answer.rs:194-201`.
+  - `chunked` beside several, or invalid, `Content-Length` lines reads as chunked. hyper removes every `Content-Length` line, as the `Head` doc at `answer.rs:75-76` says.
+  - Still refused: a `204` with `Transfer-Encoding` plus `Content-Length: 0`, and a `304` to a PUT or DELETE with both headers.
+  - An HTTP/1.0 response with both headers is a hyper parse error under both versions.
+  - Response smuggling: each request gets a fresh connection, and the connector checks for bytes after the end (`wire.rs`). So accepting both headers cannot corrupt a later response.
+- **Note, not a defect (deferred: #1165):** `crates/validate/src/s3/verbs.rs:201` still says "A `200` carries the object's size in its `Content-Length` … ([`Head::header`])".
+  - A HEAD `200` that sends both headers is now an `Outcome::Success` (`s3_client_smoke_verbs.rs:3888`). Its `head.header("content-length")` is `None`, though the server sent the size. Before the patch, that answer was refused as `BodyFailure::Framing`.
+  - The lost diagnosis is the tracked deferral, so by the rubric it is settled. I note the line only because it belongs to the same class of unqualified promise that the iteration-1 sign-off had qualified elsewhere. It does not justify another round by itself.
+- **The C5 "fail" is not a refutation.**
+  - **The timeout:** the TIMEOUT is on the mutant `ObjectBody::read → Ok(Some(Default::default()))` (`crates/validate/src/s3/body.rs:457`). Inside that function the diff changes only comments (`body.rs:473-481`). The mutant never ends a body, so the tests loop until the 300 s cap. The tests detect it by hanging; it does not survive.
+  - **A now-vacuous check:** the `content_length: None` sub-pattern in `framing_of_no_body` (`answer.rs:558-559`) can no longer fail under hyper ≥ 1.13: when a `Transfer-Encoding` is present, the length is always gone. A mutant that drops it would survive as an equivalent mutant. It is harmless extra safety, and it fits the brief's "no code removal".
 
-## Findings
+I tried to refute the evidence, the fix's edge cases and the reviewer's verdict. The only weak point is the RED (b) recipe above; the fix itself held.
 
-- NEEDS-HUMAN [impl] — **Four docs still state the client's invariant without the exception this patch introduces.** The invariant says a response that is not "correctly framed" is "never reported as … a clean S3 error, a success". It is unqualified at:
-  - `crates/validate/src/s3/response.rs:1-2`
-  - `crates/validate/src/s3/wire.rs:3-4`
-  - `crates/validate/src/s3.rs:18-20`
-  - `docs/design/architecture/05-building-block-view.md:307` ("Every response is read strictly, so one that is not a whole, well-formed, correctly framed S3 response is never reported as a clean S3 error, a success, or a shorter object")
-
-  **Concrete failing case:** the patch's own fixture `chunked-and-length-over` (`crates/validate/tests/s3_client_nonconforming_responses.rs:1309-1338`) is a 503 sent with both `Transfer-Encoding: chunked` and `Content-Length: 205`. RFC 9112 §6.2 forbids sending both, and §6.3 says such a message "ought to be handled as an error". Under hyper 1.13 the test now asserts it is a clean `S3Error::Service { 503, SlowDown }`. The ListV1/ListV2 `both` 200 (`s3_client_smoke_verbs.rs:4075-4103`) is asserted to be a clean `Ok(Listing)`.
-
-  The patch's own new sentence (`s3.rs:28-33`, "One framing a sender must not send is not reported") contradicts the bullet it sits in (`s3.rs:18-20`). The same applies at `05-building-block-view.md:307`. This is the class the iteration-1 sign-off item (2) asked to fix ("Qualify every promise"), applied to the framing invariant rather than the header-line one.
-
-  **Fix:** qualify the invariant at each of the four sites, e.g. "(but a `Content-Length` beside a `Transfer-Encoding`, which hyper drops; deferred: #1165)".
-
-  In the same pass: `crates/validate/src/s3/body.rs:474-478` cites §6.3 only for the override. It drops the "ought to be handled as an error" clause that sign-off item (4) asked to keep.
-
-  This does not re-raise the lost diagnosis deferred to #1165. It only asks that the docs say the diagnosis is lost.
-
-- NEEDS-HUMAN [impl] — **In test (iii), the `both` rows check only that the answer is not refused. They do not check what the head looks like.** See `crates/validate/tests/s3_client_smoke_verbs.rs:3849` (304) and `:3872` (HEAD 200), checked only by `assert_eq!(&answer.outcome, …)` at `:3866` / `:3886`.
-
-  **Probe:** I replaced `both` with `Content-Length: 5` alone, i.e. the head a stack that dropped the coding and kept the length would deliver. The test still passes (`1 passed`). That works because a 304 to a GET, or a HEAD's 200, with a plain length gives the same `Error{NoBody}` / empty `Success`, as `:3890-3929` shows.
-
-  So the comment's claim at `:3836-3841` is never asserted: that hyper drops the length and the answer "reads as it does with the `Transfer-Encoding` alone". Test (i) does check the head (`as_chunked_alone`, `:4066-4069`), and the te_only tests in (G) use `carries_codings` (`:3680-3683`). The Bodiless criterion asks to "assert whatever 1.13 actually delivers", and hyper 1.13 delivers a head as well as an outcome.
-
-  **Fix:** for the `both` rows, also assert `carries_codings(&answer, &["gzip, chunked"])` and `answer.head.header_lines("content-length").next().is_none()`. Both REDs stay red either way; this only pins the property the comment claims.
-
-- NEEDS-HUMAN [human] — **The brief's RED (b) recipe no longer reaches hyper 1.12.** This is informational and needs no rebuild. The brief says "apply the full patch, then `git checkout 359fbbe -- Cargo.lock`". The iteration-1 sign-off then raised the floor at `Cargo.toml:106` to `1.13.0`. With that floor, cargo quietly re-locks (`Updating hyper v1.12.0 -> v1.13.0`), so the leg runs **green**. With `--locked`, cargo refuses to resolve instead. I only got RED (b) after also reverting `Cargo.toml`. If `build-notes.md`, which I was not given, records RED (b) under the literal recipe, its red output cannot have come from that recipe. Please check that it says `Cargo.toml` was reverted too.
-
-## Notes (not refutations)
-
-- **Test names that no longer fit.**
-  - `a_bodiless_answer_whose_framing_no_server_may_send_stays_refused` (`s3_client_smoke_verbs.rs:3822`), `an_answer_whose_framing_cannot_mark_its_end_is_refused_beside_its_status` (`:4005`) and the section header at `:4002` now contain `both` cases that are not refused. The brief allowed renaming names that assert "refused", and these were not renamed.
-  - `…_keeps_its_status_and_is_not_streamed` (`:4173`) now contains cases that do stream (`:4222`, `:4227`). The brief forbade that rename and required the sibling case in the same test, so this is Plan's choice, not a builder slip.
-- **C5 mutant timeout.** The mutant at `body.rs:457` sits in a hunk where the patch only edited a comment. Replacing `ObjectBody::read` with `Ok(Some(Default::default()))` produces empty pieces forever. The drain helpers (`read_all` at `s3_client_smoke_verbs.rs:370`, `assert_body_cut` at `:4350`) put a time limit on each piece but not on the loop, so the test hangs. That is how the existing harness already behaves, not something this diff introduced.
-- **T4 batch review.** It reports "0 blocking", but its three passes used about 440–500 reasoning tokens each on a 74 KB diff, and it missed the first finding above. Don't lean on it as the "one deep, multi-pass review".
-
-## What I tried to refute and could not
-
-- **hyper citations.** I checked them against the registry source: the `Content-Length` drop at `role.rs:1168-1173` and the bodiless early returns at `:1311` and `:1315-1316`. A 1.12→1.13 diff of `role.rs` shows the drop is the only client-side parse change.
-- **Lockfile.** The `Cargo.lock` hunk touches hyper only.
-- **Other readers of `Content-Length`.** No other production code reads it. `declared` comes only from `Framing::of`, via `object_length` (`s3.rs:442-457`) and `answer.rs:581-593`.
-- **A non-chunked coding beside a length.** It stays refused (`Untrusted { gzip, None }`).
-- **An empty `Transfer-Encoding` value beside a length.** It stays refused.
-- **Dead code.** `Untrusted { transfer_encoding: Some(_), content_length: Some(_) }` can no longer be built under hyper ≥ 1.13. That is harmless: the brief says no refusal code becomes dead, and that holds.
-- **Draining the malformed `both headers` body** asserts a typed `Transport` error with `declared: None`. It is not an over-broad assertion.
-- **#1165.** Not re-raised (the rubric treats deferrals as settled).
 <!-- pdca:leaf-complete -->

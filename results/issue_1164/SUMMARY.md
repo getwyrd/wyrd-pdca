@@ -149,11 +149,11 @@ Evidence limit: `gate-logs/C4-verify.log` records passing xtask tests with green
 <!-- pdca:leaf-complete -->
 
 ## 6. NEEDS-HUMAN — items the human must clear before sign-off
-- [ ] C4 Verification (red→green) — Obtain a complete whole-tree gate result before sign-off — focused red→green succeeds, but the frozen CI gate timed out after 7200 seconds in server tests, leaving later stages unverified (`gate-logs/C4-ci.log:7`, `gate-logs/C4-ci.log:3430`, `reviewer-evidence/red-green.log:381`).
-- [ ] Validation — fitness-to-purpose — Confirm fitness on CI's actual cargo-deny 0.22.x — that dependency version was not exercised; local behavioral evidence uses 0.20.2 with explicit scopes, so the live default-change outcome remains owed (`reviewer-evidence/summary.log:12`, `.github/workflows/ci.yml:109`, `brief.md:59`).
-- [ ] **`check-gates.json` rolls up `"overall": "pass"` although the gating C4-ci row is `unverifiable` (7200 s timeout).** `gate-logs/C4-ci.log:3430-3439` shows the run hung in `cargo test --workspace`, in `crates/server/tests/request_capacity_planes.rs` (five tests running for more than 60 s). That was before the xtask tests and before any `cargo deny` step. So no Check gate ever ran the deny walls, and the brief's "Deny walls" success criterion had no gate evidence in this bundle. The rollup overstates what was verified. This is not a refutation of the fix:
-- [ ] C4 Wyrd gate: cargo xtask ci (fmt/clippy/build/test/deny/conformance) unverifiable — gate exceeded its 7200s timeout
-- [ ] **The prescribed assertion precedent does not guarantee the promised regression protection.** `brief.md:8` promises failure if either config returns to the default; `brief.md:26,34` directs Do to mirror the existing #543 assertion. In the target, `xtask/tests/fdb_harness.rs:1297` uses raw `cfg.contains(...)`, and its reader (`:59-61`) preserves comments. In-memory checks against both target configs showed that adding then commenting out `unmaintained = "all"` satisfies the analogous substring assertion while TOML parsing confirms `[advisories].unmaintained` is unset. The local deny run would also remain green under the 0.20.2 caveat already acknowledged at `brief.md:12`. Revise the brief to require a comment/section-aware assertion of the active setting, within the existing test. Require RED when either config's setting is removed or commented out independently, keeping the other config correct; reverting both together (`brief.md:27`) cannot establish protection for each one.
+- [x] C4 Verification (red→green) — Obtain a complete whole-tree gate result before sign-off — focused red→green succeeds, but the frozen CI gate timed out after 7200 seconds in server tests, leaving later stages unverified (`gate-logs/C4-ci.log:7`, `gate-logs/C4-ci.log:3430`, `reviewer-evidence/red-green.log:381`).
+- [x] Validation — fitness-to-purpose — Confirm fitness on CI's actual cargo-deny 0.22.x — that dependency version was not exercised; local behavioral evidence uses 0.20.2 with explicit scopes, so the live default-change outcome remains owed (`reviewer-evidence/summary.log:12`, `.github/workflows/ci.yml:109`, `brief.md:59`).
+- [x] **`check-gates.json` rolls up `"overall": "pass"` although the gating C4-ci row is `unverifiable` (7200 s timeout).** `gate-logs/C4-ci.log:3430-3439` shows the run hung in `cargo test --workspace`, in `crates/server/tests/request_capacity_planes.rs` (five tests running for more than 60 s). That was before the xtask tests and before any `cargo deny` step. So no Check gate ever ran the deny walls, and the brief's "Deny walls" success criterion had no gate evidence in this bundle. The rollup overstates what was verified. This is not a refutation of the fix:
+- [x] C4 Wyrd gate: cargo xtask ci (fmt/clippy/build/test/deny/conformance) unverifiable — gate exceeded its 7200s timeout
+- [x] **The prescribed assertion precedent does not guarantee the promised regression protection.** `brief.md:8` promises failure if either config returns to the default; `brief.md:26,34` directs Do to mirror the existing #543 assertion. In the target, `xtask/tests/fdb_harness.rs:1297` uses raw `cfg.contains(...)`, and its reader (`:59-61`) preserves comments. In-memory checks against both target configs showed that adding then commenting out `unmaintained = "all"` satisfies the analogous substring assertion while TOML parsing confirms `[advisories].unmaintained` is unset. The local deny run would also remain green under the 0.20.2 caveat already acknowledged at `brief.md:12`. Revise the brief to require a comment/section-aware assertion of the active setting, within the existing test. Require RED when either config's setting is removed or commented out independently, keeping the other config correct; reverting both together (`brief.md:27`) cannot establish protection for each one.
 
 ## 7. Proven / not proven
 - Proven by which oracle: gates overall = pass (stub oracles).
@@ -165,10 +165,10 @@ Evidence limit: `gate-logs/C4-verify.log` records passing xtask tests with green
 - build-notes.md         (builder rationale — for the human, not the reviewer)
 
 ## 9. Check sign-off                     ← human completes Check here
-- Disposition confirmed / overridden:
-- Outcome:
+- Disposition confirmed / overridden: accepted 2026-12-07. C4-ci timeout is the known request_capacity_planes hang #835 (gate-logs/C4-ci.log:3430-3439), not reachable from a deny.toml/deny-all-features.toml/xtask-test patch; focused red->green passes. cargo-deny 0.22 (CI's version) fitness is owed to the PR's own CI run. The rollup reporting overall pass with C4-ci unverifiable is a wyrd-pdca gate defect, tracked separately. Plan-review item (comment-aware assertion) resolved: patch strips # comments before matching (fdb_harness.rs).
+- Outcome: merged-wider
 - Iteration delta (if iterating):
-- By / date:
+- By / date: Eduard Ralph / 2026-12-07
 
 ## 10. Act candidates (hints for the next Act review)
 - Plan advisory: 1 finding(s); brief revised: yes (plan-advisory-*.md)
