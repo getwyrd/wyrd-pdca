@@ -190,6 +190,12 @@ class Config:
     # ticket in the PR body, not just the bare id (e.g. Mantis ".../view.php?id={id}",
     # GitHub ".../issues/{id}"). "" ⇒ no link (the bare trailer, as today).
     issue_url_pattern: str = ""
+    # Leaf task prompts (getwyrd/wyrd-pdca#316): [prompts] dir holds the instance's
+    # overrides of the default prompt files in pdca_harness/prompts/ (see prompts.py);
+    # [prompts.params] adds named values any prompt may use as {{name}}. None / {} ⇒ the
+    # default prompts, byte-identical to the former hard-coded strings.
+    prompts_dir: Path | None = None
+    prompt_params: dict[str, str] = field(default_factory=dict)
     repo_checkouts: dict[str, str] = field(default_factory=dict)  # repo_spec → local path
     gates_checks: list[dict] = field(default_factory=list)
     # Host-only CI parity commands (issue #311): ``[gates] host_ci`` — CI jobs the host
@@ -919,6 +925,9 @@ class Config:
             base_remote=publisher_cfg.get("base_remote", "upstream"),
             issue_trailer=tracker.get("issue_trailer", "Fixes #{id}"),
             issue_url_pattern=tracker.get("issue_url_pattern", ""),
+            prompts_dir=root / data.get("prompts", {}).get("dir", "prompts"),
+            prompt_params={str(k): str(v) for k, v in
+                           data.get("prompts", {}).get("params", {}).items()},
             repo_checkouts=dict(publisher_cfg.get("checkouts", {})),
             gate_target_default=gates.get("target_default", ""),
             gate_target_match=dict(gates.get("target_match", {})),
