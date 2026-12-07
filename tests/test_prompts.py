@@ -86,6 +86,18 @@ class Render(unittest.TestCase):
         self.assertTrue(out.startswith("MAIN 42 [The LAST line of commit-msg.txt"))
         self.assertIn("`Fixes #42`", out)  # trailer_line came from the default file
 
+    def test_instance_headless_publish_prompt_self_checks_with_contribcheck(self) -> None:
+        # eduralph/pdca-harness#1064: /handoff has no contract for a headless publisher
+        # (handoff.contracts() keeps interactive roles only, --check exits 2), so this
+        # instance's own override must name contribcheck instead.
+        cfg = _cfg(self.tmp, '[prompts.params]\ncontrib_rules = "RULES"\n')
+        shipped = Path(__file__).resolve().parents[1] / "prompts" / "publish.headless.md"
+        self._write("prompts/publish.headless.md", shipped.read_text(encoding="utf-8"))
+        out = leaves._publish_prompt(self._bundle("issue_42"), cfg)
+        self.assertIn("./scripts/pdca contribcheck 42", out)
+        self.assertNotIn("/handoff issue_42", out)
+        self.assertNotIn("with the human", out)
+
     def test_section_only_override_keeps_the_default_main(self) -> None:
         # PR #317 review: an override holding only a section must not blank `main`.
         cfg = _cfg(self.tmp)
