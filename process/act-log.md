@@ -2866,3 +2866,102 @@ choice. The rest is either already owned or was routed below as work items.
 - **Carry-forward:** at the next review, check each "#NNNN must carry" §10 item against the
   named next brief. A second lost carry is evidence for a Plan-side rule (the planner reads the
   predecessor's §10), which is not proposed yet.
+
+# Act review — 2026-12-06 — cycles considered: 939, 1019, 1125, 1140, 1141, 1142, 1143, 1147 (decided by Eduard Ralph in session)
+
+> These are the 8 frozen cycles the 2026-11-10 review did not cover. The index holds 190;
+> the other 182 were reviewed before. No disposition is re-decided. Seven of the eight
+> (all but 939) ran on a second host, from the checkout at `/home/eddie/development/wyrd`;
+> 939 ran on saic.
+
+## What the records exposed
+
+**One process change was found, and Eduard Ralph is already changing the code it touches,
+so no separate delta is recorded. Two bugs were routed: one harness bug (filed upstream and
+here) and two wyrd follow-ups.**
+
+- **The Check-side size check ignores a size the brief already accepted (1140, 1141, 1142,
+  1143).** All four briefs (the move-only splits for getwyrd/wyrd#1139) carry
+  `Size budget: accepted — move-only refactor`, which clears the Plan-exit guard
+  (`src/pdca_harness/size_budget.py:107`, `accepted()`). The Check-side size check
+  (`src/pdca_harness/assemble.py:468`) never reads that line, so each bundle got a "split
+  this slice" NEEDS-HUMAN item that the human cleared again with the same reason. The size
+  reasons alone should be dropped when the brief accepted them. The rounds and mutant-count
+  reasons should stay, because 939 (6 rounds, 241 mutants) and 1019 were really oversized.
+- **The reviewer's throwaway copy of wyrd drops the `.github/advisory-db` submodule (1125,
+  1141, 1142, 1143, 1147).** `_reviewer_repo` exports the base with `git archive`
+  (`src/pdca_harness/leaves.py:2991`), which leaves out gitlinks, and `git add -A -f`
+  (`:3009`) can't put one back. Every independent `cargo xtask ci` re-run by the reviewer
+  then fails wyrd's `xtask/tests/advisory_db.rs:65` and the `cargo deny` advisories step,
+  so the C4 item goes to §6 for a reason unrelated to the patch. Harness code → upstream.
+- **Diff coverage was not measured on the second host (1019, 1140, 1141, 1142, 1143).**
+  `gate-logs/C4-diff-cov.log`: "cargo-llvm-cov not installed". saic has it (installed
+  2026-08-16), and 939 measured fine there. The doctor row already exists
+  (`pdca.toml:1437`, level WARN). This is a host setup gap, not a process gap.
+- **Already owned or by design, nothing new:**
+  - "`overall: pass` while the gating C4-ci row is unverifiable" (1125, 1141): by design.
+    Unverifiable rows don't count toward `overall` (`src/pdca_harness/gates.py:49`); they go
+    to §6 and the C6 guard, which is how both sign-offs handled them. At 1141 the timeout
+    came from an earlier run; the frozen C4-ci passed in 297 s.
+  - C4-ci 7200 s timeout (1125, and 1141's earlier run): the `request_capacity_planes` hang,
+    getwyrd/wyrd#835.
+  - C5-mutants cost (939: 6h08m over 7 rounds; 1019: 1h44m): getwyrd/wyrd-pdca#303.
+  - Green-only C4-verify (1125): getwyrd/wyrd-pdca#297, still open.
+  - Fitness-to-purpose is always the human's call (all eight).
+- **Move-only side effects, watched but not acted on:** rustfmt-required reflows beyond
+  "move-only" (1141, 1142, T5 each time), `tracing` events without an explicit `target:`
+  changing their target when moved (1141, 1142), and comments in other crates pointing at
+  the old file (1140). The #1139 series is finished (all four files done), so a planner rule
+  now would serve no slice.
+- **1019's ADR-0050 follow-up needs nothing now.** The new `operator_expiry_authorized`
+  field would need a format epoch only if ADR-0050 were Accepted; it is still Proposed on
+  wyrd main, and Eduard Ralph is content with that.
+
+## Process deltas
+
+- **No delta recorded.** The size-check finding above is real, but Eduard Ralph is changing
+  the size budget himself, and this finding goes into that change instead of a separate
+  delta or issue. Located: `src/pdca_harness/assemble.py:468` (Check-side size check) and
+  `src/pdca_harness/size_budget.py:107` (the brief's accepted line it should read).
+
+## Follow-ups routed
+
+- **Upstream (eduralph/pdca-harness):**
+  - #1057 (https://github.com/eduralph/pdca-harness/issues/1057): the reviewer copy (#419)
+    drops git submodule entries, so the reviewer's full-gate re-run fails on any target with
+    one. Related to #575 (same copy, different gap).
+- **getwyrd/wyrd-pdca** (this repo):
+  - #313 (https://github.com/getwyrd/wyrd-pdca/issues/313): tracks #1057 here, to be picked
+    up with the template upgrade that carries the fix. Cross-linked from #1057.
+- **getwyrd/wyrd** (939's two follow-ups accepted as open at sign-off; PR #1167 is still
+  open, so line numbers cite its branch):
+  - #1168 (https://github.com/getwyrd/wyrd/issues/1168): a wrong `--region` makes smoke exit
+    4 (FAIL) instead of 2, because `AuthorizationHeaderMalformed` is not a
+    `misconfiguration` cause.
+  - #1169 (https://github.com/getwyrd/wyrd/issues/1169): a `--run-id` with an empty, `.` or
+    `..` segment can write outside the guarded prefix behind a path-normalizing proxy.
+- **Open Act item. Owner: Eduard Ralph. Next step:** on the second host (checkout at
+  `/home/eddie/development/wyrd`; the records don't name the machine), run `pdca doctor` and
+  install `cargo-llvm-cov` plus the `llvm-tools` component for toolchain 1.96.0, per the
+  hint at `pdca.toml:1441`. Revisit at the next review.
+- Not filed: a comment on getwyrd/wyrd#1134 for 1019's field (ADR-0050 still Proposed, by
+  the human's decision).
+
+## Effect checks from the 2026-11-10 review
+
+- **#276 / #287 are live.** All eight bundles have a 3-pass `review-batch.md` with the model
+  pin (`gpt-6.1-sol` / `high`), per-pass times and token counts, the patch sha256, and a
+  `check-advisory-security-review.md`.
+- **#297 not yet fixed.** 1125 is another green-only C4-verify recorded as a pass.
+- **Carry-forward:** no "must carry to #NNNN" items in this batch. 939's two "file as an
+  issue" items reached Act through §10 and were filed here, which is the designed path.
+
+## How effectiveness will be judged
+
+- **#1057 / #313:** after the upgrade that carries the fix, the reviewer's CI re-run on a
+  bundle with a patch gets past the advisory-db test and `cargo deny`, and the C4 §6 item no
+  longer cites a missing gitlink.
+- **Second host:** the next bundle built there has a measured C4-diff-cov row, not
+  "cargo-llvm-cov not installed".
+- **Size budget:** after Eduard Ralph's change, a brief with `Size budget: accepted` and no
+  extra rounds produces no size NEEDS-HUMAN item at Check.
