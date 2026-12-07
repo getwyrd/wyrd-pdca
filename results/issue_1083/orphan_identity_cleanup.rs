@@ -1,66 +1,49 @@
-//! Issue #1083 — the one-time **orphan-identity cleanup** and the **migration gate** it opens
-//! (proposal 0016 decision 4, `0016:1251-1282`; X111, `0016:2650`).
+//! Issue #1083 — GC stops trusting an `orphan:` mark to name the event that last unreferenced its
+//! fragment until a one-time **orphan-identity cleanup** has proved that every mark does, and
+//! recorded that proof durably (proposal 0016 decision 4, its keyed protection and migration gate,
+//! `0016:1228-1282`; X111, `0016:2650`).
 //!
-//! GC judges a marked fragment by its mark's own stamp and, for a structured mark, its own event's
-//! obligation. That is sound only once every mark names the event that last unreferenced its
-//! fragment. Until a cleanup has proved it, and for one grace window after the instant it did, GC
-//! holds every marked fragment.
+//! Every pass goes through `reconcile_step` with the contexts the deployed loop passes
+//! (`crates/server/src/custodian.rs`, `reaper_pass` and the GC pass, both through
+//! `reconcile_pass`): a **step** is the reconstruction context with the reaper's (cleanup, reaper,
+//! drain), a **GC pass** the GC context alone, one clock behind both. Objects are written,
+//! overwritten, unlinked, published and superseded by the production functions — the write path's
+//! metadata phases and fan-out, `metadata::unlink`, `commit_overwrite`, `create_session` and
+//! `complete_upload` — and restores go through `reconcile_after_restore`, over a real metadata
+//! backend (`RedbMetadataStore::in_memory()`) behind a wrapper that can interleave another writer
+//! with the cleanup's reads and commits, and a placement-aware chunk-store double.
 //!
-//! Every pass goes through [`reconcile_step`] with the contexts the deployed loop passes
-//! (`crates/server/src/custodian.rs`): a reconstruction pass (every other input `None`, its
-//! `now_millis` and its context's clock one source), and a GC pass of its own. Each builds its
-//! leadership fence and context afresh. The store is `RedbMetadataStore::in_memory()` — with
-//! `with_scan_cap(n)` where a leg says so — behind a wrapper that counts the cleanup's reads and
-//! can run a production writer at a chosen point of its pass; beside it a placement-aware
-//! chunk-store double that records when each fragment was reclaimed. Objects are written,
-//! overwritten, unlinked, published and superseded by production functions
-//! (`write_new_object`, `commit_overwrite`, `unlink`, `complete_upload`); restores go through
-//! `reconcile_after_restore`.
+//! **This file compiles against the base's public API.** It names no type this change adds: the
+//! cleanup's records are reached by their key bytes ([`MARKER_KEY`], [`LAP_KEY`]) and its verdicts
+//! through the audit seam ([`CLEANUP_AUDIT`]). The legs that need the cleanup's own types, or a
+//! window smaller than GC's 65,536 marks, are inline unit tests (`src/orphan_identity/tests.rs`):
+//! the record codecs and lap restarts (W1), K2, K3, K4, P2 and W2's window-ending key.
 //!
-//! The cleanup's records are reached by their key bytes only — `custodian:orphan-identity:marker`
-//! (`{"generation":G,"certified_at_millis":T}`), `…:position` and `…:lap` — and its verdicts
-//! through the stored ledger and the audit seam (`wyrd.custodian.orphan-identity.audit`): this
-//! file uses nothing the change adds, so it compiles against the base, where (G1) and (G2) fail.
-//!
-//! * **(G)** the gate: no valid marker ⇒ nothing marked reclaimed (G1); the base's live gap, a
-//!   stale-marked prior superseded by Complete, flat and segmented (G2); a valid marker opens the
-//!   keyed lookup one grace window after it certified (G3).
-//! * **(J)** the per-mark rules, one fixture each (J1–J8, J5a, and the iteration-2 cycle). J6
-//!   includes a mark whose token is an obligation of the very session staging its position but
-//!   whose payload does not owe that record (blocked), and one whose payload does (left).
-//! * **(R)** a drop races an unlink, an overwrite and a Complete; the namer moves between the
-//!   class reading and the drop's re-read; (R2) a leave never rests on a torn reading, within a
-//!   pass and between passes.
-//! * **(K)** completion: unreadable records (K1) — among them a gap in a segmented root's segments,
-//!   an obligation owing the staged records of a session no record lists, and an unreadable
-//!   restore-fence record, under which no marker is valid; an interrupted lap,
-//!   a damaged lap record and a pass whose lap moved under it (K2); a steady stream of
-//!   unreferences (K3). (K4, bounded diagnostics, and P2, bounded evidence per position, are unit
-//!   tests in `crates/custodian/src/orphan_identity.rs`: they need its types.)
-//! * **(W)** the walk's stored position (W1): unusable ones restart the lap, and ones the walk could
-//!   have ended a window on — a mark key whose mark is gone included — resume it; malformed ledger
-//!   keys (W2).
-//! * **(P)** paged classes past the backend's scan cap, a reading resumed inside one session's
-//!   owned entries and inside a pending generation's segments (P1); the per-pass read bound (P3).
-//! * **(T)** a restore invalidates the marker until the cleanup re-walks; a restore landing before
-//!   the certification's commit leaves no marker at all.
-//!
-//! Every bound is stated here as a literal. Seeded Tier-0 DST of the cleanup's drop and
-//! certification races is not here: deferred: #660 (the brief's out-of-scope list); this file
-//! drives each race deterministically through the store wrapper instead.
+//! * **(G)** the gate: no valid marker, no marked reclaim (G1); the base's live gap, a Complete over
+//!   a flat and a segmented object carrying a stale mark (G2); a valid marker one grace old leaves
+//!   GC's keyed lookup as it was (G3).
+//! * **(D)** dispatch: a reaper refusal does not stop the cleanup (D1); the no-fleet step runs none
+//!   (D2); a cleanup fault costs the step nothing else (D3).
+//! * **(J)** the per-mark rules, J1–J8, J3a–c, J5a, J6a.
+//! * **(R)** races: a drop never lands over a namer that moved (R1, R3); a leave never rests on a
+//!   torn reading (R2).
+//! * **(K)** unreadable records block the marker until repaired (K1).
+//! * **(P)** the lap completes past the scan cap (P1); one reading per class per pass (P3).
+//! * **(T)** restore invalidates the marker (T1), and lands between a certifying pass's reads and
+//!   its commit without a marker for the old generation (T2).
+//! * **(W)** a lap record the walk could not have written, and malformed ledger keys, through steps.
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
 use std::future::Future;
-use std::ops::Deref;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures_util::future::BoxFuture;
 use tracing::field::{Field, Visit};
 use tracing::instrument::WithSubscriber;
 use tracing::Dispatch;
@@ -68,69 +51,67 @@ use tracing_subscriber::layer::Context;
 use tracing_subscriber::prelude::*;
 use wyrd_coordination_mem::MemCoordination;
 use wyrd_core::metadata::{
-    self as md, decode_orphan_mark, encode_orphan_mark, orphan_key, ChunkMap, ChunkRef, EcScheme,
-    InodeId, InodeRecord, InodeState, OrphanMark, SegmentGroup,
+    self as md, decode_orphan_mark, encode_orphan_mark, orphan_key, seg_key, ChunkMap, ChunkRef,
+    EcScheme, InodeId, InodeRecord, InodeState, OrphanMark, SegmentGroup, SegmentNonce,
+    SegmentRecord,
 };
 use wyrd_core::multipart::complete::{
     complete_upload, CompleteRequest, NamedParts, PublishRequest,
 };
 use wyrd_core::multipart::create::{create_session, CreateRequest, CreateRuntime};
 use wyrd_core::multipart::{
-    self as mp, decode_owned_entry, decode_part_record, decode_part_summary,
-    decode_retire_obligation, part_key, psum_key, retire_key, sidx_key, AttemptId, Budget,
-    CompleteOutcome, CreateOutcome, Digest, OwnedEntry, PartNumber, PartSummary, RetireMode,
-    RetireToken, StagedPlacement, UploadId,
+    decode_fence_generation, decode_part_record, decode_part_summary, decode_retire_obligation,
+    part_key, psum_key, retire_key, sidx_key, AttemptId, Budget, CompleteOutcome, CreateOutcome,
+    Digest, OwnedEntry, PartNumber, PartSummary, RetireMode, RetireToken, StagedPlacement,
+    UploadId,
 };
-use wyrd_core::write::{commit_overwrite, intent, plan_write, release, write_fragments};
+use wyrd_core::placement::Topology;
+use wyrd_core::write::{
+    commit_create, commit_overwrite, intent, plan_write, release, write_fragments,
+};
 use wyrd_custodian::gc::W_WRITE_MILLIS;
 use wyrd_custodian::{
     reconcile_after_restore, reconcile_step, Custodian, ExpiredPendingPolicy, FencedZone,
-    GcContext, ReconcileError, Reconciled, ReconstructionContext,
+    GcContext, ReaperContext, ReaperPolicy, ReconcileError, Reconciled, ReconstructionContext,
 };
 use wyrd_metadata_redb::RedbMetadataStore;
 use wyrd_testkit::{Clock, ManualClock};
 use wyrd_traits::{
     ChunkId, ChunkStore, CommitOutcome, DServerId, FragmentId, Health, MetadataStore,
-    PlacementChunkStore, Result as StoreResult, WriteBatch,
+    PlacementChunkStore, Result as StoreResult, ScanPage, WriteBatch,
 };
 
-// ─────────────────────────────── stated bounds and fixtures ───────────────────────────────
+// ─────────────────────────────── fixtures ───────────────────────────────
+
+/// The cleanup's completion marker, by its key bytes.
+const MARKER_KEY: &[u8] = b"custodian:orphan-identity-marker";
+/// The cleanup's lap record, by its key bytes.
+const LAP_KEY: &[u8] = b"custodian:orphan-identity-lap";
+/// The restore fence's record (`MPUFENCE_KEY`).
+const FENCE_KEY: &[u8] = b"mpufence";
+/// The audit target the cleanup names its blocks and drops on.
+const CLEANUP_AUDIT: &str = "wyrd.custodian.orphan_identity.audit";
+/// GC's audit target, where a held fragment's skip reason is named.
+const GC_AUDIT: &str = "wyrd.custodian.gc.audit";
+/// The skip reason GC names a fragment the closed gate holds under.
+const UNPROVEN: &str = "orphan-identity-unproven";
 
 /// Where every rig's clock starts.
 const T0: u64 = 10_000_000;
 /// The orphan grace every GC pass here honours.
 const GRACE: u64 = 60_000;
-/// The stamp of a **stale** mark: a legacy mark stamped long before the clock, as a restored
-/// image or an older custodian leaves one.
+/// A stale mark's stamp: long before the clock, as a restored image or an older custodian leaves
+/// it.
 const STALE: u64 = 1_000;
-/// How far the clock moves between two full passes of a leg that drives the loop.
-const TICK: u64 = 5_000;
-/// The cleanup's completion marker, its stored position and its lap, by key.
-const MARKER_KEY: &[u8] = b"custodian:orphan-identity:marker";
-const POSITION_KEY: &[u8] = b"custodian:orphan-identity:position";
-const LAP_KEY: &[u8] = b"custodian:orphan-identity:lap";
-/// The restore-fence generation record (`wyrd_core::multipart::MPUFENCE_KEY`): the cleanup's
-/// first read of every pass.
-const FENCE_KEY: &[u8] = b"mpufence";
-/// The audit targets the cleanup and GC name what they did on.
-const CLEANUP_AUDIT: &str = "wyrd.custodian.orphan-identity.audit";
-const GC_AUDIT: &str = "wyrd.custodian.gc.audit";
-/// The most store reads one pass of the cleanup makes (`READS_PER_PASS`), stated here.
-const STATED_READS_PER_PASS: usize = 256;
-/// The longest ledger key a stored position may be (`LEDGER_KEY_MAX_LEN`), stated here.
-const STATED_LEDGER_KEY_MAX: usize = 10_000;
-/// The most events one pass of the cleanup names before it only counts them (`NAMED_PER_PASS`).
-const STATED_NAMED_PER_PASS: usize = 16;
 const BUCKET: &str = "photos";
 const ROOT: InodeId = 0;
-const BUCKET_MARKER: &[u8] = br#"{"name":"photos","created_at_millis":1}"#;
+const BUCKET_RECORD: &[u8] = br#"{"name":"photos","created_at_millis":1}"#;
 const COMMITTED_AT: u64 = 1_500;
-/// Bytes per chunk, for an object write and a planted part alike.
 const CHUNK_LEN: u64 = 64;
-/// Two data fragments and one parity: three positions a chunk, on servers 0, 1, 2.
+/// Two data fragments and one parity: three positions a chunk, on servers `0, 1, 2`.
 const RS21: EcScheme = EcScheme::ReedSolomon { k: 2, m: 1 };
-/// The lease a write takes, long past any leg's clock.
-const LEASE_TTL: u64 = 100 * GRACE;
+
+type Position = (DServerId, FragmentId);
 
 fn upload(n: u64) -> UploadId {
     UploadId::new(format!("{n:032x}")).unwrap()
@@ -144,16 +125,18 @@ fn part(n: u32) -> PartNumber {
     PartNumber::new(n).unwrap()
 }
 
+/// A record's name as the audit spells it: printable ASCII as is, `\` doubled, any other byte
+/// `\xNN` (`gc.rs`, `object_name`).
 fn name(key: &[u8]) -> String {
-    let mut out = String::new();
+    let mut name = String::new();
     for &byte in key {
         match byte {
-            b'\\' => out.push_str(r"\\"),
-            0x20..=0x7e => out.push(byte as char),
-            _ => out.push_str(&format!("\\x{byte:02x}")),
+            b'\\' => name.push_str(r"\\"),
+            0x20..=0x7e => name.push(byte as char),
+            _ => name.push_str(&format!("\\x{byte:02x}")),
         }
     }
-    out
+    name
 }
 
 fn digest_of(n: u32) -> Digest {
@@ -162,22 +145,24 @@ fn digest_of(n: u32) -> Digest {
     Digest::from_bytes(bytes)
 }
 
+fn chunk(id: ChunkId, placement: Vec<DServerId>) -> ChunkRef {
+    ChunkRef {
+        id,
+        scheme: RS21,
+        len: CHUNK_LEN,
+        placement,
+    }
+}
+
 /// `count` RS(2,1) chunks from id `first`, each on servers `0, 1, 2`.
 fn chunks_from(first: ChunkId, count: u64) -> Vec<ChunkRef> {
     (0..count)
-        .map(|i| ChunkRef {
-            id: first + ChunkId::from(i),
-            scheme: RS21,
-            len: CHUNK_LEN,
-            placement: vec![0, 1, 2],
-        })
+        .map(|i| chunk(first + ChunkId::from(i), vec![0, 1, 2]))
         .collect()
 }
 
-type At = (DServerId, FragmentId);
-
 /// Every fragment position `chunks` names, in order.
-fn positions(chunks: &[ChunkRef]) -> Vec<At> {
+fn positions(chunks: &[ChunkRef]) -> Vec<Position> {
     chunks
         .iter()
         .flat_map(|c| {
@@ -188,23 +173,20 @@ fn positions(chunks: &[ChunkRef]) -> Vec<At> {
         .collect()
 }
 
-fn key_of(at: At) -> Vec<u8> {
-    orphan_key(at.0, at.1)
+fn mark_key((dserver, frag): Position) -> Vec<u8> {
+    orphan_key(dserver, frag)
 }
 
-/// A legacy mark stamped `at`, as stored.
 fn legacy(at: u64) -> Bytes {
     encode_orphan_mark(&OrphanMark::legacy(at))
 }
 
-/// A structured mark of `event` stamped `at`, as stored.
 fn structured(at: u64, event: &str) -> Bytes {
     encode_orphan_mark(&OrphanMark::structured(at, event).unwrap())
 }
 
-/// A `reclaiming` mark: GC decided this fragment's reclaim and has not finished it.
-fn reclaiming(mark: OrphanMark) -> Bytes {
-    encode_orphan_mark(&mark.into_reclaiming())
+fn reclaiming(at: u64) -> Bytes {
+    encode_orphan_mark(&OrphanMark::legacy(at).into_reclaiming())
 }
 
 /// The `part:` value of a part over `chunks` with `digest`, in the codec's own spelling.
@@ -237,19 +219,7 @@ fn plant_part(id: &UploadId, n: u32, chunks: &[ChunkRef]) -> Vec<(Vec<u8>, Bytes
     ]
 }
 
-/// The owned staging entry of `chunk`, staged by part `n` of `id` at `placement`: its key and
-/// value, checked to decode.
-fn owned(id: &UploadId, n: u32, chunk: ChunkId, placement: Vec<DServerId>) -> (Vec<u8>, Bytes) {
-    let staged = StagedPlacement::new(RS21, placement).unwrap();
-    let entry = OwnedEntry::new(id.clone(), T0 + 100 * GRACE, staged).to_pending();
-    let key = sidx_key(id, part(n), chunk);
-    let value = md::encode(&entry);
-    decode_owned_entry(&key, &value).expect("an owned entry");
-    (key, value)
-}
-
-/// A `{chunks}` obligation's key and value for upload `n`'s part 1 — no session record behind it
-/// — over `chunks`; the token's event too.
+/// A per-part `{chunks}` obligation's key for upload `n`, and its token's event.
 fn chunks_obligation(n: u64, chunks: &[ChunkRef]) -> (Vec<u8>, Bytes, String) {
     let token = RetireToken::Session {
         upload_id: upload(n),
@@ -257,162 +227,257 @@ fn chunks_obligation(n: u64, chunks: &[ChunkRef]) -> (Vec<u8>, Bytes, String) {
         part: Some((part(1), attempt(n))),
     };
     let key = retire_key(RetireMode::Bytes, &token);
-    let value = format!(
-        "{{\"chunks\":{}}}",
-        String::from_utf8(md::encode(&chunks).to_vec()).unwrap()
-    );
+    let value = format!("{{\"chunks\":{}}}", name(&md::encode(&chunks)));
     let (_, _, payload) = decode_retire_obligation(&key, value.as_bytes()).expect("valid");
     assert_eq!(md::encode(&payload), value.as_bytes(), "canonical");
     (key, Bytes::from(value), token.to_string())
 }
 
-/// The completion marker as stored: its generation and its certification instant, read from the
-/// spelling `{"generation":G,"certified_at_millis":T}`.
-fn read_marker(value: &[u8]) -> (u64, u64) {
-    let text = std::str::from_utf8(value).expect("a marker is text");
-    let rest = text
-        .strip_prefix("{\"generation\":")
-        .unwrap_or_else(|| panic!("a marker: {text}"));
-    let (generation, rest) = rest.split_once(",\"certified_at_millis\":").unwrap();
-    let at = rest.strip_suffix('}').unwrap();
-    (generation.parse().unwrap(), at.parse().unwrap())
+/// A profile admitting eight sessions; Complete and the part commit read no other cap of it.
+fn profile() -> Budget {
+    let json = "{\"w_ref\":16,\"max_part_chunks\":1,\"max_parts_per_session\":1,\
+                \"max_inflight_parts\":1,\"max_staged_chunks\":1}";
+    md::decode(json.as_bytes()).expect("a legal profile")
 }
 
-// ─────────────────────────────── the store wrapper ───────────────────────────────
+/// Create's runtime: one fixed identity, no jitter, no wait.
+struct Fixed(Option<(UploadId, SegmentNonce)>);
 
-/// A production writer the wrapper runs at a chosen point of the cleanup's pass.
-type Hook = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+impl CreateRuntime for Fixed {
+    fn mint(&mut self) -> (UploadId, SegmentNonce) {
+        self.0.take().expect("one identity per create")
+    }
 
-fn hook<F, Fut>(f: F) -> Hook
-where
-    F: FnOnce() -> Fut + Send + 'static,
-    Fut: Future<Output = ()> + Send + 'static,
-{
-    Box::new(move || Box::pin(f()))
+    fn jitter(&mut self) -> u64 {
+        0
+    }
+
+    fn wait(&mut self, _millis: u64) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
 }
 
-/// One store read the cleanup made: a keyed read, or a page of a range.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Read {
-    Get(Vec<u8>),
-    Page {
-        prefix: Vec<u8>,
-        after: Option<Vec<u8>>,
-    },
+/// A production Complete of `id` at `object`, naming `named`, publishing under `inode` when the
+/// name is free and superseding the object there when it is not.
+async fn complete_on(
+    meta: &RedbMetadataStore,
+    id: &UploadId,
+    object: &str,
+    named: &[u32],
+    inode: InodeId,
+) {
+    let list = NamedParts::new(named.iter().map(|&n| (part(n), digest_of(n))).collect()).unwrap();
+    let request = CompleteRequest {
+        bucket: BUCKET,
+        parent: ROOT,
+        object,
+        parts: &list,
+        fenced_at_millis: 2_000,
+        clock_source: "wall",
+    };
+    let publish = PublishRequest {
+        fresh_inode: inode,
+        completed_at_millis: 3_000,
+    };
+    let outcome = complete_upload(meta, id, &request, &publish).await;
+    assert!(
+        matches!(outcome, Ok(CompleteOutcome::Published(_))),
+        "{outcome:?}"
+    );
 }
 
-/// What the wrapper saw of the cleanup in the current reconstruction step: its reads — every one
-/// from the first, the fence record's, to the step's end, since the cleanup runs last in the step
-/// (`retirement::run`) — whether it has read a window of the ledger yet, and its drop attempts.
-#[derive(Default)]
-struct Tap {
-    counting: bool,
-    window_read: bool,
-    reads: Vec<Read>,
-    /// One per drop commit: `true` when the wrapper made it lose.
-    drops: Vec<bool>,
+// ─────────────────────────────── the store ───────────────────────────────
+
+/// Another writer's work, run on the inner store at a chosen instant of the cleanup's pass.
+type Action = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>;
+
+/// When an armed [`Action`] runs: before the cleanup's `nth` page (from 1) of a range under
+/// `prefix`, before its first drop's commit, or before its marker commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum When {
+    Page { prefix: Vec<u8>, nth: usize },
+    Drop,
+    Certify,
 }
 
-/// `RedbMetadataStore` behind a wrapper. During a reconstruction step it taps the cleanup's reads,
-/// and can: hide the `retire:` ledger from the drain's walk (the drain held off); run a hook just
-/// before the cleanup's first scan of a class prefix after its window read, just before its first
-/// keyed read of a key under a prefix after that, just before a drop commits, or just before the
-/// commit that writes the lap's records — the certification (`true`) or a stored lap (`false`);
-/// make drop commits lose; fail the cleanup's `n`-th read.
+/// What one counted cleanup pass read: every key a read handed out, in order, and the keyed reads
+/// that found nothing.
+#[derive(Default, Debug)]
+struct Counted {
+    handed: Vec<Vec<u8>>,
+    misses: usize,
+}
+
+/// `RedbMetadataStore` behind a wrapper that tells the cleanup's reads from the other legs' — the
+/// cleanup is a step's last leg, and its first read of a record of its own is the lap record —
+/// and can run another writer at an instant of the cleanup's pass, fault one keyed read, and count
+/// the cleanup's reads.
 struct Store {
     inner: Arc<RedbMetadataStore>,
-    recon: AtomicBool,
-    hold_drain: AtomicBool,
-    tap: Mutex<Tap>,
-    at_scan: Mutex<Option<(Vec<u8>, Hook)>>,
-    at_get: Mutex<Option<(Vec<u8>, Hook)>>,
-    before_drop: Mutex<Option<Hook>>,
-    before_lap_write: Mutex<Option<(bool, Hook)>>,
-    lose_drops: AtomicUsize,
-    fail_at: Mutex<Option<usize>>,
+    armed: Mutex<Option<(When, Action)>>,
+    fired: AtomicBool,
+    /// Set at the step's read of the lap record: every read after it is the cleanup's.
+    in_cleanup: AtomicBool,
+    pages: Mutex<HashMap<Vec<u8>, usize>>,
+    /// Fail the next keyed read of this key, once.
+    faulting: Mutex<Option<Vec<u8>>>,
+    /// Count the cleanup's reads from its read of the marker on, when armed.
+    counting: Mutex<Option<Counted>>,
+    count_next: AtomicBool,
 }
 
 impl Store {
-    fn new(inner: RedbMetadataStore) -> Self {
+    fn over(inner: RedbMetadataStore) -> Self {
         Self {
             inner: Arc::new(inner),
-            recon: AtomicBool::new(false),
-            hold_drain: AtomicBool::new(false),
-            tap: Mutex::new(Tap::default()),
-            at_scan: Mutex::new(None),
-            at_get: Mutex::new(None),
-            before_drop: Mutex::new(None),
-            before_lap_write: Mutex::new(None),
-            lose_drops: AtomicUsize::new(0),
-            fail_at: Mutex::new(None),
+            armed: Mutex::new(None),
+            fired: AtomicBool::new(false),
+            in_cleanup: AtomicBool::new(false),
+            pages: Mutex::new(HashMap::new()),
+            faulting: Mutex::new(None),
+            counting: Mutex::new(None),
+            count_next: AtomicBool::new(false),
         }
     }
 
-    fn begin(&self, recon: bool) {
-        *self.tap.lock().unwrap() = Tap::default();
-        self.recon.store(recon, Ordering::SeqCst);
+    /// A new step: nothing of the cleanup read yet.
+    fn begin_step(&self) {
+        self.in_cleanup.store(false, Ordering::SeqCst);
+        self.pages.lock().unwrap().clear();
     }
 
-    fn end(&self) {
-        self.recon.store(false, Ordering::SeqCst);
+    fn arm(&self, when: When, action: Action) {
+        self.fired.store(false, Ordering::SeqCst);
+        *self.armed.lock().unwrap() = Some((when, action));
     }
 
-    /// The cleanup's reads in the step that just ran.
-    fn reads(&self) -> Vec<Read> {
-        self.tap.lock().unwrap().reads.clone()
+    fn fired(&self) -> bool {
+        self.fired.load(Ordering::SeqCst)
     }
 
-    /// The cleanup's drop attempts in the step that just ran: how many, and how many lost.
-    fn drops(&self) -> (usize, usize) {
-        let tap = self.tap.lock().unwrap();
-        (tap.drops.len(), tap.drops.iter().filter(|&&l| l).count())
-    }
-
-    /// Tap one read: the fence record's read begins the cleanup's, in a reconstruction step.
-    fn tap(&self, read: Read) -> StoreResult<()> {
-        if !self.recon.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        let mut tap = self.tap.lock().unwrap();
-        if !tap.counting && read == Read::Get(FENCE_KEY.to_vec()) {
-            tap.counting = true;
-        }
-        if tap.counting {
-            tap.reads.push(read);
-            if *self.fail_at.lock().unwrap() == Some(tap.reads.len()) {
-                return Err("an injected store fault".into());
+    async fn fire(&self, now: &When) {
+        let action = {
+            let mut armed = self.armed.lock().unwrap();
+            match armed.take() {
+                Some((when, action)) if when == *now => Some(action),
+                other => {
+                    *armed = other;
+                    None
+                }
             }
+        };
+        if let Some(action) = action {
+            action().await;
+            self.fired.store(true, Ordering::SeqCst);
         }
-        Ok(())
     }
+
+    fn hand_out(&self, key: &[u8]) {
+        if let Some(counted) = self.counting.lock().unwrap().as_mut() {
+            counted.handed.push(key.to_vec());
+        }
+    }
+
+    /// Fixture writes, straight to the inner store.
+    async fn plant(&self, puts: Vec<(Vec<u8>, Bytes)>) {
+        for chunk in puts.chunks(400) {
+            let mut batch = WriteBatch::new();
+            batch.puts.extend(chunk.iter().cloned());
+            assert_eq!(
+                self.inner.commit(batch).await.unwrap(),
+                CommitOutcome::Committed
+            );
+        }
+    }
+
+    async fn remove(&self, keys: Vec<Vec<u8>>) {
+        let mut batch = WriteBatch::new();
+        batch.deletes.extend(keys);
+        assert_eq!(
+            self.inner.commit(batch).await.unwrap(),
+            CommitOutcome::Committed
+        );
+    }
+
+    async fn value(&self, key: &[u8]) -> Option<Bytes> {
+        self.inner.get(key).await.unwrap()
+    }
+
+    async fn under(&self, prefix: &[u8]) -> BTreeMap<Vec<u8>, Bytes> {
+        under_on(&self.inner, prefix).await
+    }
+}
+
+/// Every record of `meta` under `prefix`, straight from the backend.
+async fn under_on(meta: &RedbMetadataStore, prefix: &[u8]) -> BTreeMap<Vec<u8>, Bytes> {
+    let mut records = BTreeMap::new();
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let (page, next) = meta
+            .scan_page(prefix, after.as_deref(), 10_000)
+            .await
+            .unwrap();
+        records.extend(page);
+        match next {
+            None => return records,
+            Some(next) => after = Some(next),
+        }
+    }
+}
+
+/// The records drain's exact deletes on `meta` for session `id`'s published parts: its `part:` and
+/// `psum:` records (`retirement.rs`, `parts_step`) and the records obligation that owed them.
+async fn retire_records_on(meta: &RedbMetadataStore, id: &UploadId) {
+    let mut batch = WriteBatch::new();
+    for prefix in [
+        format!("part:{id}:"),
+        format!("psum:{id}:"),
+        format!("retire:records:s:{id}:"),
+    ] {
+        batch
+            .deletes
+            .extend(under_on(meta, prefix.as_bytes()).await.into_keys());
+    }
+    assert_eq!(meta.commit(batch).await.unwrap(), CommitOutcome::Committed);
 }
 
 #[async_trait]
 impl MetadataStore for Store {
     async fn get(&self, key: &[u8]) -> StoreResult<Option<Bytes>> {
-        self.tap(Read::Get(key.to_vec()))?;
-        let run = {
-            let tap = self.tap.lock().unwrap();
-            let mut armed = self.at_get.lock().unwrap();
-            match armed.as_ref() {
-                Some((prefix, _)) if tap.window_read && key.starts_with(prefix) => {
-                    armed.take().map(|(_, h)| h)
-                }
-                _ => None,
+        if key == MARKER_KEY && self.count_next.swap(false, Ordering::SeqCst) {
+            *self.counting.lock().unwrap() = Some(Counted::default());
+        }
+        if key == LAP_KEY {
+            self.in_cleanup.store(true, Ordering::SeqCst);
+        }
+        let faulting = {
+            let mut faulting = self.faulting.lock().unwrap();
+            match faulting.as_deref() == Some(key) {
+                true => faulting.take(),
+                false => None,
             }
         };
-        if let Some(run) = run {
-            run().await;
+        if faulting.is_some() {
+            return Err("injected: the read of the cleanup's own record failed".into());
         }
-        self.inner.get(key).await
+        let value = self.inner.get(key).await?;
+        match &value {
+            Some(_) => self.hand_out(key),
+            None => {
+                if let Some(counted) = self.counting.lock().unwrap().as_mut() {
+                    counted.misses += 1;
+                }
+            }
+        }
+        Ok(value)
     }
 
     async fn scan(&self, prefix: &[u8]) -> StoreResult<Vec<(Vec<u8>, Bytes)>> {
-        self.tap(Read::Page {
-            prefix: prefix.to_vec(),
-            after: None,
-        })?;
-        self.inner.scan(prefix).await
+        let rows = self.inner.scan(prefix).await?;
+        for (key, _) in &rows {
+            self.hand_out(key);
+        }
+        Ok(rows)
     }
 
     async fn scan_page(
@@ -420,73 +485,51 @@ impl MetadataStore for Store {
         prefix: &[u8],
         after: Option<&[u8]>,
         limit: usize,
-    ) -> StoreResult<wyrd_traits::ScanPage> {
-        if prefix == b"retire:" && self.hold_drain.load(Ordering::SeqCst) {
-            return Ok((Vec::new(), None));
-        }
-        self.tap(Read::Page {
-            prefix: prefix.to_vec(),
-            after: after.map(<[u8]>::to_vec),
-        })?;
-        let run = {
-            let mut tap = self.tap.lock().unwrap();
-            if !tap.counting {
-                None
-            } else if prefix == b"orphan:" {
-                tap.window_read = true;
-                None
-            } else if tap.window_read {
-                let mut armed = self.at_scan.lock().unwrap();
-                match armed.as_ref() {
-                    Some((class, _)) if prefix.starts_with(class) => armed.take().map(|(_, h)| h),
-                    _ => None,
+    ) -> StoreResult<ScanPage> {
+        if self.in_cleanup.load(Ordering::SeqCst) {
+            let armed = self
+                .armed
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(when, _)| when.clone());
+            if let Some(When::Page {
+                prefix: watched,
+                nth,
+            }) = armed
+            {
+                if prefix.starts_with(&watched) {
+                    let seen = {
+                        let mut pages = self.pages.lock().unwrap();
+                        let seen = pages.entry(watched.clone()).or_default();
+                        *seen += 1;
+                        *seen
+                    };
+                    if seen == nth {
+                        self.fire(&When::Page {
+                            prefix: watched,
+                            nth,
+                        })
+                        .await;
+                    }
                 }
-            } else {
-                None
             }
-        };
-        if let Some(run) = run {
-            run().await;
         }
-        self.inner.scan_page(prefix, after, limit).await
+        let (rows, next) = self.inner.scan_page(prefix, after, limit).await?;
+        for (key, _) in &rows {
+            self.hand_out(key);
+        }
+        Ok((rows, next))
     }
 
     async fn commit(&self, batch: WriteBatch) -> StoreResult<CommitOutcome> {
-        // In a reconstruction step only the cleanup deletes a mark: the drain writes marks, and
-        // GC — which deletes them — runs in passes of its own.
-        let is_drop = self.recon.load(Ordering::SeqCst)
-            && batch.deletes.iter().any(|k| k.starts_with(b"orphan:"));
-        let writes = |key: &[u8]| batch.puts.iter().any(|(k, _)| k.as_slice() == key);
-        let lap_write = match (writes(MARKER_KEY), writes(LAP_KEY)) {
-            (true, _) => Some(true),
-            (false, true) => Some(false),
-            (false, false) => None,
-        };
-        if let Some(certify) = lap_write.filter(|_| self.recon.load(Ordering::SeqCst)) {
-            let run = {
-                let mut armed = self.before_lap_write.lock().unwrap();
-                match armed.as_ref() {
-                    Some((when, _)) if *when == certify => armed.take().map(|(_, h)| h),
-                    _ => None,
-                }
-            };
-            if let Some(run) = run {
-                run().await;
-            }
+        let cleanup_drop = batch.preconditions.iter().any(|p| p.key == LAP_KEY)
+            && batch.deletes.iter().any(|key| key.starts_with(b"orphan:"));
+        if cleanup_drop {
+            self.fire(&When::Drop).await;
         }
-        if is_drop {
-            let run = self.before_drop.lock().unwrap().take();
-            if let Some(run) = run {
-                run().await;
-            }
-            let lose = self
-                .lose_drops
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok();
-            self.tap.lock().unwrap().drops.push(lose);
-            if lose {
-                return Ok(CommitOutcome::Conflict);
-            }
+        if batch.puts.iter().any(|(key, _)| key == MARKER_KEY) {
+            self.fire(&When::Certify).await;
         }
         self.inner.commit(batch).await
     }
@@ -494,38 +537,37 @@ impl MetadataStore for Store {
 
 // ─────────────────────────────── the D servers ───────────────────────────────
 
-/// In-process D servers addressed by id, recording the clock's reading at every fragment a pass
-/// deletes.
-#[derive(Clone)]
-struct Fleet {
-    servers: Arc<Mutex<BTreeMap<DServerId, HashMap<FragmentId, Bytes>>>>,
-    clock: ManualClock,
-    reclaimed: Arc<Mutex<HashMap<At, u64>>>,
-}
+/// In-process D servers addressed by id; each server's own view ([`Server`]) is what GC and
+/// reconstruction list and delete through.
+#[derive(Clone, Default)]
+struct Fleet(Arc<Mutex<BTreeMap<DServerId, HashMap<FragmentId, Bytes>>>>);
 
 impl Fleet {
-    fn serving(ids: impl IntoIterator<Item = DServerId>, clock: ManualClock) -> Self {
+    fn serving(ids: impl IntoIterator<Item = DServerId>) -> Self {
         let servers = ids.into_iter().map(|id| (id, HashMap::new())).collect();
-        Self {
-            servers: Arc::new(Mutex::new(servers)),
-            clock,
-            reclaimed: Arc::default(),
-        }
+        Self(Arc::new(Mutex::new(servers)))
     }
 
     fn put(&self, dserver: DServerId, frag: FragmentId, bytes: Bytes) {
-        let mut servers = self.servers.lock().unwrap();
+        let mut servers = self.0.lock().unwrap();
         servers
             .get_mut(&dserver)
             .expect("a server")
             .insert(frag, bytes);
     }
 
-    fn holds(&self, at: At) -> bool {
-        let servers = self.servers.lock().unwrap();
+    fn holds(&self, (dserver, frag): Position) -> bool {
+        let servers = self.0.lock().unwrap();
         servers
-            .get(&at.0)
-            .is_some_and(|held| held.contains_key(&at.1))
+            .get(&dserver)
+            .is_some_and(|held| held.contains_key(&frag))
+    }
+
+    fn take(&self, dserver: DServerId, frag: FragmentId) -> Option<Bytes> {
+        let mut servers = self.0.lock().unwrap();
+        servers
+            .get_mut(&dserver)
+            .and_then(|held| held.remove(&frag))
     }
 
     fn store_all(&self, chunks: &[ChunkRef]) {
@@ -535,12 +577,17 @@ impl Fleet {
     }
 
     fn ids(&self) -> Vec<DServerId> {
-        self.servers.lock().unwrap().keys().copied().collect()
+        self.0.lock().unwrap().keys().copied().collect()
     }
 
-    /// When a pass deleted the fragment at `at`, if one did.
-    fn reclaimed_at(&self, at: At) -> Option<u64> {
-        self.reclaimed.lock().unwrap().get(&at).copied()
+    fn servers(&self) -> Vec<Server> {
+        self.ids()
+            .into_iter()
+            .map(|id| Server {
+                id,
+                fleet: self.clone(),
+            })
+            .collect()
     }
 }
 
@@ -551,17 +598,23 @@ impl ChunkStore for Fleet {
     }
 
     async fn get_fragment(&self, id: FragmentId) -> StoreResult<Option<Bytes>> {
-        let servers = self.servers.lock().unwrap();
+        let servers = self.0.lock().unwrap();
         Ok(servers.values().find_map(|held| held.get(&id).cloned()))
     }
 
     async fn list_fragments(&self) -> StoreResult<Vec<FragmentId>> {
-        let servers = self.servers.lock().unwrap();
-        Ok(servers.values().flat_map(|h| h.keys().copied()).collect())
+        let servers = self.0.lock().unwrap();
+        Ok(servers
+            .values()
+            .flat_map(|held| held.keys().copied())
+            .collect())
     }
 
-    async fn delete_fragment(&self, _: FragmentId) -> StoreResult<()> {
-        Err("Fleet: a delete must address a D server".into())
+    async fn delete_fragment(&self, id: FragmentId) -> StoreResult<()> {
+        for held in self.0.lock().unwrap().values_mut() {
+            held.remove(&id);
+        }
+        Ok(())
     }
 
     async fn health(&self) -> StoreResult<Health> {
@@ -576,7 +629,7 @@ impl PlacementChunkStore for Fleet {
         dserver: DServerId,
         id: FragmentId,
     ) -> StoreResult<Option<Bytes>> {
-        let servers = self.servers.lock().unwrap();
+        let servers = self.0.lock().unwrap();
         Ok(servers
             .get(&dserver)
             .and_then(|held| held.get(&id).cloned()))
@@ -608,34 +661,22 @@ impl ChunkStore for Server {
     }
 
     async fn get_fragment(&self, id: FragmentId) -> StoreResult<Option<Bytes>> {
-        let servers = self.fleet.servers.lock().unwrap();
+        let servers = self.fleet.0.lock().unwrap();
         Ok(servers
             .get(&self.id)
             .and_then(|held| held.get(&id).cloned()))
     }
 
     async fn list_fragments(&self) -> StoreResult<Vec<FragmentId>> {
-        let servers = self.fleet.servers.lock().unwrap();
-        Ok(servers
-            .get(&self.id)
+        let servers = self.fleet.0.lock().unwrap();
+        let held = servers.get(&self.id);
+        Ok(held
             .map(|h| h.keys().copied().collect())
             .unwrap_or_default())
     }
 
     async fn delete_fragment(&self, id: FragmentId) -> StoreResult<()> {
-        let held = {
-            let mut servers = self.fleet.servers.lock().unwrap();
-            servers.get_mut(&self.id).and_then(|h| h.remove(&id))
-        };
-        if held.is_some() {
-            let now = self.fleet.clock.now_millis();
-            self.fleet
-                .reclaimed
-                .lock()
-                .unwrap()
-                .entry((self.id, id))
-                .or_insert(now);
-        }
+        self.fleet.take(self.id, id);
         Ok(())
     }
 
@@ -646,20 +687,26 @@ impl ChunkStore for Server {
 
 // ─────────────────────────────── the audit seam ───────────────────────────────
 
-/// One audit event: its target and its fields as text.
-type Event = (String, HashMap<String, String>);
-
-/// The cleanup's and GC's audit events, captured by a subscriber attached to each pass's future.
+/// The cleanup's audit events and GC's skip reasons, captured by a subscriber attached to each
+/// pass's future.
 #[derive(Clone, Default)]
-struct Audit(Arc<Mutex<Vec<Event>>>);
+struct Audit {
+    cleanup: Arc<Mutex<Vec<HashMap<String, String>>>>,
+    skips: Arc<Mutex<Vec<String>>>,
+}
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Audit {
     fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
-        let target = event.metadata().target();
-        if target == CLEANUP_AUDIT || target == GC_AUDIT {
-            let mut fields = FieldText(HashMap::new());
-            event.record(&mut fields);
-            self.0.lock().unwrap().push((target.to_owned(), fields.0));
+        let mut fields = FieldText(HashMap::new());
+        event.record(&mut fields);
+        match event.metadata().target() {
+            CLEANUP_AUDIT => self.cleanup.lock().unwrap().push(fields.0),
+            GC_AUDIT if fields.0.get("action").map(String::as_str) == Some("skip") => {
+                if let Some(reason) = fields.0.get("reason") {
+                    self.skips.lock().unwrap().push(reason.clone());
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -689,209 +736,244 @@ impl Audit {
         Dispatch::new(tracing_subscriber::registry().with(self.clone()))
     }
 
-    /// Every event captured since the last call, and empties the capture.
-    fn take(&self) -> Vec<Event> {
-        std::mem::take(&mut *self.0.lock().unwrap())
+    /// The cleanup's events since the last call, and empties the capture.
+    fn take(&self) -> Vec<HashMap<String, String>> {
+        std::mem::take(&mut *self.cleanup.lock().unwrap())
+    }
+
+    /// GC's skip reasons since the last call, and empties the capture.
+    fn take_skips(&self) -> Vec<String> {
+        std::mem::take(&mut *self.skips.lock().unwrap())
     }
 }
 
-/// The cleanup's events of `action` among `events`.
-fn cleanup<'e>(events: &'e [Event], action: &str) -> Vec<&'e HashMap<String, String>> {
+/// The cleanup's events whose action is `action`, naming `record`.
+fn named<'e>(
+    events: &'e [HashMap<String, String>],
+    action: &str,
+    record: &[u8],
+) -> Vec<&'e HashMap<String, String>> {
+    let record = name(record);
     events
         .iter()
-        .filter(|(target, fields)| {
-            target == CLEANUP_AUDIT && fields.get("action").map(String::as_str) == Some(action)
+        .filter(|event| {
+            event.get("action").map(String::as_str) == Some(action)
+                && event.get("record") == Some(&record)
         })
-        .map(|(_, fields)| fields)
         .collect()
 }
 
-/// Whether the cleanup named the mark at `at` with `action` among `events`.
-fn names_position(events: &[Event], action: &str, at: At) -> bool {
-    let position = name(&key_of(at));
-    cleanup(events, action)
-        .iter()
-        .any(|fields| fields.get("position") == Some(&position))
+/// Whether any of `events` is the cleanup's block or unreadable record naming `record`.
+fn blocked_on(events: &[HashMap<String, String>], record: &[u8]) -> bool {
+    let record = name(record);
+    events.iter().any(|event| {
+        event.get("record") == Some(&record)
+            && event
+                .get("action")
+                .is_some_and(|action| action != "drop-mark" && action != "malformed-orphan-key")
+    })
 }
 
-/// The record the cleanup named blocking the mark at `at` among `events`.
-fn blocked_by(events: &[Event], at: At) -> Option<String> {
-    let position = name(&key_of(at));
-    cleanup(events, "orphan-identity-blocked")
-        .iter()
-        .find(|fields| fields.get("position") == Some(&position))
-        .and_then(|fields| fields.get("record").cloned())
+/// Whether any of `events` is the cleanup dropping the mark at `position`.
+fn dropped((dserver, frag): Position, events: &[HashMap<String, String>]) -> bool {
+    events.iter().any(|event| {
+        event.get("action").map(String::as_str) == Some("drop-mark")
+            && event.get("dserver") == Some(&dserver.to_string())
+            && event.get("chunk") == Some(&wyrd_traits::chunk_hex(frag.chunk))
+            && event.get("index") == Some(&frag.index.to_string())
+    })
 }
 
-// ─────────────────────────────── the world and the rig ───────────────────────────────
+// ─────────────────────────────── the rig ───────────────────────────────
 
-/// What a production writer acts on: the store (unwrapped), the fleet, the one clock, the chunk
-/// ids a write mints.
-#[derive(Clone)]
-struct World {
-    meta: Arc<RedbMetadataStore>,
+/// One store, one fleet, one clock — the deployed loop's one time source — and the audit seam.
+struct Rig {
+    store: Store,
     fleet: Fleet,
     clock: ManualClock,
-    next_chunk: Arc<AtomicU64>,
+    audit: Audit,
+    /// Whether the reaper's profile is other than the stored one: every step's reaper then
+    /// refuses, and the retirement leg — the drain — does not run (`reconciliation.rs`, `reap`).
+    refusing: AtomicBool,
 }
 
-/// Create's runtime: one fixed identity, no jitter, no wait.
-struct Fixed(Option<(UploadId, md::SegmentNonce)>);
-
-impl CreateRuntime for Fixed {
-    fn mint(&mut self) -> (UploadId, md::SegmentNonce) {
-        self.0.take().expect("one identity per create")
+impl Rig {
+    async fn new() -> Self {
+        Self::over(RedbMetadataStore::in_memory().unwrap()).await
     }
 
-    fn jitter(&mut self) -> u64 {
-        0
+    /// A rig whose backend pages hold at most `cap` rows.
+    async fn capped(cap: usize) -> Self {
+        Self::over(RedbMetadataStore::in_memory().unwrap().with_scan_cap(cap)).await
     }
 
-    fn wait(&mut self, _millis: u64) -> impl Future<Output = ()> + Send {
-        std::future::ready(())
+    async fn over(backend: RedbMetadataStore) -> Self {
+        let rig = Self {
+            store: Store::over(backend),
+            fleet: Fleet::serving(0..3),
+            clock: ManualClock::new(T0),
+            audit: Audit::default(),
+            refusing: AtomicBool::new(false),
+        };
+        rig.store
+            .plant(vec![(
+                md::bucket_key(BUCKET),
+                Bytes::from_static(BUCKET_RECORD),
+            )])
+            .await;
+        rig
     }
-}
 
-/// A profile Create and Complete accept.
-fn profile() -> Budget {
-    let json = "{\"w_ref\":16,\"max_part_chunks\":1,\"max_parts_per_session\":1,\
-                \"max_inflight_parts\":1,\"max_staged_chunks\":1}";
-    md::decode(json.as_bytes()).expect("a legal profile")
-}
-
-impl World {
     fn now(&self) -> u64 {
         self.clock.now_millis()
     }
 
-    async fn plant(&self, puts: Vec<(Vec<u8>, Bytes)>) {
-        for chunk in puts.chunks(400) {
-            let mut batch = WriteBatch::new();
-            batch.puts.extend(chunk.iter().cloned());
-            assert_eq!(
-                self.meta.commit(batch).await.unwrap(),
-                CommitOutcome::Committed
-            );
+    /// Hold the drain off: the reaper refuses every step from here on. Its refusal is a profile
+    /// other than the stored one, and none is stored before a first Create, so a caller makes a
+    /// session before its step.
+    fn hold_drain(&self, held: bool) {
+        self.refusing.store(held, Ordering::SeqCst);
+    }
+
+    /// One step as the deployed loop runs it (`reaper_pass` with the reconstruction context): a
+    /// fresh leadership term and contexts, `now_millis` and the contexts' clock one source.
+    async fn step(&self) -> Result<Reconciled, ReconcileError> {
+        self.store.begin_step();
+        let (zone, custodian) = elect().await;
+        let servers = self.fleet.servers();
+        let fleet: Vec<(DServerId, &dyn ChunkStore)> = servers
+            .iter()
+            .map(|s| (s.id, s as &dyn ChunkStore))
+            .collect();
+        let topology = Topology::default();
+        let mut policy = ReaperPolicy::default();
+        if !self.refusing.load(Ordering::SeqCst) {
+            policy.profile = profile();
+        }
+        let ctx = ReconstructionContext {
+            meta: &self.store,
+            fleet: &fleet,
+            topology: &topology,
+            unreachable: &[],
+            clock: &self.clock,
+            staged_write_window_millis: W_WRITE_MILLIS,
+            operator_fleet_size: fleet.len(),
+            tombstone: policy.tombstone(),
+        };
+        let reaper = ReaperContext {
+            meta: &self.store,
+            clock: &self.clock,
+            clock_source: "wall",
+            policy: &policy,
+        };
+        let now = self.now();
+        reconcile_step(
+            &zone,
+            &custodian,
+            None,
+            None,
+            Some(&ctx),
+            None,
+            Some(&reaper),
+            now,
+        )
+        .with_subscriber(self.audit.dispatch())
+        .await
+    }
+
+    /// One GC pass over the whole fleet at the clock's reading.
+    async fn gc(&self) -> Reconciled {
+        self.store.begin_step();
+        let (zone, custodian) = elect().await;
+        let servers = self.fleet.servers();
+        let fleet: Vec<(DServerId, &dyn ChunkStore)> = servers
+            .iter()
+            .map(|s| (s.id, s as &dyn ChunkStore))
+            .collect();
+        let ctx = GcContext {
+            meta: &self.store,
+            fleet: &fleet,
+            grace_window_millis: GRACE,
+            expired_pending: ExpiredPendingPolicy::Defer,
+        };
+        let now = self.now();
+        reconcile_step(&zone, &custodian, Some(&ctx), None, None, None, None, now)
+            .with_subscriber(self.audit.dispatch())
+            .await
+            .expect("the GC pass never fails")
+    }
+
+    /// GC-only passes "before the drain": the clock past every stale stamp's grace, and twice.
+    async fn gc_before_the_drain(&self) {
+        for _ in 0..2 {
+            self.gc().await;
         }
     }
 
-    async fn remove(&self, keys: Vec<Vec<u8>>) {
-        let mut batch = WriteBatch::new();
-        batch.deletes.extend(keys);
-        assert_eq!(
-            self.meta.commit(batch).await.unwrap(),
-            CommitOutcome::Committed
-        );
+    /// The stored marker as `(fence, certified_at)`, read through its key and spelling.
+    async fn marker(&self) -> Option<(String, u64)> {
+        let stored = self.store.value(MARKER_KEY).await?;
+        let text = String::from_utf8(stored.to_vec()).expect("an ASCII marker");
+        let (fence, certified) = text
+            .strip_prefix("fence=")
+            .and_then(|rest| rest.split_once(" certified_at="))
+            .unwrap_or_else(|| panic!("a marker spelled as the gate reads it: {text:?}"));
+        Some((
+            fence.to_owned(),
+            certified.parse().expect("a decimal instant"),
+        ))
     }
 
-    async fn value(&self, key: &[u8]) -> Option<Bytes> {
-        self.meta.get(key).await.unwrap()
-    }
-
-    async fn under(&self, prefix: &[u8]) -> BTreeMap<Vec<u8>, Bytes> {
-        let mut records = BTreeMap::new();
-        let mut after: Option<Vec<u8>> = None;
-        loop {
-            let (page, next) = self
-                .meta
-                .scan_page(prefix, after.as_deref(), 10_000)
-                .await
-                .unwrap();
-            records.extend(page);
-            match next {
-                None => return records,
-                Some(next) => after = Some(next),
+    /// Steps until the marker is written, at most `max`; the number taken.
+    async fn certify(&self, max: usize) -> usize {
+        for steps in 1..=max {
+            self.step().await.expect("the step never fails");
+            if self.marker().await.is_some() {
+                return steps;
             }
         }
+        panic!("no marker within {max} steps: {:?}", self.audit.take())
     }
 
-    async fn mark(&self, at: At) -> Option<Bytes> {
-        self.value(&key_of(at)).await
-    }
-
-    async fn plant_mark(&self, at: At, value: Bytes) {
-        self.plant(vec![(key_of(at), value)]).await;
-    }
-
-    /// The committed root of `inode`.
-    async fn root(&self, inode: InodeId) -> InodeRecord {
-        md::decode(&self.value(&md::inode_key(inode)).await.expect("the inode")).unwrap()
-    }
-
-    /// The chunks the flat root of `inode` names.
-    async fn flat(&self, inode: InodeId) -> Vec<ChunkRef> {
-        self.root(inode)
-            .await
-            .chunk_map
-            .as_flat()
-            .expect("a flat root")
-            .to_vec()
-    }
-
-    /// Fresh chunk ids, `count` of them from the first.
-    fn mint(&self, count: u64) -> ChunkId {
-        ChunkId::from(self.next_chunk.fetch_add(count, Ordering::SeqCst))
-    }
-
-    /// Write `object` new, under `inode`: `chunks` RS(2,1) chunks through the production write
-    /// (`write::write_new_object`, identity placement on servers 0–2). The chunks it published.
-    async fn write(&self, object: &str, inode: InodeId, chunks: u64) -> Vec<ChunkRef> {
-        let data = vec![0x61_u8; (chunks * CHUNK_LEN) as usize];
-        let clock = self.clock.clone();
-        let next = Arc::clone(&self.next_chunk);
-        let outcome = wyrd_core::write::write_new_object(
-            &*self.meta,
-            &self.fleet,
-            ROOT,
-            object,
-            inode,
-            &data,
-            CHUNK_LEN as usize,
-            RS21,
-            move || clock.now_millis(),
-            LEASE_TTL,
-            move || ChunkId::from(next.fetch_add(1, Ordering::SeqCst)),
-        )
-        .await
-        .unwrap();
-        assert_eq!(outcome, CommitOutcome::Committed);
-        self.flat(inode).await
-    }
-
-    /// Overwrite the flat object at `inode` through the production overwrite
-    /// (`write::commit_overwrite`, which marks the prior's fragments in its commit) at the clock's
-    /// reading. The chunks it published.
-    async fn overwrite(&self, inode: InodeId) -> Vec<ChunkRef> {
-        let prior = self.root(inode).await;
-        let data = vec![0x62_u8; (2 * CHUNK_LEN) as usize];
-        let next = Arc::clone(&self.next_chunk);
-        let plan = plan_write(&data, CHUNK_LEN as usize, RS21, move || {
-            ChunkId::from(next.fetch_add(1, Ordering::SeqCst))
+    /// Write a flat RS(2,1) object `object` under `inode` through the write path, its fragments on
+    /// the fleet: `count` chunks from id `first`.
+    async fn object(
+        &self,
+        object: &str,
+        inode: InodeId,
+        first: ChunkId,
+        count: u64,
+    ) -> Vec<ChunkRef> {
+        let mut next = first;
+        let data = vec![7_u8; 4 * count as usize];
+        let plan = plan_write(&data, 4, RS21, || {
+            let id = next;
+            next += 1;
+            id
         })
         .unwrap();
-        intent(&*self.meta, &plan, self.now() + LEASE_TTL)
+        intent(&*self.store.inner, &plan, self.now() + GRACE)
             .await
             .unwrap();
         write_fragments(&self.fleet, &plan).await.unwrap();
-        let outcome = commit_overwrite(&*self.meta, inode, &prior, &plan, self.now())
+        let landed = commit_create(&*self.store.inner, ROOT, object, inode, &plan, self.now())
             .await
             .unwrap();
-        assert_eq!(outcome, CommitOutcome::Committed);
-        release(&*self.meta, &plan).await.unwrap();
-        self.flat(inode).await
+        assert_eq!(landed, CommitOutcome::Committed, "{object}");
+        release(&*self.store.inner, &plan).await.unwrap();
+        plan.chunk_refs()
     }
 
-    /// Unlink `object` through the production inline unlink (`metadata::unlink`, which marks the
-    /// object's fragments in its commit) at the clock's reading.
-    async fn unlink(&self, object: &str) {
-        let unlinked = md::unlink(&*self.meta, ROOT, object, self.now())
+    /// The production inline unlink of `object`, its fragments marked at `at`.
+    async fn unlink(&self, object: &str, at: u64) {
+        let unlinked = md::unlink(&*self.store.inner, ROOT, object, at)
             .await
             .unwrap()
-            .expect("the name is bound");
+            .expect("the object existed");
         assert_eq!(unlinked.outcome, CommitOutcome::Committed);
     }
 
-    /// A session made by the production Create, numbered `n`, targeting `object`.
+    /// A session made by Create, numbered `n`, targeting `object`.
     async fn session(&self, n: u64, object: &str) -> UploadId {
         let request = CreateRequest {
             bucket: BUCKET,
@@ -901,9 +983,9 @@ impl World {
             created_at_millis: 1_000,
             clock_source: "wall",
         };
-        let nonce = md::SegmentNonce::new(format!("{:032x}", 0x5e60_0000 + n)).unwrap();
+        let nonce = SegmentNonce::new(format!("{:032x}", 0x5e60_0000 + n)).unwrap();
         let created = create_session(
-            &*self.meta,
+            &*self.store.inner,
             &profile(),
             &request,
             &mut Fixed(Some((upload(n), nonce))),
@@ -916,318 +998,164 @@ impl World {
         upload_id
     }
 
-    /// Plant `parts` of `id` (each a part number and its chunks), their fragments on the fleet.
+    /// Plant `parts` of `id`, their fragments on the fleet.
     async fn plant_parts(&self, id: &UploadId, parts: &[(u32, Vec<ChunkRef>)]) {
         let mut puts = Vec::new();
         for (n, chunks) in parts {
             puts.extend(plant_part(id, *n, chunks));
             self.fleet.store_all(chunks);
         }
-        self.plant(puts).await;
+        self.store.plant(puts).await;
     }
 
-    /// The production Complete of `id` at `object`, naming `named`, publishing under `inode` when
-    /// the name is free and superseding the root the name is bound to otherwise.
     async fn complete(&self, id: &UploadId, object: &str, named: &[u32], inode: InodeId) {
-        let list = NamedParts::new(named.iter().map(|&n| (part(n), digest_of(n))).collect());
-        let request = CompleteRequest {
-            bucket: BUCKET,
-            parent: ROOT,
-            object,
-            parts: &list.unwrap(),
-            fenced_at_millis: 2_000,
-            clock_source: "wall",
-        };
-        let publish = PublishRequest {
-            fresh_inode: inode,
-            completed_at_millis: 3_000,
-        };
-        let outcome = complete_upload(&*self.meta, id, &request, &publish).await;
-        assert!(
-            matches!(outcome, Ok(CompleteOutcome::Published(_))),
-            "{outcome:?}"
-        );
+        complete_on(&self.store.inner, id, object, named, inode).await;
     }
 
-    /// Session `n` creates, stages `parts` and Completes them at `object` under `inode` (or over
-    /// the root the name is bound to).
-    async fn publish(&self, n: u64, object: &str, parts: &[(u32, Vec<ChunkRef>)], inode: InodeId) {
-        let id = self.session(n, object).await;
-        self.plant_parts(&id, parts).await;
-        let named: Vec<u32> = parts.iter().map(|(number, _)| *number).collect();
-        self.complete(&id, object, &named, inode).await;
+    /// The records drain's exact deletes for session `id`'s published parts: its `part:` and
+    /// `psum:` records (`retirement.rs`, `parts_step`) and the records obligation that owed them.
+    async fn retire_records(&self, id: &UploadId) {
+        retire_records_on(&self.store.inner, id).await;
     }
 
-    /// Session `n` supersedes the root at `object` with one fresh one-chunk part through the
-    /// production Complete. The `retire:bytes:g:` obligation the flip installed for the prior.
-    async fn supersede(&self, n: u64, object: &str, inode: InodeId) -> Vec<u8> {
-        let before = self.under(b"retire:bytes:g:").await;
-        let fresh = chunks_from(self.mint(1), 1);
-        self.publish(n, object, &[(1, fresh)], inode).await;
-        let after = self.under(b"retire:bytes:g:").await;
-        let mut installed: Vec<_> = after.keys().filter(|k| !before.contains_key(*k)).collect();
-        assert_eq!(installed.len(), 1, "the superseded generation's obligation");
-        installed.pop().unwrap().clone()
-    }
-
-    fn servers(&self) -> Vec<Server> {
-        self.fleet
-            .ids()
-            .into_iter()
-            .map(|id| Server {
-                id,
-                fleet: self.fleet.clone(),
-            })
-            .collect()
-    }
-
-    /// The production post-restore pass (`reconcile_after_restore`) over the store itself, at the
-    /// clock's reading — as an operator's restore run lands, outside the wrapper.
-    async fn restore_outside(&self) {
-        let servers = self.servers();
-        let fleet: Vec<(DServerId, &dyn ChunkStore)> = servers
-            .iter()
-            .map(|s| (s.id, s as &dyn ChunkStore))
-            .collect();
-        let ctx = GcContext {
-            meta: &*self.meta,
-            fleet: &fleet,
-            grace_window_millis: GRACE,
-            expired_pending: ExpiredPendingPolicy::Defer,
-        };
-        reconcile_after_restore(&ctx, self.now())
-            .await
-            .expect("the post-restore pass");
-    }
-
-    /// One reconstruction pass over the store itself, as another custodian's runs — a deposed
-    /// leader's pass still in flight — outside the wrapper.
-    async fn pass_outside(&self) -> Reconciled {
-        let (zone, custodian) = elect().await;
-        let servers = self.servers();
-        let fleet: Vec<(DServerId, &dyn ChunkStore)> = servers
-            .iter()
-            .map(|s| (s.id, s as &dyn ChunkStore))
-            .collect();
-        let topology = wyrd_core::placement::Topology::default();
-        let ctx = ReconstructionContext {
-            meta: &*self.meta,
-            fleet: &fleet,
-            topology: &topology,
-            unreachable: &[],
-            clock: &self.clock,
-            staged_write_window_millis: W_WRITE_MILLIS,
-            operator_fleet_size: fleet.len(),
-            tombstone: wyrd_custodian::Tombstone::Retain,
-        };
-        reconcile_step(
-            &zone,
-            &custodian,
-            None,
-            None,
-            Some(&ctx),
-            None,
-            None,
-            self.now(),
-        )
-        .await
-        .expect("the other custodian's pass")
-    }
-
-    /// A segmented object published by session `n`'s production Complete under `inode`: two parts
-    /// of a hundred RS(2,1) chunks each. Its chunks, and the root's segment group.
-    async fn segmented(
+    /// Session `n`'s Complete over two parts of 100 chunks each from `first`: a **segmented** root
+    /// at `object`, its records drain done by its exact deletes. The chunks, and the root's group.
+    async fn publish_segmented(
         &self,
         n: u64,
         object: &str,
         inode: InodeId,
+        first: ChunkId,
     ) -> (Vec<ChunkRef>, SegmentGroup) {
-        let first = self.mint(200);
+        let id = self.session(n, object).await;
         let parts = vec![
             (1, chunks_from(first, 100)),
             (2, chunks_from(first + 100, 100)),
         ];
-        self.publish(n, object, &parts, inode).await;
+        self.plant_parts(&id, &parts).await;
+        self.complete(&id, object, &[1, 2], inode).await;
+        self.retire_records(&id).await;
         let root = self.root(inode).await;
         let ChunkMap::Segmented(map) = &root.chunk_map else {
             panic!("a segmented root");
         };
-        let chunks = parts.into_iter().flat_map(|(_, c)| c).collect();
+        let chunks = parts.into_iter().flat_map(|(_, chunks)| chunks).collect();
         (chunks, map.group().clone())
     }
-}
 
-/// One store, one fleet of three D servers, one clock — the deployed loop's one time source — and
-/// the audit seam.
-struct Rig {
-    world: World,
-    store: Store,
-    audit: Audit,
-}
-
-impl Deref for Rig {
-    type Target = World;
-
-    fn deref(&self) -> &World {
-        &self.world
-    }
-}
-
-impl Rig {
-    async fn new() -> Self {
-        Self::over(RedbMetadataStore::in_memory().unwrap()).await
-    }
-
-    /// A rig whose backend's page cap is `cap` (`with_scan_cap`).
-    async fn capped(cap: usize) -> Self {
-        Self::over(RedbMetadataStore::in_memory().unwrap().with_scan_cap(cap)).await
-    }
-
-    async fn over(inner: RedbMetadataStore) -> Self {
-        let store = Store::new(inner);
-        let clock = ManualClock::new(T0);
-        let world = World {
-            meta: Arc::clone(&store.inner),
-            fleet: Fleet::serving(0..3, clock.clone()),
-            clock,
-            next_chunk: Arc::new(AtomicU64::new(1_000_000)),
-        };
-        let rig = Self {
-            world,
-            store,
-            audit: Audit::default(),
-        };
-        rig.plant(vec![(
-            md::bucket_key(BUCKET),
-            Bytes::from_static(BUCKET_MARKER),
-        )])
-        .await;
-        rig
-    }
-
-    /// One reconstruction pass as the deployed loop runs it (`custodian.rs`, the reconstruction
-    /// context): the drain and the cleanup ride its retirement leg.
-    async fn step(&self) -> Result<Reconciled, ReconcileError> {
-        let (zone, custodian) = elect().await;
-        let servers = self.servers();
-        let fleet: Vec<(DServerId, &dyn ChunkStore)> = servers
-            .iter()
-            .map(|s| (s.id, s as &dyn ChunkStore))
+    /// Supersede the object at `object` with session `n`'s one-chunk part, by the production
+    /// Complete: the generation obligation's key.
+    async fn supersede(&self, n: u64, object: &str, inode: InodeId, id: ChunkId) -> Vec<u8> {
+        let before = self.store.under(b"retire:bytes:g:").await;
+        let session = self.session(n, object).await;
+        self.plant_parts(&session, &[(1, chunks_from(id, 1))]).await;
+        self.complete(&session, object, &[1], inode).await;
+        let after = self.store.under(b"retire:bytes:g:").await;
+        let installed: Vec<_> = after
+            .keys()
+            .filter(|key| !before.contains_key(*key))
             .collect();
-        let topology = wyrd_core::placement::Topology::default();
-        let ctx = ReconstructionContext {
-            meta: &self.store,
-            fleet: &fleet,
-            topology: &topology,
-            unreachable: &[],
-            clock: &self.clock,
-            staged_write_window_millis: W_WRITE_MILLIS,
-            operator_fleet_size: fleet.len(),
-            tombstone: wyrd_custodian::Tombstone::Retain,
-        };
-        let now = self.now();
-        self.store.begin(true);
-        let outcome = reconcile_step(&zone, &custodian, None, None, Some(&ctx), None, None, now)
-            .with_subscriber(self.audit.dispatch())
-            .await;
-        self.store.end();
-        outcome
+        assert_eq!(installed.len(), 1, "the superseded generation's obligation");
+        installed[0].clone()
     }
 
-    /// A reconstruction pass that must not fail.
-    async fn pass(&self) -> Reconciled {
-        self.step().await.expect("the pass never fails")
+    async fn root(&self, inode: InodeId) -> InodeRecord {
+        md::decode(&self.store.value(&md::inode_key(inode)).await.unwrap()).unwrap()
     }
 
-    fn gc_context<'a>(&'a self, fleet: &'a [(DServerId, &'a dyn ChunkStore)]) -> GcContext<'a> {
-        GcContext {
-            meta: &self.store,
-            fleet,
-            grace_window_millis: GRACE,
-            expired_pending: ExpiredPendingPolicy::Defer,
+    async fn mark(&self, position: Position) -> Option<Bytes> {
+        self.store.value(&mark_key(position)).await
+    }
+
+    async fn plant_mark(&self, position: Position, value: Bytes) {
+        self.store.plant(vec![(mark_key(position), value)]).await;
+    }
+
+    fn assert_kept(&self, positions: &[Position]) {
+        for &position in positions {
+            assert!(self.fleet.holds(position), "{position:?} was reclaimed");
         }
     }
 
-    /// One GC pass over the whole fleet at the clock's reading (`custodian.rs`, the GC context):
-    /// no reconstruction context, so no drain and no cleanup.
-    async fn gc(&self) -> Reconciled {
-        let (zone, custodian) = elect().await;
-        let servers = self.servers();
-        let fleet: Vec<(DServerId, &dyn ChunkStore)> = servers
-            .iter()
-            .map(|s| (s.id, s as &dyn ChunkStore))
-            .collect();
-        let ctx = self.gc_context(&fleet);
-        let now = self.now();
-        self.store.begin(false);
-        reconcile_step(&zone, &custodian, Some(&ctx), None, None, None, None, now)
-            .with_subscriber(self.audit.dispatch())
-            .await
-            .expect("the GC pass never fails")
-    }
-
-    /// GC passes **before the drain**: GC only, `n` of them, at the clock's reading.
-    async fn gc_only(&self, n: usize) {
-        for _ in 0..n {
-            self.gc().await;
+    fn assert_gone(&self, positions: &[Position]) {
+        for &position in positions {
+            assert!(!self.fleet.holds(position), "{position:?} survived");
         }
     }
 
-    /// The production post-restore pass (`reconcile_after_restore`) at the clock's reading.
-    async fn restore(&self) {
-        let servers = self.servers();
-        let fleet: Vec<(DServerId, &dyn ChunkStore)> = servers
-            .iter()
-            .map(|s| (s.id, s as &dyn ChunkStore))
-            .collect();
-        let ctx = self.gc_context(&fleet);
-        reconcile_after_restore(&ctx, self.now())
-            .await
-            .expect("the post-restore pass");
-    }
-
-    /// The stored marker's generation and certification instant, if one is stored.
-    async fn marker(&self) -> Option<(u64, u64)> {
-        self.value(MARKER_KEY).await.map(|v| read_marker(&v))
-    }
-
-    /// Reconstruction passes until a marker is stored, at most `max`, the clock moving `tick`
-    /// before each. The passes it took, and every event they named.
-    async fn until_marker(&self, max: usize, tick: u64) -> (usize, Vec<Event>) {
-        let mut events = Vec::new();
-        for pass in 1..=max {
-            self.clock.advance(tick);
-            self.pass().await;
-            events.extend(self.audit.take());
-            if self.marker().await.is_some() {
-                return (pass, events);
+    /// Full passes — a step, then a GC pass — the clock advancing `advance` after each, until every
+    /// position of `watched` is gone, at most `max` of them. No watched fragment is ever gone
+    /// before the grace of the last mark seen on it, nor before `floor`, nor without a marker one
+    /// grace old. The passes taken.
+    async fn full_passes_until_gone(
+        &self,
+        watched: &[Position],
+        advance: u64,
+        max: usize,
+        floor: u64,
+    ) -> usize {
+        let mut stamps: HashMap<Position, u64> = HashMap::new();
+        for passes in 1..=max {
+            self.step().await.expect("the step never fails");
+            for &position in watched {
+                if let Some(stored) = self.mark(position).await {
+                    if let Ok(mark) = decode_orphan_mark(&stored) {
+                        stamps.insert(position, mark.orphaned_at_millis());
+                    }
+                }
             }
+            let held: Vec<Position> = watched
+                .iter()
+                .copied()
+                .filter(|&p| self.fleet.holds(p))
+                .collect();
+            self.gc().await;
+            let now = self.now();
+            for position in held.iter().copied().filter(|&p| !self.fleet.holds(p)) {
+                let stamp = stamps
+                    .get(&position)
+                    .unwrap_or_else(|| panic!("{position:?} reclaimed with no mark ever seen"));
+                assert!(
+                    now >= stamp + GRACE,
+                    "{position:?} reclaimed at {now}, marked {stamp}"
+                );
+                assert!(
+                    now >= floor,
+                    "{position:?} reclaimed at {now}, before {floor}"
+                );
+                let (_, certified) = self.marker().await.expect("reclaimed only under a marker");
+                assert!(
+                    now >= certified + GRACE,
+                    "{position:?} reclaimed at {now}, certified {certified}"
+                );
+            }
+            if watched.iter().all(|&p| !self.fleet.holds(p)) {
+                return passes;
+            }
+            self.clock.advance(advance);
         }
-        panic!("no marker within {max} passes: {events:?}");
+        panic!("{watched:?} not all gone within {max} full passes")
     }
+}
 
-    /// `n` reconstruction passes, none of which writes a marker; every event they named.
-    async fn no_marker(&self, n: usize) -> Vec<Event> {
-        let mut events = Vec::new();
-        for _ in 0..n {
-            self.pass().await;
-            events.extend(self.audit.take());
-            assert_eq!(self.marker().await, None, "no marker: {events:?}");
-        }
-        events
-    }
-
-    fn assert_kept(&self, all: &[At]) {
-        for &at in all {
-            assert!(self.fleet.holds(at), "{at:?} was reclaimed");
-        }
-    }
-
-    fn assert_gone(&self, all: &[At]) {
-        for &at in all {
-            assert!(!self.fleet.holds(at), "{at:?} survived");
-        }
-    }
+/// The production overwrite of `inode` on `meta` with one chunk `id`, written to `fleet`.
+async fn overwrite_on(
+    meta: &RedbMetadataStore,
+    fleet: &Fleet,
+    inode: InodeId,
+    id: ChunkId,
+    at: u64,
+) {
+    let prior: InodeRecord =
+        md::decode(&meta.get(&md::inode_key(inode)).await.unwrap().unwrap()).unwrap();
+    let plan = plan_write(b"abcd", 4, RS21, || id).unwrap();
+    intent(meta, &plan, at + GRACE).await.unwrap();
+    write_fragments(fleet, &plan).await.unwrap();
+    let landed = commit_overwrite(meta, inode, &prior, &plan, at)
+        .await
+        .unwrap();
+    assert_eq!(landed, CommitOutcome::Committed);
+    release(meta, &plan).await.unwrap();
 }
 
 async fn elect() -> (FencedZone, Custodian) {
@@ -1240,2203 +1168,1628 @@ async fn elect() -> (FencedZone, Custodian) {
     (zone, custodian)
 }
 
-/// Fragments with marks and no record: `count` RS(2,1) chunks' fragments on the fleet, the first
-/// position of each marked `value(i)`. The marked positions.
-async fn unnamed_marks(rig: &Rig, count: u64, value: impl Fn(u64) -> Bytes) -> Vec<At> {
-    let chunks = chunks_from(rig.mint(count), count);
-    rig.fleet.store_all(&chunks);
-    let mut marked = Vec::new();
-    let mut puts = Vec::new();
-    for (i, chunk) in chunks.iter().enumerate() {
-        let at = positions(std::slice::from_ref(chunk))[0];
-        puts.push((key_of(at), value(i as u64)));
-        marked.push(at);
-    }
-    rig.plant(puts).await;
-    marked
-}
-
-/// The event the obligation at `key` marks with: its retirement token.
-fn event_of(key: &[u8]) -> String {
-    name(key)
-        .strip_prefix("retire:bytes:")
-        .expect("a bytes obligation")
-        .to_owned()
-}
-
-/// Full passes — a reconstruction pass, then a GC pass, the clock [`TICK`] on before each — until
-/// every fragment of `prior` is gone and the obligation at `key` with it, at most `max` of them.
-///
-/// Before every GC pass it reads the mark at each position of `prior`, and keeps the stamp of the
-/// latest one that names the obligation's event: the drain's mark. Each fragment of `prior` must be
-/// reclaimed only once such a mark is stored, at least [`GRACE`] after that mark's stamp, and at
-/// least [`GRACE`] after the marker's certification. The passes it took.
-async fn drive_to_reclaim(rig: &Rig, prior: &[At], key: &[u8], max: usize) -> usize {
-    let event = event_of(key);
-    let mut drained: HashMap<At, u64> = HashMap::new();
-    for pass in 1..=max {
-        rig.clock.advance(TICK);
-        rig.pass().await;
-        for &at in prior {
-            if let Some(stored) = rig.mark(at).await {
-                let mark = decode_orphan_mark(&stored).expect("a mark of one of the three shapes");
-                if mark.event() == Some(event.as_str()) {
-                    drained.insert(at, mark.orphaned_at_millis());
-                }
-            }
-        }
-        rig.gc().await;
-        let certified = rig.marker().await.map(|(_, at)| at);
-        for &at in prior {
-            let Some(reclaimed) = rig.fleet.reclaimed_at(at) else {
-                continue;
-            };
-            let stamp = drained
-                .get(&at)
-                .unwrap_or_else(|| panic!("{at:?} reclaimed at {reclaimed} with no drain mark"));
-            assert!(
-                reclaimed >= stamp + GRACE,
-                "{at:?} reclaimed at {reclaimed}, inside the grace of the drain's mark at {stamp}"
-            );
-            let certified = certified.expect("reclaimed with no marker");
-            assert!(
-                reclaimed >= certified + GRACE,
-                "{at:?} reclaimed at {reclaimed}, inside the grace after the marker at {certified}"
-            );
-        }
-        let gone = prior.iter().all(|&at| !rig.fleet.holds(at));
-        if gone && rig.value(key).await.is_none() {
-            return pass;
-        }
-    }
-    panic!("the prior was not reclaimed within {max} full passes");
+/// The production post-restore pass over `meta` and `fleet`, at `now`.
+async fn restore_on(meta: &RedbMetadataStore, fleet: &Fleet, now: u64) {
+    let servers = fleet.servers();
+    let listed: Vec<(DServerId, &dyn ChunkStore)> = servers
+        .iter()
+        .map(|s| (s.id, s as &dyn ChunkStore))
+        .collect();
+    let ctx = GcContext {
+        meta,
+        fleet: &listed,
+        grace_window_millis: GRACE,
+        expired_pending: ExpiredPendingPolicy::Defer,
+    };
+    reconcile_after_restore(&ctx, now)
+        .await
+        .expect("the post-restore pass runs");
 }
 
 // ─────────────────────────────── (G) the gate ───────────────────────────────
 
-/// **(G1)** With no valid marker GC reclaims no marked fragment, whatever the mark's age or shape.
-/// Six fragments no record names carry a stale legacy mark, legacy marks past and inside their
-/// grace, a structured mark whose obligation is gone, and two `reclaiming` marks. With no marker,
-/// then with stored values that are not a valid marker — a non-canonical number, a spelling with a
-/// space, another restore-fence generation, bytes that are no marker — GC passes far past every
-/// stamp keep every fragment and every mark byte-identical, and name the closed gate on their
-/// audit seam.
+/// **(G1)** With no valid marker, GC reclaims no marked fragment, whatever the mark's age or shape:
+/// a stale legacy mark, a structured mark whose obligation is gone, a `reclaiming` mark and a
+/// production unlink's mark past its grace all hold their fragments, each skipped as unproven.
 #[tokio::test]
 async fn g1_with_no_valid_marker_gc_reclaims_no_marked_fragment() {
     let rig = Rig::new().await;
-    let shapes = [
-        legacy(STALE),
-        legacy(T0 - 2 * GRACE),
-        legacy(T0),
-        structured(STALE, "g:77:1"),
-        reclaiming(OrphanMark::legacy(STALE)),
-        reclaiming(OrphanMark::structured(STALE, "g:78:1").unwrap()),
-    ];
-    let marked = unnamed_marks(&rig, shapes.len() as u64, |i| shapes[i as usize].clone()).await;
-    let ledger = rig.under(b"orphan:").await;
-    rig.clock.advance(10 * GRACE);
+    let stale = chunks_from(1_000, 1);
+    rig.fleet.store_all(&stale);
+    let at = positions(&stale);
+    rig.plant_mark(at[0], legacy(STALE)).await;
+    rig.plant_mark(at[1], structured(STALE, "g:99:1")).await;
+    rig.plant_mark(at[2], reclaiming(STALE)).await;
+    let unlinked = rig.object("photos/g1", 11, 1_100, 1).await;
+    rig.unlink("photos/g1", T0).await;
+    rig.clock.advance(GRACE);
 
-    let invalid: [Option<&str>; 5] = [
-        None,
-        Some(r#"{"generation":0,"certified_at_millis":01}"#),
-        Some(r#"{"generation": 0,"certified_at_millis":0}"#),
-        Some(r#"{"generation":1,"certified_at_millis":0}"#),
-        Some("certified"),
-    ];
-    for value in invalid {
-        if let Some(value) = value {
-            rig.plant(vec![(MARKER_KEY.to_vec(), Bytes::from(value))])
-                .await;
-        }
-        rig.gc_only(2).await;
-        rig.assert_kept(&marked);
+    for _ in 0..2 {
+        let answered = rig.gc().await;
+        rig.assert_kept(&at);
+        rig.assert_kept(&positions(&unlinked));
         assert_eq!(
-            rig.under(b"orphan:").await,
-            ledger,
-            "{value:?}: marks byte-identical"
+            answered,
+            Reconciled::Partial,
+            "held marks are due, not converged"
         );
-        let events = rig.audit.take();
-        let closed: Vec<_> = events
-            .iter()
-            .filter(|(target, fields)| {
-                target == GC_AUDIT
-                    && fields.get("action").map(String::as_str)
-                        == Some("orphan-identity-gate-closed")
-            })
-            .collect();
-        assert_eq!(
-            closed.len(),
-            2,
-            "{value:?}: the closed gate, named every pass"
-        );
-        assert!(closed
-            .iter()
-            .all(|(_, f)| f.get("reason").map(String::as_str) == Some("no-valid-marker")));
     }
-}
-
-/// **(G2, flat)** The base's live gap. A committed flat object written by the production write,
-/// one of whose fragments carries a stale mark, is superseded by the production Complete, which
-/// installs one `retire:bytes:g:` obligation and marks nothing. GC passes before the drain, the
-/// clock far past the stale stamp's grace, reclaim **none** of the prior's fragments (on the base
-/// they reclaim the stale-marked one). Then full passes: the cleanup writes its marker, the drain
-/// marks every fragment of the prior, and GC reclaims each only once the drain's mark is stored and
-/// a grace window past both that mark's stamp and the marker's instant. All are gone within twenty
-/// full passes.
-#[tokio::test]
-async fn g2_a_stale_marked_flat_prior_superseded_by_complete_is_never_reclaimed_early() {
-    let rig = Rig::new().await;
-    let object = "photos/g2-flat";
-    let prior = positions(&rig.write(object, 50, 2).await);
-    rig.plant_mark(prior[0], legacy(STALE)).await;
-    let key = rig.supersede(1, object, 50).await;
-
-    rig.gc_only(3).await;
-    rig.assert_kept(&prior);
-
-    let passes = drive_to_reclaim(&rig, &prior, &key, 20).await;
-    assert!(passes <= 20);
-    rig.assert_gone(&prior);
-    assert!(rig.marker().await.is_some());
-}
-
-/// **(G2, segmented)** The same for a segmented prior: two parts of a hundred chunks published by
-/// the production Complete as a segmented root, its parts' records retired as the records drain
-/// retires them (their exact deletes), one fragment stale-marked, then superseded by a second
-/// Complete. GC passes before the drain reclaim none of its six hundred fragments; full passes
-/// reclaim each only past the grace of the drain's mark and of the marker, all within forty.
-#[tokio::test]
-async fn g2_a_stale_marked_segmented_prior_superseded_by_complete_is_never_reclaimed_early() {
-    let rig = Rig::new().await;
-    let object = "photos/g2-segmented";
-    let (chunks, _) = rig.segmented(1, object, 60).await;
-    retire_part_records(&rig, &upload(1), &[1, 2]).await;
-    let prior = positions(&chunks);
-    rig.plant_mark(prior[0], legacy(STALE)).await;
-    let key = rig.supersede(2, object, 60).await;
-
-    rig.gc_only(3).await;
-    rig.assert_kept(&prior);
-
-    drive_to_reclaim(&rig, &prior, &key, 40).await;
-    rig.assert_gone(&prior);
-}
-
-/// The records drain's exact deletes for the published parts `parts` of `id`: their `part:` and
-/// `psum:` keys (`retirement.rs`, the records step).
-async fn retire_part_records(rig: &Rig, id: &UploadId, parts: &[u32]) {
-    let mut keys = Vec::new();
-    for &n in parts {
-        keys.push(part_key(id, part(n)));
-        keys.push(psum_key(id, part(n)));
-    }
-    rig.remove(keys).await;
-}
-
-/// **(G3)** With a valid marker, and the clock one grace window past the instant it certified,
-/// GC's keyed lookup works as on the base. An object unlinked at `T0` (legacy marks) and a
-/// `{chunks}` obligation whose first position carries its own event's mark; the drain held off.
-/// The cleanup certifies at `C = T0 + GRACE`, leaving both. A GC pass at `C + GRACE - 1` holds
-/// everything, though every unlink mark is past its own grace, and names the gate closed
-/// `within-certification-grace`; a pass at `C + GRACE` reclaims the unlinked object and keeps the
-/// draining retirement's fragment (`draining-retirement`); once the drain runs, its marks' grace
-/// governs.
-#[tokio::test]
-async fn g3_a_valid_marker_opens_the_keyed_lookup_one_grace_window_after_it_certified() {
-    let rig = Rig::new().await;
-    rig.store.hold_drain.store(true, Ordering::SeqCst);
-    let unlinked = positions(&rig.write("photos/g3", 70, 1).await);
-    rig.unlink("photos/g3").await;
-    let owed_chunks = chunks_from(rig.mint(1), 1);
-    rig.fleet.store_all(&owed_chunks);
-    let owed = positions(&owed_chunks);
-    let (key, value, event) = chunks_obligation(3, &owed_chunks);
-    rig.plant(vec![
-        (key.clone(), value),
-        (key_of(owed[0]), structured(T0, &event)),
-    ])
-    .await;
-
-    let (passes, events) = rig.until_marker(3, GRACE).await;
-    assert_eq!(passes, 1, "one pass over three marks");
-    let (generation, certified) = rig.marker().await.unwrap();
-    assert_eq!((generation, certified), (0, T0 + GRACE));
-    assert!(cleanup(&events, "orphan-identity-dropped").is_empty());
-    assert!(cleanup(&events, "orphan-identity-blocked").is_empty());
-    let certifications = cleanup(&events, "orphan-identity-certified");
-    assert_eq!(certifications.len(), 1, "{certifications:?}");
-    assert_eq!(certifications[0]["landed"], "true");
+    let skips = rig.audit.take_skips();
     assert_eq!(
-        certifications[0]["certified_at_millis"],
-        certified.to_string()
+        skips.iter().filter(|reason| *reason == UNPROVEN).count(),
+        2 * 6,
+        "every marked fragment held as unproven, every pass: {skips:?}"
+    );
+    assert_eq!(rig.marker().await, None, "GC writes no marker");
+}
+
+/// (G2) Session `n`'s supersede of a committed object at `object`, one of whose fragments carries a
+/// stale mark: GC-only passes before the drain reclaim none of the prior's fragments; full passes
+/// then write the marker and drain the obligation, and GC reclaims each prior fragment only after
+/// the grace its drain mark starts — all gone at the end — while the new generation stays.
+async fn g2_supersede_over_a_stale_mark(
+    rig: &Rig,
+    prior: &[Position],
+    object: &str,
+    inode: InodeId,
+    n: u64,
+) {
+    rig.plant_mark(prior[0], legacy(STALE)).await;
+    let key = rig
+        .supersede(n, object, inode, 9_000_000 + ChunkId::from(n))
+        .await;
+    let superseded_at = rig.now();
+    rig.gc_before_the_drain().await;
+    rig.assert_kept(prior);
+    assert!(
+        rig.store.value(&key).await.is_some(),
+        "the drain has not run"
     );
 
-    rig.clock.set(certified + GRACE - 1);
-    rig.gc_only(2).await;
+    let passes = rig
+        .full_passes_until_gone(prior, GRACE / 2, 12, superseded_at + GRACE)
+        .await;
+    assert!(passes <= 6, "{passes} full passes");
+    assert!(rig.marker().await.is_some(), "the cleanup wrote the marker");
+    assert!(rig.store.value(&key).await.is_none(), "the drain completed");
+    rig.assert_kept(&positions(&chunks_from(9_000_000 + ChunkId::from(n), 1)));
+}
+
+/// **(G2)** The base's live gap, flat: a committed flat object, one of whose fragments carries a
+/// stale mark, superseded by the production Complete.
+#[tokio::test]
+async fn g2_a_complete_over_a_flat_object_with_a_stale_mark_reclaims_only_after_its_drain() {
+    let rig = Rig::new().await;
+    let prior = rig.object("photos/g2", 20, 2_000, 2).await;
+    g2_supersede_over_a_stale_mark(&rig, &positions(&prior), "photos/g2", 20, 1).await;
+}
+
+/// **(G2)** The same over a segmented prior published by the production Complete.
+#[tokio::test]
+async fn g2_a_complete_over_a_segmented_object_with_a_stale_mark_reclaims_only_after_its_drain() {
+    let rig = Rig::new().await;
+    let (prior, _) = rig.publish_segmented(1, "photos/g2s", 30, 3_000).await;
+    g2_supersede_over_a_stale_mark(&rig, &positions(&prior), "photos/g2s", 30, 2).await;
+}
+
+/// **(G3)** With a valid marker present and the clock one grace window past its certification,
+/// GC's keyed lookup works as on the base: a production unlink's marks are reclaimed past their
+/// grace, and a structured mark whose obligation is still present holds as `draining-retirement`.
+#[tokio::test]
+async fn g3_a_valid_marker_one_grace_old_leaves_the_keyed_lookup_as_it_was() {
+    let rig = Rig::new().await;
+    assert_eq!(
+        rig.certify(2).await,
+        1,
+        "an empty ledger certifies in one step"
+    );
+    let (fence, certified) = rig.marker().await.unwrap();
+    assert_eq!((fence.as_str(), certified), ("none", T0));
+
+    let unlinked = positions(&rig.object("photos/g3", 40, 4_000, 1).await);
+    rig.unlink("photos/g3", rig.now()).await;
+    let owed = chunks_from(4_100, 1);
+    rig.fleet.store_all(&owed);
+    let (key, value, event) = chunks_obligation(5, &owed);
+    rig.store.plant(vec![(key, value)]).await;
+    for &position in &positions(&owed) {
+        rig.plant_mark(position, structured(STALE, &event)).await;
+    }
+
+    rig.clock.advance(GRACE - 1);
+    rig.gc().await;
     rig.assert_kept(&unlinked);
-    rig.assert_kept(&owed);
-    let events = rig.audit.take();
-    assert!(events.iter().any(|(target, f)| target == GC_AUDIT
-        && f.get("reason").map(String::as_str) == Some("within-certification-grace")));
-
-    rig.clock.set(certified + GRACE);
-    rig.gc_only(2).await;
+    rig.audit.take_skips();
+    rig.clock.advance(1);
+    assert_eq!(rig.gc().await, Reconciled::Changed);
     rig.assert_gone(&unlinked);
-    rig.assert_kept(&owed);
+    rig.assert_kept(&positions(&owed));
+    let skips = rig.audit.take_skips();
+    assert!(!skips.iter().any(|reason| reason == UNPROVEN), "{skips:?}");
+    assert_eq!(
+        skips
+            .iter()
+            .filter(|reason| *reason == "draining-retirement")
+            .count(),
+        3
+    );
+}
 
-    rig.store.hold_drain.store(false, Ordering::SeqCst);
-    rig.pass().await;
-    assert_eq!(rig.value(&key).await, None, "drained");
-    let drained_at = rig.now();
-    rig.gc_only(2).await;
-    rig.assert_kept(&owed[1..]);
-    rig.clock.set(drained_at + GRACE);
-    rig.gc_only(2).await;
-    rig.assert_gone(&owed);
+// ─────────────────────────────── (D) dispatch ───────────────────────────────
+
+/// **(D1)** A reaper refusal does not stop the cleanup. The stored `mpuctl` ledger names the rig's
+/// profile and the reaper is sized for the shipped one, so every step's reaper refuses and the
+/// retirement leg does not run — and full passes still drop a stale mark and write the marker.
+/// Then a production unlink marks an object's fragments, and GC reclaims them once both their
+/// grace and the marker's have passed.
+#[tokio::test]
+async fn d1_a_reaper_refusal_does_not_stop_the_cleanup() {
+    let rig = Rig::new().await;
+    rig.session(1, "photos/d1-session").await;
+    rig.hold_drain(true);
+    let object = positions(&rig.object("photos/d1", 50, 5_000, 1).await);
+    rig.plant_mark(object[0], legacy(STALE)).await;
+
+    assert_eq!(
+        rig.step().await.unwrap(),
+        Reconciled::Blocked,
+        "the reaper refuses"
+    );
+    let events = rig.audit.take();
+    assert!(
+        dropped(object[0], &events),
+        "the lap judged the ledger: {events:?}"
+    );
+    assert_eq!(rig.mark(object[0]).await, None);
+    let (fence, certified) = rig
+        .marker()
+        .await
+        .expect("the refusal did not stop the cleanup");
+    assert_eq!((fence.as_str(), certified), ("none", T0));
+
+    let unlinked_at = rig.now();
+    rig.unlink("photos/d1", unlinked_at).await;
+    rig.gc().await;
+    rig.assert_kept(&object);
+    rig.clock.advance(GRACE - 1);
+    rig.gc().await;
+    rig.assert_kept(&object);
+    rig.clock.advance(1);
+    rig.gc().await;
+    rig.assert_gone(&object);
+}
+
+/// **(D2)** The no-fleet step — the reaper with no reconstruction context, the arm the operator
+/// one-shot and the no-fleet loop run — writes no record of the cleanup and runs none of it, and
+/// answers exactly what it answers with no ledger to clean.
+#[tokio::test]
+async fn d2_the_no_fleet_step_runs_no_cleanup() {
+    let rig = Rig::new().await;
+    rig.session(1, "photos/d2-session").await;
+    let baseline = no_fleet_step(&rig).await;
+    rig.fleet.store_all(&chunks_from(6_000, 1));
+    rig.plant_mark(positions(&chunks_from(6_000, 1))[0], legacy(STALE))
+        .await;
+    rig.audit.take();
+
+    for _ in 0..2 {
+        assert_eq!(
+            no_fleet_step(&rig).await,
+            baseline,
+            "answers as without a ledger to clean"
+        );
+    }
+    assert_eq!(rig.marker().await, None);
+    assert_eq!(rig.store.value(LAP_KEY).await, None);
+    assert!(rig.audit.take().is_empty(), "no cleanup pass ran");
+}
+
+async fn no_fleet_step(rig: &Rig) -> Reconciled {
+    let (zone, custodian) = elect().await;
+    let mut policy = ReaperPolicy::default();
+    policy.profile = profile();
+    let reaper = ReaperContext {
+        meta: &rig.store,
+        clock: &rig.clock,
+        clock_source: "wall",
+        policy: &policy,
+    };
+    let now = rig.now();
+    reconcile_step(
+        &zone,
+        &custodian,
+        None,
+        None,
+        None,
+        None,
+        Some(&reaper),
+        now,
+    )
+    .with_subscriber(rig.audit.dispatch())
+    .await
+    .expect("the no-fleet step runs")
+}
+
+/// **(D3)** A store fault on the cleanup's own record read costs the step nothing else: the step's
+/// reaper and drain still do their work — here the drain marks a superseded generation — and the
+/// step returns the fault. The next step's cleanup resumes from what was last stored.
+#[tokio::test]
+async fn d3_a_cleanup_fault_costs_the_step_nothing_else() {
+    let rig = Rig::new().await;
+    let prior = positions(&rig.object("photos/d3", 60, 6_100, 1).await);
+    let key = rig.supersede(1, "photos/d3", 60, 6_200).await;
+    let event = name(&key["retire:bytes:".len()..]);
+    *rig.store.faulting.lock().unwrap() = Some(LAP_KEY.to_vec());
+
+    let fault = rig
+        .step()
+        .await
+        .expect_err("the cleanup's fault is the step's error");
+    assert!(fault.to_string().contains("injected"), "{fault}");
+    for &position in &prior {
+        let mark = rig
+            .mark(position)
+            .await
+            .expect("the drain marked the prior");
+        let mark = decode_orphan_mark(&mark).unwrap();
+        assert_eq!(mark.event(), Some(event.as_str()), "{position:?}");
+    }
+    assert_eq!(rig.marker().await, None);
+    assert_eq!(rig.store.value(LAP_KEY).await, None);
+
+    rig.step().await.expect("the next step runs");
+    assert!(
+        rig.marker().await.is_some(),
+        "the next step's cleanup certified"
+    );
 }
 
 // ─────────────────────────────── (J) the per-mark rules ───────────────────────────────
 
-/// The record the cleanup named dropping the mark at `at` among `events`.
-fn dropped_by(events: &[Event], at: At) -> Option<String> {
-    let position = name(&key_of(at));
-    cleanup(events, "orphan-identity-dropped")
-        .iter()
-        .find(|fields| fields.get("position") == Some(&position))
-        .and_then(|fields| fields.get("record").cloned())
-}
+/// **(J1)** A committed reference with a trusted placement: the stale mark is dropped, on a flat
+/// and on a segmented committed object; the lap certifies; GC never reclaims either fragment.
+#[tokio::test]
+async fn j1_a_committed_reference_drops_the_stale_mark() {
+    let rig = Rig::new().await;
+    let flat = positions(&rig.object("photos/j1", 70, 7_000, 1).await);
+    let (segmented, _) = rig.publish_segmented(1, "photos/j1s", 71, 7_100).await;
+    let segmented = positions(&segmented);
+    rig.plant_mark(flat[0], legacy(STALE)).await;
+    rig.plant_mark(segmented[5], legacy(STALE)).await;
 
-/// A committed root planted by the production create (`metadata::create`) whose one RS(2,1) chunk
-/// is placed on two servers, not three: a placement no walk can trust. Its fragments are on
-/// servers 0 and 1. The positions a trusted placement would have.
-async fn untrusted_root(rig: &Rig, object: &str, inode: InodeId) -> Vec<At> {
-    let id = rig.mint(1);
-    let record = InodeRecord {
-        size: CHUNK_LEN,
-        chunk_map: vec![ChunkRef {
-            id,
-            scheme: RS21,
-            len: CHUNK_LEN,
-            placement: vec![0, 1],
-        }]
-        .into(),
-        state: InodeState::Committed,
-        version: 1,
-        ..Default::default()
-    };
-    let outcome = md::create(&*rig.meta, ROOT, object, inode, &record)
-        .await
-        .unwrap();
-    assert_eq!(outcome, CommitOutcome::Committed);
-    let at = positions(&chunks_from(id, 1));
-    for &(dserver, frag) in &at[..2] {
-        rig.fleet
-            .put(dserver, frag, Bytes::from_static(b"fragment"));
+    rig.step().await.unwrap();
+    let events = rig.audit.take();
+    for position in [flat[0], segmented[5]] {
+        assert!(dropped(position, &events), "{position:?}: {events:?}");
+        assert_eq!(rig.mark(position).await, None);
     }
-    at
+    assert!(rig.marker().await.is_some());
+    rig.clock.advance(3 * GRACE);
+    rig.gc().await;
+    rig.assert_kept(&flat);
+    rig.assert_kept(&segmented);
 }
 
-/// **(J1, flat)** A stale mark on a fragment of a committed flat object, named by nothing else, is
-/// **dropped**, naming the inode, and the lap certifies. GC keeps the fragment; the object's next
-/// unreference (an unlink) marks it afresh, and GC reclaims it only past that mark's grace.
+/// (J2) A stale mark on a fragment of the prior at `object`, which a production Complete then
+/// supersedes with the drain held off: the pending generation obligation names it through a
+/// trusted placement, so the cleanup drops it and certifies. Then the drain marks the position,
+/// and GC reclaims nothing before those marks' grace.
+async fn j2_drop_under_a_pending_generation(
+    rig: &Rig,
+    prior: &[Position],
+    object: &str,
+    inode: InodeId,
+) {
+    rig.plant_mark(prior[0], legacy(STALE)).await;
+    rig.hold_drain(true);
+    let key = rig.supersede(2, object, inode, 8_900).await;
+
+    rig.step().await.unwrap();
+    let events = rig.audit.take();
+    assert!(dropped(prior[0], &events), "{events:?}");
+    assert_eq!(rig.mark(prior[0]).await, None);
+    assert!(rig.marker().await.is_some());
+    assert!(rig.store.value(&key).await.is_some(), "the drain held off");
+
+    rig.hold_drain(false);
+    let floor = rig.now() + GRACE;
+    rig.full_passes_until_gone(prior, GRACE / 2, 12, floor)
+        .await;
+    assert!(rig.store.value(&key).await.is_none(), "the drain completed");
+}
+
+/// **(J2)** A flat generation from the production Complete.
 #[tokio::test]
-async fn j1_a_committed_flat_reference_drops_the_stale_mark() {
+async fn j2_a_pending_flat_generation_drops_the_stale_mark() {
     let rig = Rig::new().await;
-    let all = positions(&rig.write("photos/j1", 80, 1).await);
-    rig.plant_mark(all[0], legacy(STALE)).await;
-
-    let (passes, events) = rig.until_marker(2, 0).await;
-    assert_eq!(passes, 1);
-    assert_eq!(rig.mark(all[0]).await, None, "dropped");
-    assert_eq!(dropped_by(&events, all[0]), Some("inode:80".to_owned()));
-
-    rig.clock.advance(2 * GRACE);
-    rig.gc_only(2).await;
-    rig.assert_kept(&all);
-    rig.unlink("photos/j1").await;
-    rig.clock.advance(GRACE - 1);
-    rig.gc_only(2).await;
-    rig.assert_kept(&all);
-    rig.clock.advance(1);
-    rig.gc_only(2).await;
-    rig.assert_gone(&all);
+    let prior = positions(&rig.object("photos/j2", 80, 8_000, 2).await);
+    j2_drop_under_a_pending_generation(&rig, &prior, "photos/j2", 80).await;
 }
 
-/// The pages of `prefix` itself (not a range under it) among `reads`.
-fn pages_of(reads: &[Read], prefix: &[u8]) -> usize {
-    reads
-        .iter()
-        .filter(|r| matches!(r, Read::Page { prefix: p, .. } if p.as_slice() == prefix))
-        .count()
-}
-
-/// **(J1, segmented)** The same on a segmented object published by the production Complete: once
-/// its parts' records are retired by the records drain, the root names the position through its
-/// `seg:` record alone, and the stale mark is dropped naming the inode; GC keeps every fragment. A
-/// flat root after it on the same `inode:` page names a second stale mark, dropped in the same lap:
-/// the segmented root's walk interrupts the page, and the rest of the page is read on from where it
-/// stopped — the class's one page read once, never again after the walk.
+/// **(J2)** A segmented generation from the production Complete.
 #[tokio::test]
-async fn j1_a_committed_segmented_reference_drops_the_stale_mark() {
+async fn j2_a_pending_segmented_generation_drops_the_stale_mark() {
     let rig = Rig::new().await;
-    let (chunks, _) = rig.segmented(1, "photos/j1-seg", 81).await;
-    let all = positions(&chunks);
-    rig.plant_mark(all[0], legacy(STALE)).await;
-    let after = positions(&rig.write("photos/j1-after", 82, 1).await);
-    rig.plant_mark(after[0], legacy(STALE)).await;
+    let (prior, _) = rig.publish_segmented(1, "photos/j2s", 81, 8_100).await;
+    j2_drop_under_a_pending_generation(&rig, &positions(&prior), "photos/j2s", 81).await;
+}
 
-    let (_, events) = rig.until_marker(6, TICK).await;
-    assert!(
-        rig.under(&mp::part_range(&upload(1))).await.is_empty(),
+/// **(J3a)** Only the staged class names the position — an owned `sidx:` entry, or an unpublished
+/// part's `part:` record: the mark is left and the lap reports blocked, naming the record; no
+/// marker, and GC keeps the fragments.
+#[tokio::test]
+async fn j3a_a_staged_namer_blocks_and_is_named() {
+    let rig = Rig::new().await;
+    let id = rig.session(1, "photos/j3a").await;
+    let in_part = chunks_from(9_000, 1);
+    rig.plant_parts(&id, &[(1, in_part.clone())]).await;
+    let residue = chunks_from(9_100, 1);
+    rig.fleet.store_all(&residue);
+    let placement = StagedPlacement::new(RS21, vec![0, 1, 2]).unwrap();
+    let entry = OwnedEntry::new(id.clone(), T0 + 10 * GRACE, placement).to_pending();
+    let sidx = sidx_key(&id, part(2), 9_100);
+    rig.store
+        .plant(vec![(sidx.clone(), md::encode(&entry))])
+        .await;
+    let marked = [positions(&in_part)[0], positions(&residue)[1]];
+    for position in marked {
+        rig.plant_mark(position, legacy(STALE)).await;
+    }
+
+    assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked);
+    let events = rig.audit.take();
+    assert!(blocked_on(&events, &part_key(&id, part(1))), "{events:?}");
+    assert!(blocked_on(&events, &sidx), "{events:?}");
+    for position in marked {
+        assert_eq!(rig.mark(position).await, Some(legacy(STALE)), "left");
+    }
+    assert_eq!(rig.marker().await, None);
+    rig.gc_before_the_drain().await;
+    rig.assert_kept(&marked);
+}
+
+/// **(J3b, J3c)** The part is published by the production Complete and its `part:`/`psum:` records
+/// await the records drain: the committed map and the staged class both name the position, and
+/// staged outranks — blocked, naming the part record, never a drop. Once the records drain retires
+/// those records, the published inode alone names the position through a trusted placement, so
+/// the stale mark is dropped and the lap writes the marker. GC never reclaims the fragment.
+#[tokio::test]
+async fn j3b_j3c_a_published_part_blocks_until_its_records_drain() {
+    let rig = Rig::new().await;
+    let id = rig.session(1, "photos/j3").await;
+    let chunks = chunks_from(9_200, 1);
+    rig.plant_parts(&id, &[(1, chunks.clone())]).await;
+    rig.complete(&id, "photos/j3", &[1], 92).await;
+    let at = positions(&chunks);
+    rig.plant_mark(at[0], legacy(STALE)).await;
+
+    rig.hold_drain(true);
+    rig.step().await.unwrap();
+    let events = rig.audit.take();
+    assert!(blocked_on(&events, &part_key(&id, part(1))), "{events:?}");
+    assert!(!dropped(at[0], &events));
+    assert_eq!(rig.mark(at[0]).await, Some(legacy(STALE)));
+    assert_eq!(rig.marker().await, None);
+    rig.gc_before_the_drain().await;
+    rig.assert_kept(&at);
+
+    rig.hold_drain(false);
+    rig.certify(3).await;
+    assert_eq!(
+        rig.store.value(&part_key(&id, part(1))).await,
+        None,
         "the records drained"
     );
-    assert_eq!(rig.mark(all[0]).await, None, "dropped");
-    assert_eq!(dropped_by(&events, all[0]), Some("inode:81".to_owned()));
-    assert_eq!(rig.mark(after[0]).await, None, "dropped");
-    assert_eq!(dropped_by(&events, after[0]), Some("inode:82".to_owned()));
-    assert_eq!(
-        pages_of(&rig.store.reads(), b"inode:"),
-        1,
-        "the certifying pass read the committed class's one page once"
-    );
-    rig.clock.advance(2 * GRACE);
-    rig.gc_only(2).await;
-    rig.assert_kept(&all);
+    let events = rig.audit.take();
+    assert!(dropped(at[0], &events), "{events:?}");
+    rig.clock.advance(3 * GRACE);
+    rig.gc().await;
+    rig.assert_kept(&at);
 }
 
-/// **(J2)** A pending `retire:bytes:` obligation names the position through a trusted placement:
-/// a flat and a segmented generation superseded by the production Complete, the drain held off.
-/// The stale mark is dropped naming the obligation, and the lap certifies. Then the drain marks
-/// the position, and GC reclaims nothing before those marks' grace. A `{chunks}` obligation after
-/// the generation on the same `retire:bytes:` page names a second stale mark, dropped in the same
-/// lap: a segmented generation's walk interrupts the page and the rest is read on from memory, the
-/// class's one page read once.
+/// **(J4)** A placement the walk cannot trust names the chunk whole — a committed map with a
+/// wrong-length placement, or an undecodable `sidx:` entry — and blocks, even where a trusted
+/// committed placement also names the position: never a drop.
 #[tokio::test]
-async fn j2_a_pending_obligation_drops_the_stale_mark_and_the_drain_marks_afresh() {
-    for segmented in [false, true] {
-        let rig = Rig::new().await;
-        let object = "photos/j2";
-        let prior = if segmented {
-            let (chunks, _) = rig.segmented(1, object, 90).await;
-            retire_part_records(&rig, &upload(1), &[1, 2]).await;
-            positions(&chunks)
-        } else {
-            positions(&rig.write(object, 90, 2).await)
-        };
-        rig.plant_mark(prior[0], legacy(STALE)).await;
-        rig.store.hold_drain.store(true, Ordering::SeqCst);
-        let key = rig.supersede(2, object, 90).await;
-        let later_chunks = chunks_from(rig.mint(1), 1);
-        rig.fleet.store_all(&later_chunks);
-        let later = positions(&later_chunks)[0];
-        let (later_key, later_value, _) = chunks_obligation(40, &later_chunks);
-        assert!(later_key > key, "after the generation, on the same page");
-        rig.plant(vec![
-            (later_key.clone(), later_value),
-            (key_of(later), legacy(STALE)),
-        ])
-        .await;
-
-        let (_, events) = rig.until_marker(3, TICK).await;
-        assert_eq!(
-            rig.mark(prior[0]).await,
-            None,
-            "segmented {segmented}: dropped"
-        );
-        assert_eq!(
-            dropped_by(&events, prior[0]),
-            Some(name(&key)),
-            "segmented {segmented}"
-        );
-        assert_eq!(rig.mark(later).await, None, "segmented {segmented}");
-        assert_eq!(
-            dropped_by(&events, later),
-            Some(name(&later_key)),
-            "segmented {segmented}"
-        );
-        assert_eq!(
-            pages_of(&rig.store.reads(), b"retire:bytes:"),
-            1,
-            "segmented {segmented}: the pending class's one page read once"
-        );
-
-        rig.store.hold_drain.store(false, Ordering::SeqCst);
-        drive_to_reclaim(&rig, &prior, &key, 30).await;
-    }
-}
-
-/// **(J3)** Staged namers, one state at a time, on one part of one session.
-/// - **(J3a)** Only the staged class names the position — the part is committed, unpublished: the
-///   mark is left byte-identical and every lap reports **blocked**, naming the `part:` record.
-/// - **(J3b)** The production Complete publishes the part; its `part:`/`psum:` records await the
-///   records drain (held off). The committed map and the staged class both name the position:
-///   staged outranks, so **blocked**, naming the part record, never a drop.
-/// - **(J3c)** The records drain retires the part's records; the published inode alone names the
-///   position, so the stale mark is **dropped** naming it, and the lap writes the marker.
-///
-/// GC passes between the steps, the clock far past the stale stamp, reclaim nothing: the fragment
-/// is named all along.
-#[tokio::test]
-async fn j3_a_staged_namer_blocks_until_the_records_drain_retires_it() {
+async fn j4_a_whole_chunk_namer_blocks_never_drops() {
     let rig = Rig::new().await;
-    let object = "photos/j3";
-    let id = rig.session(1, object).await;
-    let chunks = chunks_from(rig.mint(1), 1);
-    rig.plant_parts(&id, &[(1, chunks.clone())]).await;
-    let all = positions(&chunks);
-    let stale = legacy(STALE);
-    rig.plant_mark(all[0], stale.clone()).await;
-    let record = name(&part_key(&id, part(1)));
-
-    let events = rig.no_marker(2).await;
-    assert_eq!(blocked_by(&events, all[0]), Some(record.clone()), "J3a");
-    assert_eq!(
-        rig.mark(all[0]).await,
-        Some(stale.clone()),
-        "J3a: left byte-identical"
-    );
-    rig.clock.advance(2 * GRACE);
-    rig.gc_only(2).await;
-    rig.assert_kept(&all);
-
-    rig.store.hold_drain.store(true, Ordering::SeqCst);
-    rig.complete(&id, object, &[1], 100).await;
-    assert!(
-        rig.value(&part_key(&id, part(1))).await.is_some(),
-        "awaiting the records drain"
-    );
-    let events = rig.no_marker(2).await;
-    assert_eq!(
-        blocked_by(&events, all[0]),
-        Some(record),
-        "J3b: staged outranks committed"
-    );
-    assert_eq!(dropped_by(&events, all[0]), None, "J3b: never a drop");
-    assert_eq!(
-        rig.mark(all[0]).await,
-        Some(stale),
-        "J3b: left byte-identical"
-    );
-    rig.clock.advance(2 * GRACE);
-    rig.gc_only(2).await;
-    rig.assert_kept(&all);
-
-    rig.store.hold_drain.store(false, Ordering::SeqCst);
-    let (_, events) = rig.until_marker(4, TICK).await;
-    assert_eq!(
-        rig.value(&part_key(&id, part(1))).await,
-        None,
-        "J3c: retired"
-    );
-    assert_eq!(rig.mark(all[0]).await, None, "J3c: dropped");
-    assert_eq!(
-        dropped_by(&events, all[0]),
-        Some("inode:100".to_owned()),
-        "J3c"
-    );
-    rig.clock.advance(2 * GRACE);
-    rig.gc_only(2).await;
-    rig.assert_kept(&all);
-}
-
-/// **(J3a, `sidx:`)** Only an owned staging entry names the position: blocked, naming the entry,
-/// the mark byte-identical, no marker; GC keeps the fragment.
-#[tokio::test]
-async fn j3a_an_owned_entry_alone_blocks_the_stale_mark() {
-    let rig = Rig::new().await;
-    let id = rig.session(1, "photos/j3-sidx").await;
-    let chunk = rig.mint(1);
-    let (entry, value) = owned(&id, 1, chunk, vec![0, 1, 2]);
-    let chunks = chunks_from(chunk, 1);
-    rig.fleet.store_all(&chunks);
-    let all = positions(&chunks);
-    rig.plant(vec![
-        (entry.clone(), value),
-        (key_of(all[0]), legacy(STALE)),
-    ])
-    .await;
-
-    let events = rig.no_marker(2).await;
-    assert_eq!(blocked_by(&events, all[0]), Some(name(&entry)));
-    assert_eq!(rig.mark(all[0]).await, Some(legacy(STALE)));
-    rig.clock.advance(2 * GRACE);
-    rig.gc_only(2).await;
-    rig.assert_kept(&all);
-}
-
-/// **(J4)** A placement the walk cannot trust names the chunk whole: a committed root whose chunk
-/// is placed on two servers for three fragments, and an owned entry whose value does not decode
-/// under a key that parses. Each blocks, naming that record — never a drop — and no marker is
-/// written.
-#[tokio::test]
-async fn j4_an_untrusted_placement_blocks_and_never_drops() {
-    let rig = Rig::new().await;
-    let at = untrusted_root(&rig, "photos/j4", 110).await;
-    rig.plant_mark(at[0], legacy(STALE)).await;
-    let events = rig.no_marker(2).await;
-    assert_eq!(blocked_by(&events, at[0]), Some("inode:110".to_owned()));
-    assert_eq!(rig.mark(at[0]).await, Some(legacy(STALE)));
-
-    let rig = Rig::new().await;
-    let id = rig.session(1, "photos/j4-sidx").await;
-    let chunk = rig.mint(1);
-    let entry = sidx_key(&id, part(1), chunk);
-    let chunks = chunks_from(chunk, 1);
-    rig.fleet.store_all(&chunks);
-    let all = positions(&chunks);
-    // A committed root names the chunk through a trusted placement too: the whole-chunk namer
-    // still blocks.
-    let committed = InodeRecord {
+    let trusted = rig.object("photos/j4", 100, 10_000, 2).await;
+    let at = positions(&trusted);
+    let damaged = InodeRecord {
         size: CHUNK_LEN,
-        chunk_map: chunks.clone().into(),
-        state: InodeState::Committed,
         version: 1,
+        state: InodeState::Committed,
+        chunk_map: vec![chunk(10_000, vec![0, 1])].into(),
         ..Default::default()
     };
-    md::create(&*rig.meta, ROOT, "photos/j4-both", 111, &committed)
-        .await
-        .unwrap();
-    rig.plant(vec![
-        (entry.clone(), Bytes::from_static(b"not an entry")),
-        (key_of(all[0]), legacy(STALE)),
-    ])
-    .await;
-    let events = rig.no_marker(2).await;
-    assert_eq!(blocked_by(&events, all[0]), Some(name(&entry)));
-    assert_eq!(rig.mark(all[0]).await, Some(legacy(STALE)), "never dropped");
+    rig.store
+        .plant(vec![(md::inode_key(101), md::encode(&damaged))])
+        .await;
+    let id = rig.session(1, "photos/j4-session").await;
+    let undecodable = sidx_key(&id, part(1), 10_001);
+    rig.store
+        .plant(vec![(
+            undecodable.clone(),
+            Bytes::from_static(b"not an owned entry"),
+        )])
+        .await;
+    rig.plant_mark(at[0], legacy(STALE)).await;
+    rig.plant_mark(at[4], legacy(STALE)).await;
+
+    assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked);
+    let events = rig.audit.take();
+    assert!(blocked_on(&events, &md::inode_key(101)), "{events:?}");
+    assert!(blocked_on(&events, &undecodable), "{events:?}");
+    for position in [at[0], at[4]] {
+        assert!(!dropped(position, &events));
+        assert_eq!(rig.mark(position).await, Some(legacy(STALE)));
+    }
+    assert_eq!(rig.marker().await, None);
 }
 
 /// **(J5)** A `reclaiming` mark under a committed reference, a staged one, or a whole-chunk namer
-/// is **blocked**, named for a human, and no marker is written while it stands; GC keeps the
-/// fragment.
+/// is blocked and named for a human; the marker is not written while it stands, and GC — however
+/// far past grace — finishes none of them.
 #[tokio::test]
-async fn j5_a_reclaiming_mark_under_a_reference_blocks() {
-    let mark = reclaiming(OrphanMark::legacy(STALE));
-    for case in ["committed", "staged", "untrusted"] {
-        let rig = Rig::new().await;
-        let (at, record) = match case {
-            "committed" => {
-                let all = positions(&rig.write("photos/j5", 120, 1).await);
-                (all, "inode:120".to_owned())
-            }
-            "staged" => {
-                let id = rig.session(1, "photos/j5").await;
-                let chunks = chunks_from(rig.mint(1), 1);
-                rig.plant_parts(&id, &[(1, chunks.clone())]).await;
-                (positions(&chunks), name(&part_key(&id, part(1))))
-            }
-            _ => (
-                untrusted_root(&rig, "photos/j5", 121).await,
-                "inode:121".to_owned(),
-            ),
-        };
-        rig.plant_mark(at[0], mark.clone()).await;
-        let events = rig.no_marker(2).await;
-        assert_eq!(blocked_by(&events, at[0]), Some(record), "{case}");
-        let reason = cleanup(&events, "orphan-identity-blocked")[0]
-            .get("reason")
-            .cloned();
-        assert_eq!(
-            reason.as_deref(),
-            Some("reclaiming-under-a-reference"),
-            "{case}"
-        );
-        assert_eq!(rig.mark(at[0]).await, Some(mark.clone()), "{case}: left");
-        rig.clock.advance(2 * GRACE);
-        rig.gc_only(2).await;
-        assert!(rig.fleet.holds(at[0]), "{case}: kept");
-    }
-}
-
-/// **(J5)** A `reclaiming` mark under a pending obligation only (the drain held off), and one
-/// under nothing, are left and do not block: the lap certifies at `C`. GC passes with the clock
-/// before `C + GRACE` leave both; a pass at `C + GRACE` finishes both, fragment and mark; then the
-/// drain completes and the obligation goes.
-#[tokio::test]
-async fn j5_a_reclaiming_mark_under_an_obligation_or_nothing_is_left_and_finished_after_the_grace()
-{
+async fn j5_a_reclaiming_mark_under_a_live_reference_blocks() {
     let rig = Rig::new().await;
-    rig.store.hold_drain.store(true, Ordering::SeqCst);
-    let owed = chunks_from(rig.mint(1), 1);
-    rig.fleet.store_all(&owed);
-    let pending = positions(&owed)[0];
-    let (key, value, _) = chunks_obligation(1, &owed);
-    rig.plant(vec![(key.clone(), value)]).await;
-    let mark = reclaiming(OrphanMark::structured(STALE, "g:9:1").unwrap());
-    rig.plant_mark(pending, mark.clone()).await;
-    let nothing = unnamed_marks(&rig, 1, |_| reclaiming(OrphanMark::legacy(STALE))).await[0];
-
-    let (_, events) = rig.until_marker(2, TICK).await;
-    assert!(cleanup(&events, "orphan-identity-blocked").is_empty());
-    let (_, certified) = rig.marker().await.unwrap();
-    assert_eq!(rig.mark(pending).await, Some(mark));
-
-    rig.clock.set(certified + GRACE - 1);
-    rig.gc_only(2).await;
-    assert!(
-        rig.fleet.holds(pending) && rig.fleet.holds(nothing),
-        "held inside the grace"
-    );
-    rig.clock.set(certified + GRACE);
-    rig.gc_only(2).await;
-    for at in [pending, nothing] {
-        assert_eq!(rig.fleet.reclaimed_at(at), Some(certified + GRACE));
-        assert_eq!(rig.mark(at).await, None);
-    }
-    rig.store.hold_drain.store(false, Ordering::SeqCst);
-    rig.pass().await;
-    rig.pass().await;
-    assert_eq!(rig.value(&key).await, None, "the drain completed");
-}
-
-/// **(J5a)** Committed, then superseded, before the cleanup finishes. A committed object — flat,
-/// then segmented — has a `reclaiming` mark on one of its fragments, planted as a restored image
-/// leaves one; a lap blocks naming the inode. The production Complete supersedes it at `S`,
-/// leaving the mark alone, so the generation obligation alone names it. Full passes run: the
-/// marker is written at `C > S`; every GC pass with the clock before `C + GRACE` leaves the
-/// fragment, one at `C + GRACE` or later finishes it, and the drain then completes. The fragment
-/// is never reclaimed before `S + GRACE`.
-#[tokio::test]
-async fn j5a_a_reclaiming_mark_superseded_mid_cleanup_waits_a_grace_past_the_marker() {
-    for segmented in [false, true] {
-        let rig = Rig::new().await;
-        let object = "photos/j5a";
-        let prior = if segmented {
-            let (chunks, _) = rig.segmented(1, object, 130).await;
-            retire_part_records(&rig, &upload(1), &[1, 2]).await;
-            positions(&chunks)
-        } else {
-            positions(&rig.write(object, 130, 1).await)
-        };
-        let held = prior[0];
-        let mark = reclaiming(OrphanMark::legacy(STALE));
-        rig.plant_mark(held, mark.clone()).await;
-        let events = rig.no_marker(1).await;
-        assert_eq!(
-            blocked_by(&events, held),
-            Some("inode:130".to_owned()),
-            "{segmented}"
-        );
-
-        rig.clock.advance(TICK);
-        let superseded = rig.now();
-        let key = rig.supersede(2, object, 130).await;
-        assert_eq!(
-            rig.mark(held).await,
-            Some(mark),
-            "Complete leaves the mark alone"
-        );
-
-        let mut certified = None;
-        for pass in 1.. {
-            assert!(pass <= 40, "segmented {segmented}: no convergence");
-            rig.clock.advance(TICK);
-            rig.pass().await;
-            if certified.is_none() {
-                certified = rig.marker().await.map(|(_, at)| at);
-            }
-            rig.gc().await;
-            match (rig.fleet.reclaimed_at(held), certified) {
-                (Some(at), Some(c)) => {
-                    assert!(c > superseded, "the marker certified after the supersede");
-                    assert!(at >= c + GRACE, "finished at {at}, before {c} + grace");
-                    assert!(
-                        at >= superseded + GRACE,
-                        "finished inside the supersede's grace"
-                    );
-                }
-                (Some(at), None) => panic!("finished at {at} with no marker"),
-                (None, Some(c)) => assert!(rig.now() < c + GRACE, "left at or past C + grace"),
-                (None, None) => {}
-            }
-            let gone = prior.iter().all(|&at| !rig.fleet.holds(at));
-            if gone && rig.value(&key).await.is_none() {
-                break;
-            }
-        }
-    }
-}
-
-/// **(J5, the iteration-2 cycle)** A production Complete's generation obligation; a `reclaiming`
-/// mark of legacy origin on one of its fragments; the production post-restore pass; then
-/// alternating passes, the clock half a grace window on before each. The marker is written, GC
-/// finishes the reclaim one grace window past it, the drain completes and the obligation goes —
-/// all within eight passes.
-#[tokio::test]
-async fn j5_the_iteration_two_cycle_converges_within_stated_passes() {
-    const STATED_PASSES: usize = 8;
-    let rig = Rig::new().await;
-    let object = "photos/iteration-2";
-    let prior = positions(&rig.write(object, 140, 1).await);
-    let key = rig.supersede(1, object, 140).await;
-    rig.plant_mark(prior[0], reclaiming(OrphanMark::legacy(STALE)))
+    let committed = positions(&rig.object("photos/j5c", 110, 11_000, 1).await);
+    let id = rig.session(1, "photos/j5s").await;
+    let staged = chunks_from(11_100, 1);
+    rig.plant_parts(&id, &[(1, staged.clone())]).await;
+    let staged = positions(&staged);
+    let whole = chunks_from(11_200, 1);
+    rig.fleet.store_all(&whole);
+    let damaged = InodeRecord {
+        size: CHUNK_LEN,
+        version: 1,
+        state: InodeState::Committed,
+        chunk_map: vec![chunk(11_200, vec![0])].into(),
+        ..Default::default()
+    };
+    rig.store
+        .plant(vec![(md::inode_key(112), md::encode(&damaged))])
         .await;
-    rig.restore().await;
+    let whole = positions(&whole);
+    let marked = [committed[0], staged[1], whole[2]];
+    for position in marked {
+        rig.plant_mark(position, reclaiming(STALE)).await;
+    }
 
-    let mut passes = 0;
-    loop {
-        passes += 1;
+    for _ in 0..2 {
+        assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked);
+    }
+    let events = rig.audit.take();
+    for record in [
+        md::inode_key(110),
+        part_key(&id, part(1)),
+        md::inode_key(112),
+    ] {
         assert!(
-            passes <= STATED_PASSES,
-            "no convergence within {STATED_PASSES} passes"
+            blocked_on(&events, &record),
+            "{}: {events:?}",
+            name(&record)
         );
-        rig.clock.advance(GRACE / 2);
-        rig.pass().await;
-        rig.gc().await;
-        let gone = prior.iter().all(|&at| !rig.fleet.holds(at));
-        if gone && rig.value(&key).await.is_none() && rig.marker().await.is_some() {
-            break;
-        }
+    }
+    assert_eq!(rig.marker().await, None);
+    rig.clock.advance(3 * GRACE);
+    rig.gc_before_the_drain().await;
+    rig.assert_kept(&marked);
+    for position in marked {
+        assert_eq!(rig.mark(position).await, Some(reclaiming(STALE)));
     }
 }
 
-/// **(J6)** A structured mark whose own obligation is present, the drain held off. Named by that
-/// obligation alone, it is left byte-identical and does not block: the lap certifies.
+/// **(J5)** A `reclaiming` mark under pending obligations only, or under nothing, is left and does
+/// not block: the lap certifies at `C`, and GC finishes both marks once the gate opens — never with
+/// the clock before `C + grace`.
 #[tokio::test]
-async fn j6_a_drain_mark_under_its_own_obligation_is_left() {
+async fn j5_a_reclaiming_mark_under_pending_obligations_or_nothing_is_left() {
     let rig = Rig::new().await;
-    rig.store.hold_drain.store(true, Ordering::SeqCst);
-    let owed = chunks_from(rig.mint(1), 1);
+    rig.session(1, "photos/j5p-session").await;
+    rig.hold_drain(true);
+    let owed = chunks_from(11_300, 1);
     rig.fleet.store_all(&owed);
-    let at = positions(&owed)[0];
-    let (key, value, event) = chunks_obligation(1, &owed);
-    let mark = structured(STALE, &event);
-    rig.plant(vec![(key, value), (key_of(at), mark.clone())])
-        .await;
-
-    let (_, events) = rig.until_marker(2, 0).await;
-    assert!(cleanup(&events, "orphan-identity-blocked").is_empty());
-    assert_eq!(rig.mark(at).await, Some(mark));
-}
-
-/// **(J6)** The same mark is **blocked** when, besides its own obligation, the committed class,
-/// the staged class, or another obligation names the position — three fixtures. Each is then run
-/// through a production Complete supersede of what names it, and GC passes before the drain, the
-/// clock far past every stamp, reclaim nothing.
-#[tokio::test]
-async fn j6_a_drain_mark_also_named_elsewhere_blocks() {
-    for case in ["committed", "staged", "another obligation"] {
-        let rig = Rig::new().await;
-        rig.store.hold_drain.store(true, Ordering::SeqCst);
-        let object = "photos/j6";
-        let (chunks, record) = match case {
-            "committed" => (rig.write(object, 150, 1).await, "inode:150".to_owned()),
-            "staged" => {
-                let id = rig.session(1, object).await;
-                let chunks = chunks_from(rig.mint(1), 1);
-                rig.plant_parts(&id, &[(1, chunks.clone())]).await;
-                (chunks, name(&part_key(&id, part(1))))
-            }
-            _ => {
-                let chunks = rig.write(object, 150, 1).await;
-                let key = rig.supersede(1, object, 150).await;
-                (chunks, name(&key))
-            }
-        };
-        let at = positions(&chunks);
-        let (key, value, event) = chunks_obligation(9, &chunks);
-        let mark = structured(STALE, &event);
-        rig.plant(vec![(key, value), (key_of(at[0]), mark.clone())])
-            .await;
-
-        let events = rig.no_marker(2).await;
-        assert_eq!(blocked_by(&events, at[0]), Some(record), "{case}");
-        let reason = cleanup(&events, "orphan-identity-blocked")[0]
-            .get("reason")
-            .cloned();
-        assert_eq!(
-            reason.as_deref(),
-            Some("drain-mark-also-named-elsewhere"),
-            "{case}"
-        );
-        assert_eq!(
-            rig.mark(at[0]).await,
-            Some(mark),
-            "{case}: left byte-identical"
-        );
-
-        match case {
-            "committed" => {
-                rig.supersede(2, object, 150).await;
-            }
-            "staged" => {
-                rig.complete(&upload(1), object, &[1], 151).await;
-                rig.supersede(2, object, 151).await;
-            }
-            _ => {}
-        }
-        rig.clock.advance(10 * GRACE);
-        rig.gc_only(3).await;
-        rig.assert_kept(&at);
+    let (key, value, _) = chunks_obligation(3, &owed);
+    rig.store.plant(vec![(key.clone(), value)]).await;
+    let nothing = chunks_from(11_400, 1);
+    rig.fleet.store_all(&nothing);
+    let marked = [positions(&owed)[0], positions(&nothing)[0]];
+    for position in marked {
+        rig.plant_mark(position, reclaiming(STALE)).await;
     }
-}
 
-/// **(J6, same upload, another payload)** A stale structured mark whose token is a per-part
-/// `{chunks}` obligation of the very session that stages the position — an obligation owing other
-/// chunks, never the part record naming this one. The same upload is not the same payload: that
-/// record is a staged namer, so every lap **blocks** naming it and writes no marker, though the
-/// token's obligation is present. The drain then discharges that obligation, marking its own
-/// chunks: the mark is a stale one under a staged namer, still blocked. The production Complete
-/// publishes the part and the records drain retires its records: the committed root alone names
-/// the position, so the mark is dropped and the marker written. A second Complete supersedes the
-/// object; GC passes before the drain, far past every stamp, reclaim nothing, and full passes
-/// reclaim the fragments only past the grace of the drain's marks and of the marker.
-#[tokio::test]
-async fn j6_a_drain_mark_over_a_staged_record_its_payload_does_not_owe_blocks() {
-    let rig = Rig::new().await;
-    rig.store.hold_drain.store(true, Ordering::SeqCst);
-    let object = "photos/j6-same-upload";
-    let id = rig.session(1, object).await;
-    let chunks = chunks_from(rig.mint(1), 1);
-    rig.plant_parts(&id, &[(1, chunks.clone())]).await;
-    let prior = positions(&chunks);
-    let unrelated = chunks_from(rig.mint(1), 1);
-    rig.fleet.store_all(&unrelated);
-    let (key, value, event) = chunks_obligation(1, &unrelated);
+    rig.step().await.unwrap();
+    let events = rig.audit.take();
     assert!(
-        event.starts_with(&format!("s:{id}:")),
-        "the staging session's own token"
-    );
-    let mark = structured(STALE, &event);
-    rig.plant(vec![(key.clone(), value), (key_of(prior[0]), mark.clone())])
-        .await;
-    let record = name(&part_key(&id, part(1)));
-
-    let events = rig.no_marker(2).await;
-    assert_eq!(blocked_by(&events, prior[0]), Some(record.clone()));
-    let reasons: Vec<_> = cleanup(&events, "orphan-identity-blocked")
-        .iter()
-        .map(|f| f["reason"].clone())
-        .collect();
-    assert!(
-        reasons
+        !events
             .iter()
-            .all(|r| r == "drain-mark-also-named-elsewhere"),
-        "{reasons:?}"
-    );
-    assert_eq!(rig.mark(prior[0]).await, Some(mark.clone()), "left");
-    rig.clock.advance(2 * GRACE);
-    rig.gc_only(2).await;
-    rig.assert_kept(&prior);
-
-    rig.store.hold_drain.store(false, Ordering::SeqCst);
-    let events = rig.no_marker(2).await;
-    assert_eq!(
-        rig.value(&key).await,
-        None,
-        "the unrelated obligation drained"
-    );
-    assert_eq!(
-        blocked_by(&events, prior[0]),
-        Some(record),
-        "staged outranks"
-    );
-    assert_eq!(rig.mark(prior[0]).await, Some(mark), "still the stale mark");
-
-    rig.complete(&id, object, &[1], 200).await;
-    let (_, events) = rig.until_marker(6, TICK).await;
-    assert_eq!(rig.value(&part_key(&id, part(1))).await, None, "retired");
-    assert_eq!(rig.mark(prior[0]).await, None, "dropped");
-    assert_eq!(dropped_by(&events, prior[0]), Some("inode:200".to_owned()));
-
-    let key = rig.supersede(2, object, 200).await;
-    rig.clock.advance(10 * GRACE);
-    rig.gc_only(3).await;
-    rig.assert_kept(&prior);
-    drive_to_reclaim(&rig, &prior, &key, 30).await;
-}
-
-/// **(J6, a record its own payload owes)** The one staged record that is not "besides": the root
-/// flip's `{parts}` obligation owes part 1, left unnamed by the production Complete, and its drain
-/// marks part 1's positions with its own token before it deletes the part record. That mark over
-/// that record — the drain mid-way, held there — is left byte-identical and blocks nothing: the
-/// lap certifies.
-#[tokio::test]
-async fn j6_a_drain_mark_over_a_part_its_own_obligation_owes_is_left() {
-    let rig = Rig::new().await;
-    rig.store.hold_drain.store(true, Ordering::SeqCst);
-    let object = "photos/j6-owed";
-    let id = rig.session(1, object).await;
-    let unnamed = chunks_from(rig.mint(1), 1);
-    let named = chunks_from(rig.mint(1), 1);
-    rig.plant_parts(&id, &[(1, unnamed.clone()), (2, named)])
-        .await;
-    rig.complete(&id, object, &[2], 205).await;
-    let owed: Vec<Vec<u8>> = rig
-        .under(&mp::retire_session_range(RetireMode::Bytes, &id))
-        .await
-        .into_keys()
-        .collect();
-    assert_eq!(owed.len(), 1, "the flip owes the unnamed part: {owed:?}");
-    assert!(rig.value(&part_key(&id, part(1))).await.is_some());
-    let at = positions(&unnamed)[0];
-    let mark = structured(T0, &event_of(&owed[0]));
-    rig.plant_mark(at, mark.clone()).await;
-
-    let (_, events) = rig.until_marker(2, 0).await;
-    assert!(
-        cleanup(&events, "orphan-identity-blocked").is_empty(),
+            .any(|e| e.get("action").map(String::as_str) == Some("reclaiming-mark-named")),
         "{events:?}"
     );
-    assert_eq!(rig.mark(at).await, Some(mark), "left byte-identical");
+    let (_, certified) = rig.marker().await.expect("not blocked");
+    for position in marked {
+        assert_eq!(rig.mark(position).await, Some(reclaiming(STALE)), "left");
+    }
+    rig.clock.set(certified + GRACE - 1);
+    rig.gc().await;
+    rig.assert_kept(&marked);
+    rig.clock.set(certified + GRACE);
+    rig.gc().await;
+    rig.assert_gone(&marked);
 }
 
-/// **(J7)** A mark that decodes as none of the three shapes is left, named, and never acted on —
-/// on a committed object's fragment and on a fragment no record names. The lap certifies; GC,
-/// past every grace, keeps both fragments and both values byte-identical.
+/// (J5a) A committed object at `object` carries a `reclaiming` mark on one of its fragments, as a
+/// restored image leaves one: a lap blocks, naming it. A production Complete then supersedes the
+/// object; the mark is named only by the generation obligation. Full passes write the marker at
+/// `C`, after the supersede; every GC pass before `C + grace` leaves the fragment, one at or after
+/// it finishes it, and the drain then completes. The fragment is never reclaimed before the
+/// supersede's own grace.
+async fn j5a_reclaiming_then_superseded(
+    rig: &Rig,
+    prior: &[Position],
+    object: &str,
+    inode: InodeId,
+) {
+    rig.plant_mark(prior[0], reclaiming(STALE)).await;
+    assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked);
+    let events = rig.audit.take();
+    assert!(blocked_on(&events, &md::inode_key(inode)), "{events:?}");
+    assert_eq!(rig.marker().await, None);
+
+    rig.clock.advance(GRACE / 4);
+    let superseded_at = rig.now();
+    let key = rig.supersede(3, object, inode, 12_900).await;
+    let mut certified = None;
+    for _ in 0..12 {
+        rig.step().await.unwrap();
+        if certified.is_none() {
+            certified = rig.marker().await.map(|(_, at)| at);
+        }
+        let held = rig.fleet.holds(prior[0]);
+        rig.gc().await;
+        if held && !rig.fleet.holds(prior[0]) {
+            let c = certified.expect("finished only under a marker");
+            assert!(
+                c >= superseded_at,
+                "certified at {c}, before the supersede at {superseded_at}"
+            );
+            assert!(
+                rig.now() >= c + GRACE,
+                "finished at {}, certified {c}",
+                rig.now()
+            );
+            assert!(rig.now() >= superseded_at + GRACE);
+        }
+        if rig.store.value(&key).await.is_none() && prior.iter().all(|&p| !rig.fleet.holds(p)) {
+            return;
+        }
+        rig.clock.advance(GRACE / 4);
+    }
+    panic!("the drain did not complete: {:?}", rig.audit.take());
+}
+
+/// **(J5a)** A flat object.
 #[tokio::test]
-async fn j7_an_undecodable_mark_is_left_and_never_acted_on() {
+async fn j5a_a_reclaiming_mark_committed_then_superseded_flat() {
     let rig = Rig::new().await;
-    let named = positions(&rig.write("photos/j7", 160, 1).await)[0];
-    let garbage = Bytes::from_static(b"not a mark");
-    rig.plant_mark(named, garbage.clone()).await;
-    let unnamed = unnamed_marks(&rig, 1, |_| Bytes::from_static(b"not a mark")).await[0];
+    let prior = positions(&rig.object("photos/j5a", 120, 12_000, 1).await);
+    j5a_reclaiming_then_superseded(&rig, &prior, "photos/j5a", 120).await;
+}
 
-    let (_, events) = rig.until_marker(2, 0).await;
-    for at in [named, unnamed] {
-        assert!(
-            names_position(&events, "orphan-identity-left", at),
-            "{at:?} named as left"
-        );
+/// **(J5a)** A segmented object.
+#[tokio::test]
+async fn j5a_a_reclaiming_mark_committed_then_superseded_segmented() {
+    let rig = Rig::new().await;
+    let (prior, _) = rig.publish_segmented(1, "photos/j5as", 121, 12_100).await;
+    j5a_reclaiming_then_superseded(&rig, &positions(&prior), "photos/j5as", 121).await;
+}
+
+/// **(J5)** The iteration-2 cycle (#1014) completes within six alternating passes, counting the
+/// clock's advance past the marker's grace: a production Complete's generation obligation; a
+/// `reclaiming`, legacy-origin mark on one of its fragments; the production post-restore pass;
+/// then alternating steps and GC passes until GC has finished the reclaim, the drain has
+/// completed, and the obligation is gone.
+#[tokio::test]
+async fn j5_the_iteration_2_cycle_completes_in_bounded_passes() {
+    let rig = Rig::new().await;
+    let prior = positions(&rig.object("photos/cycle", 130, 13_000, 1).await);
+    let key = rig.supersede(4, "photos/cycle", 130, 13_900).await;
+    rig.plant_mark(prior[0], reclaiming(STALE)).await;
+    restore_on(&rig.store.inner, &rig.fleet, rig.now()).await;
+
+    for passes in 1..=6 {
+        rig.step().await.unwrap();
+        rig.gc().await;
+        if rig.store.value(&key).await.is_none() && prior.iter().all(|&p| !rig.fleet.holds(p)) {
+            let (fence, _) = rig.marker().await.expect("certified");
+            assert_eq!(fence, "1", "under the generation the restore opened");
+            assert!(passes >= 3, "the gate's grace: {passes}");
+            return;
+        }
+        rig.clock.advance(GRACE / 2);
     }
-    assert!(
-        cleanup(&events, "orphan-identity-unnamed").is_empty(),
-        "every event named, none summed"
+    panic!(
+        "the cycle did not complete in six passes: {:?}",
+        rig.audit.take()
     );
-    rig.clock.advance(3 * GRACE);
-    rig.gc_only(3).await;
-    for at in [named, unnamed] {
-        assert!(rig.fleet.holds(at));
-        assert_eq!(rig.mark(at).await, Some(garbage.clone()));
+}
+
+/// **(J6)** A structured mark whose own obligation is present is left byte-identical and does not
+/// block on its own obligation's position: the lap certifies.
+#[tokio::test]
+async fn j6_a_structured_mark_under_its_own_obligation_is_left() {
+    let rig = Rig::new().await;
+    rig.session(1, "photos/j6-session").await;
+    rig.hold_drain(true);
+    let owed = chunks_from(14_000, 1);
+    rig.fleet.store_all(&owed);
+    let (key, value, event) = chunks_obligation(6, &owed);
+    rig.store.plant(vec![(key, value)]).await;
+    let at = positions(&owed);
+    for &position in &at {
+        rig.plant_mark(position, structured(STALE, &event)).await;
+    }
+    rig.step().await.unwrap();
+    assert!(rig.marker().await.is_some(), "{:?}", rig.audit.take());
+    for &position in &at {
+        assert_eq!(rig.mark(position).await, Some(structured(STALE, &event)));
     }
 }
 
-/// **(J8)** A stale mark no record names is left — GC's ordinary input: the lap certifies at `C`;
-/// GC at `C + GRACE - 1` keeps the fragment, and at `C + GRACE` reclaims it.
+/// **(J6)** A structured mark whose own obligation is present is **blocked** when the committed
+/// class names the position too, then — once a production Complete supersedes that object — when
+/// another obligation (the generation's) names it; GC before the drain reclaims nothing.
+#[tokio::test]
+async fn j6_own_obligation_and_the_committed_class_then_another_obligation_block() {
+    let rig = Rig::new().await;
+    rig.session(1, "photos/j6c-session").await;
+    rig.hold_drain(true);
+    let object = rig.object("photos/j6c", 140, 14_100, 1).await;
+    let (own, own_value, event) = chunks_obligation(7, &object);
+    rig.store.plant(vec![(own.clone(), own_value)]).await;
+    let at = positions(&object);
+    rig.plant_mark(at[0], structured(STALE, &event)).await;
+
+    rig.step().await.unwrap();
+    let events = rig.audit.take();
+    assert!(
+        blocked_on(&events, &md::inode_key(140)),
+        "the committed class: {events:?}"
+    );
+    assert_eq!(rig.marker().await, None);
+
+    let generation = rig.supersede(8, "photos/j6c", 140, 14_900).await;
+    rig.step().await.unwrap();
+    let events = rig.audit.take();
+    assert!(
+        blocked_on(&events, &generation),
+        "another obligation: {events:?}"
+    );
+    assert!(!blocked_on(&events, &own), "never its own");
+    assert_eq!(rig.marker().await, None);
+    rig.gc_before_the_drain().await;
+    rig.assert_kept(&at);
+    assert_eq!(rig.mark(at[0]).await, Some(structured(STALE, &event)));
+}
+
+/// **(J6)** A structured mark whose own obligation is present is **blocked** when the staged class
+/// names the position: an unpublished part of another upload. The part is then published by the
+/// production Complete and superseded by another; GC before the drain reclaims nothing.
+#[tokio::test]
+async fn j6_own_obligation_and_the_staged_class_block() {
+    let rig = Rig::new().await;
+    rig.hold_drain(true);
+    let id = rig.session(1, "photos/j6s").await;
+    let chunks = chunks_from(14_200, 1);
+    rig.plant_parts(&id, &[(1, chunks.clone())]).await;
+    let (own, own_value, event) = chunks_obligation(9, &chunks);
+    rig.store.plant(vec![(own, own_value)]).await;
+    let at = positions(&chunks);
+    rig.plant_mark(at[0], structured(STALE, &event)).await;
+
+    rig.step().await.unwrap();
+    let events = rig.audit.take();
+    assert!(blocked_on(&events, &part_key(&id, part(1))), "{events:?}");
+    assert_eq!(rig.marker().await, None);
+
+    rig.complete(&id, "photos/j6s", &[1], 142).await;
+    rig.supersede(10, "photos/j6s", 142, 14_950).await;
+    rig.gc_before_the_drain().await;
+    rig.assert_kept(&at);
+}
+
+/// **(J6a)** The own-obligation exemption is exact. A session-scoped `{parts: {1}}` obligation's own
+/// mark sits on a position part 1's record and part 2's record — the same upload's — both name.
+/// Part 1 is owed and exempt; part 2 is not, and blocks: the lap writes no marker, the mark on a
+/// position only part 1 names is not what blocks it, and GC before the drain reclaims nothing.
+#[tokio::test]
+async fn j6a_the_own_obligation_exemption_is_exact() {
+    let rig = Rig::new().await;
+    rig.hold_drain(true);
+    let id = rig.session(1, "photos/j6a").await;
+    let shared = chunks_from(14_300, 1);
+    let only_one = chunks_from(14_400, 1);
+    let first: Vec<ChunkRef> = shared.iter().chain(&only_one).cloned().collect();
+    rig.plant_parts(&id, &[(1, first), (2, shared.clone())])
+        .await;
+    let token = RetireToken::Session {
+        upload_id: id.clone(),
+        epoch: 0,
+        part: None,
+    };
+    let key = retire_key(RetireMode::Bytes, &token);
+    let value = "{\"parts\":[[1,1]]}";
+    decode_retire_obligation(&key, value.as_bytes()).expect("a valid obligation");
+    rig.store
+        .plant(vec![(key, Bytes::from_static(value.as_bytes()))])
+        .await;
+    let event = token.to_string();
+    let blocked_at = positions(&shared)[0];
+    let exempt_at = positions(&only_one)[0];
+    rig.plant_mark(blocked_at, structured(STALE, &event)).await;
+    rig.plant_mark(exempt_at, structured(STALE, &event)).await;
+
+    rig.step().await.unwrap();
+    let events = rig.audit.take();
+    assert!(blocked_on(&events, &part_key(&id, part(2))), "{events:?}");
+    let names_mark = |position: Position| {
+        let key = name(&mark_key(position));
+        events
+            .iter()
+            .any(|event| event.get("detail").is_some_and(|d| d.contains(&key)))
+    };
+    assert!(
+        names_mark(blocked_at),
+        "the shared position is the one named: {events:?}"
+    );
+    let exempt_key = name(&mark_key(exempt_at));
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.get("detail").is_some_and(|d| d.contains(&exempt_key))),
+        "the owed part's position does not block: {events:?}"
+    );
+    assert_eq!(rig.marker().await, None);
+    rig.gc_before_the_drain().await;
+    rig.assert_kept(&[blocked_at, exempt_at]);
+}
+
+/// **(J7)** An undecodable mark is left and never acted on: the lap certifies past it, and GC never
+/// touches it or its fragment.
+#[tokio::test]
+async fn j7_an_undecodable_mark_is_left() {
+    let rig = Rig::new().await;
+    let chunks = chunks_from(15_000, 1);
+    rig.fleet.store_all(&chunks);
+    let at = positions(&chunks)[0];
+    rig.plant_mark(at, Bytes::from_static(b"not a mark")).await;
+    rig.certify(2).await;
+    rig.clock.advance(3 * GRACE);
+    rig.gc().await;
+    rig.assert_kept(&[at]);
+    assert_eq!(rig.mark(at).await, Some(Bytes::from_static(b"not a mark")));
+}
+
+/// **(J8)** An unnamed mark is left: GC's ordinary input, reclaimed once the gate opens one grace
+/// after certification.
 #[tokio::test]
 async fn j8_an_unnamed_mark_is_left_for_gc() {
     let rig = Rig::new().await;
-    let at = unnamed_marks(&rig, 1, |_| legacy(STALE)).await[0];
-    let (_, events) = rig.until_marker(2, 0).await;
-    assert!(cleanup(&events, "orphan-identity-dropped").is_empty());
-    assert!(cleanup(&events, "orphan-identity-blocked").is_empty());
+    let chunks = chunks_from(15_100, 1);
+    rig.fleet.store_all(&chunks);
+    let at = positions(&chunks)[0];
+    rig.plant_mark(at, legacy(STALE)).await;
+    rig.step().await.unwrap();
+    let (_, certified) = rig.marker().await.expect("not blocked");
     assert_eq!(rig.mark(at).await, Some(legacy(STALE)));
-    let (_, certified) = rig.marker().await.unwrap();
     rig.clock.set(certified + GRACE - 1);
-    rig.gc_only(2).await;
-    assert!(rig.fleet.holds(at));
+    rig.gc().await;
+    rig.assert_kept(&[at]);
     rig.clock.set(certified + GRACE);
-    rig.gc_only(2).await;
-    assert_eq!(rig.fleet.reclaimed_at(at), Some(certified + GRACE));
+    rig.gc().await;
+    rig.assert_gone(&[at]);
 }
 
 // ─────────────────────────────── (R) races ───────────────────────────────
 
-/// Full passes until every fragment of `prior` is gone, at most `max`; each must be reclaimed no
-/// earlier than `floor`.
-async fn reclaim_no_earlier_than(rig: &Rig, prior: &[At], floor: u64, max: usize) {
-    for _ in 0..max {
-        rig.clock.advance(TICK);
-        rig.pass().await;
-        rig.gc().await;
-        for &at in prior {
-            if let Some(reclaimed) = rig.fleet.reclaimed_at(at) {
-                assert!(
-                    reclaimed >= floor,
-                    "{at:?} reclaimed at {reclaimed}, before {floor}"
-                );
-            }
-        }
-        if prior.iter().all(|&at| !rig.fleet.holds(at)) {
-            return;
-        }
-    }
-    panic!("not reclaimed within {max} full passes");
-}
-
-/// **(R)** Each drop requires the bytes it judged by. A committed object's fragment carries a stale
-/// mark; the wrapper pauses the cleanup between its reading and its drop commit and runs, with the
-/// gate closed, a production unreference of the object, then lets the drop commit.
-/// - An inline **unlink**, then an **overwrite**: each rewrites the mark in its own commit. The
-///   drop fails, the unreference's mark survives, the lap is not held by it, and the fragments go
-///   only past that mark's grace.
-/// - A production **Complete** superseding the object: it replaces the root and marks nothing.
-///   The drop fails on the root it required, the mark still holds the bytes judged, so the drop is
-///   **unsettled**, named, and that lap writes no marker; a later lap drops it under the
-///   generation obligation, and the drain's marks govern the reclaim.
-#[tokio::test]
-async fn r_a_drop_racing_an_unreference_loses_and_the_unreference_governs() {
-    for writer in ["unlink", "overwrite", "complete"] {
-        let rig = Rig::new().await;
-        let object = "photos/r";
-        let prior = positions(&rig.write(object, 170, 1).await);
-        rig.plant_mark(prior[0], legacy(STALE)).await;
-        rig.clock.advance(TICK);
-        let raced_at = rig.now();
-        let world = rig.world.clone();
-        let racer = match writer {
-            "unlink" => hook(move || async move { world.unlink("photos/r").await }),
-            "overwrite" => hook(move || async move {
-                world.overwrite(170).await;
-            }),
-            _ => hook(move || async move {
-                world.supersede(1, "photos/r", 170).await;
-            }),
-        };
-        *rig.store.before_drop.lock().unwrap() = Some(racer);
-
-        rig.pass().await;
-        let events = rig.audit.take();
-        assert!(
-            rig.store.before_drop.lock().unwrap().is_none(),
-            "{writer}: the drop raced"
-        );
-        assert_eq!(rig.store.drops(), (1, 0), "{writer}: one drop, sent");
-        assert_eq!(
-            dropped_by(&events, prior[0]),
-            None,
-            "{writer}: the drop lost"
-        );
-        if writer == "complete" {
-            assert_eq!(
-                rig.mark(prior[0]).await,
-                Some(legacy(STALE)),
-                "the bytes judged"
-            );
-            assert!(names_position(
-                &events,
-                "orphan-identity-drop-unsettled",
-                prior[0]
-            ));
-            assert_eq!(rig.marker().await, None, "no marker on that lap");
-            let key = rig
-                .under(b"retire:bytes:g:")
-                .await
-                .into_keys()
-                .next()
-                .unwrap();
-            drive_to_reclaim(&rig, &prior, &key, 30).await;
-        } else {
-            assert_eq!(
-                rig.mark(prior[0]).await,
-                Some(legacy(raced_at)),
-                "{writer}'s mark"
-            );
-            assert!(
-                rig.marker().await.is_some(),
-                "{writer}: the lap settled and certified"
-            );
-            reclaim_no_earlier_than(&rig, &prior, raced_at + GRACE, 30).await;
-        }
-    }
-}
-
-/// **(R, the namer moving before the drop reads it again)** A drop reads its namer again and
-/// requires it still to name the position. A committed object's fragment carries a stale mark; at
-/// the cleanup's keyed read of the root — the drop's re-read, after every class was read — the
-/// production Complete supersedes the object, which replaces the root and marks nothing. The root
-/// read again no longer names the position: no drop is sent, the mark keeps the bytes judged, the
-/// drop is **unsettled**, named, and that lap writes no marker. The generation obligation then
-/// governs: GC reclaims nothing before the grace of the drain's marks and of the marker.
-#[tokio::test]
-async fn r_a_namer_moving_before_the_drop_reads_it_again_unsettles_the_drop() {
+/// (R1, R3) A committed object at `photos/r1`, one of whose fragments carries a stale mark the
+/// cleanup judges a drop by. `moved` runs between the cleanup's reading and its drop's commit;
+/// the drop must not land over it.
+async fn r1_rig() -> (Rig, Vec<Position>) {
     let rig = Rig::new().await;
-    let object = "photos/r-moved";
-    let prior = positions(&rig.write(object, 175, 1).await);
-    rig.plant_mark(prior[0], legacy(STALE)).await;
-    let world = rig.world.clone();
-    *rig.store.at_get.lock().unwrap() = Some((
-        md::inode_key(175),
-        hook(move || async move {
-            world.supersede(1, "photos/r-moved", 175).await;
-        }),
-    ));
+    let at = positions(&rig.object("photos/r1", 160, 16_000, 1).await);
+    rig.plant_mark(at[0], legacy(STALE)).await;
+    (rig, at)
+}
 
-    rig.pass().await;
+/// **(R1)** A production inline unlink of the object lands between the cleanup's reading and its
+/// drop's commit: the drop fails, the unlink's mark survives, and the fragments go only after its
+/// grace.
+#[tokio::test]
+async fn r1_an_unlink_before_the_drop_commits_wins() {
+    let (rig, at) = r1_rig().await;
+    let unlinked_at = rig.now();
+    let meta = rig.store.inner.clone();
+    rig.store.arm(
+        When::Drop,
+        Box::new(move || {
+            Box::pin(async move {
+                let unlinked = md::unlink(&*meta, ROOT, "photos/r1", unlinked_at)
+                    .await
+                    .unwrap()
+                    .expect("the object existed");
+                assert_eq!(unlinked.outcome, CommitOutcome::Committed);
+            })
+        }),
+    );
+
+    rig.step().await.unwrap();
+    assert!(rig.store.fired(), "the unlink ran before the drop's commit");
+    r1_the_mover_won(&rig, &at, unlinked_at).await;
+}
+
+/// **(R1, R3)** A production overwrite replaces the inode the drop judged by, naming other chunks,
+/// between the cleanup's reading and its drop's commit: the drop fails, the overwrite's mark
+/// survives, and the fragment is reclaimed only after that mark's grace.
+#[tokio::test]
+async fn r1_r3_an_overwrite_before_the_drop_commits_wins() {
+    let (rig, at) = r1_rig().await;
+    let overwritten_at = rig.now();
+    let meta = rig.store.inner.clone();
+    let fleet = rig.fleet.clone();
+    rig.store.arm(
+        When::Drop,
+        Box::new(move || {
+            Box::pin(async move { overwrite_on(&meta, &fleet, 160, 16_900, overwritten_at).await })
+        }),
+    );
+
+    rig.step().await.unwrap();
+    assert!(
+        rig.store.fired(),
+        "the overwrite ran before the drop's commit"
+    );
+    r1_the_mover_won(&rig, &at, overwritten_at).await;
+}
+
+/// The mover's mark stands on every prior position, the cleanup dropped none, and full passes
+/// reclaim the prior no sooner than that mark's grace.
+async fn r1_the_mover_won(rig: &Rig, at: &[Position], moved_at: u64) {
+    let events = rig.audit.take();
+    assert!(!dropped(at[0], &events), "{events:?}");
+    for &position in at {
+        let stored = rig.mark(position).await.expect("the mover's mark");
+        let mark = decode_orphan_mark(&stored).unwrap();
+        assert_eq!(mark.orphaned_at_millis(), moved_at, "{position:?}");
+    }
+    let pass = events
+        .iter()
+        .find(|event| event.get("action").map(String::as_str) == Some("pass"))
+        .expect("the pass's own event");
+    assert_eq!(pass.get("moot").map(String::as_str), Some("1"), "{pass:?}");
+    rig.full_passes_until_gone(at, GRACE / 4, 12, moved_at + GRACE)
+        .await;
+}
+
+/// **(R1)** A production Complete supersedes the object between the cleanup's reading and its
+/// drop's commit: the drop fails, and the mark — which the Complete did not touch — is unsettled,
+/// so the lap blocks and writes no marker. The next lap judges the generation obligation's namer
+/// and certifies; the prior is reclaimed only after the drain's marks' grace.
+#[tokio::test]
+async fn r1_a_complete_before_the_drop_commits_wins() {
+    let (rig, at) = r1_rig().await;
+    let id = rig.session(1, "photos/r1").await;
+    rig.plant_parts(&id, &[(1, chunks_from(16_950, 1))]).await;
+    rig.hold_drain(true);
+    let meta = rig.store.inner.clone();
+    let session = id.clone();
+    rig.store.arm(
+        When::Drop,
+        Box::new(move || {
+            Box::pin(async move { complete_on(&meta, &session, "photos/r1", &[1], 160).await })
+        }),
+    );
+
+    assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked);
+    assert!(
+        rig.store.fired(),
+        "the Complete ran before the drop's commit"
+    );
+    let superseded_at = rig.now();
+    let events = rig.audit.take();
+    assert!(!dropped(at[0], &events), "{events:?}");
+    assert!(
+        blocked_on(&events, &mark_key(at[0])),
+        "unsettled: {events:?}"
+    );
+    assert_eq!(rig.mark(at[0]).await, Some(legacy(STALE)));
+    assert_eq!(rig.marker().await, None);
+    rig.gc_before_the_drain().await;
+    rig.assert_kept(&at);
+
+    rig.retire_records(&id).await;
+    rig.step().await.unwrap();
     let events = rig.audit.take();
     assert!(
-        rig.store.at_get.lock().unwrap().is_none(),
-        "the Complete ran before the re-read"
+        dropped(at[0], &events),
+        "under the generation obligation: {events:?}"
     );
-    assert_eq!(rig.store.drops(), (0, 0), "no drop sent");
-    assert_eq!(
-        rig.mark(prior[0]).await,
-        Some(legacy(STALE)),
-        "the bytes judged"
-    );
-    assert!(
-        names_position(&events, "orphan-identity-drop-unsettled", prior[0]),
-        "{events:?}"
-    );
-    assert_eq!(rig.marker().await, None, "no marker on that lap");
-
-    let key = rig
-        .under(b"retire:bytes:g:")
-        .await
-        .into_keys()
-        .next()
-        .unwrap();
-    drive_to_reclaim(&rig, &prior, &key, 30).await;
+    assert!(rig.marker().await.is_some());
+    rig.hold_drain(false);
+    rig.full_passes_until_gone(&at, GRACE / 4, 12, superseded_at + GRACE)
+        .await;
 }
 
-/// The (R2) fixture: a stale mark on a fragment of session 1's committed, unpublished part 1 at
-/// `photos/r2`. The marked position, and the writer that publishes the part through the
-/// production Complete and then retires its records as the records drain does (their exact
-/// deletes).
-async fn r2_fixture(rig: &Rig) -> (At, Hook) {
-    let object = "photos/r2";
-    let id = rig.session(1, object).await;
-    let chunks = chunks_from(rig.mint(1), 1);
-    rig.plant_parts(&id, &[(1, chunks.clone())]).await;
-    let at = positions(&chunks)[0];
-    rig.plant_mark(at, legacy(STALE)).await;
-    let world = rig.world.clone();
-    let publish = hook(move || async move {
-        world.complete(&id, object, &[1], 180).await;
-        world
-            .remove(vec![part_key(&id, part(1)), psum_key(&id, part(1))])
-            .await;
-    });
-    (at, publish)
-}
-
-/// After an (R2) run: the stale mark ended **dropped** (seen as committed) or the lap reported
-/// **blocked** (seen as staged) — `expect` names which — and passes until the marker never write
-/// it while the mark stands. Then, when `gc`, a production Complete supersedes the object and GC
-/// passes before the drain, past every stamp's grace, reclaim nothing.
-async fn r2_settle(rig: &Rig, at: At, events: &[Event], expect: &str, run: &str, gc: bool) {
-    match expect {
-        "dropped" => assert_eq!(
-            dropped_by(events, at),
-            Some("inode:180".to_owned()),
-            "{run}"
-        ),
-        _ => {
-            let record = name(&part_key(&upload(1), part(1)));
-            assert_eq!(blocked_by(events, at), Some(record), "{run}");
-            assert_eq!(dropped_by(events, at), None, "{run}");
-        }
-    }
-    for _ in 0..6 {
-        if let Some((_, certified)) = rig.marker().await {
-            assert_eq!(
-                rig.mark(at).await,
-                None,
-                "{run}: a marker over the stale mark"
-            );
-            if gc {
-                rig.supersede(2, "photos/r2", 180).await;
-                rig.clock.set(certified + 10 * GRACE);
-                rig.gc_only(3).await;
-                assert!(rig.fleet.holds(at), "{run}: reclaimed before the drain");
-            }
-            return;
-        }
-        rig.pass().await;
-    }
-    panic!("{run}: no marker");
-}
-
-/// **(R2)** A leave verdict never rests on a torn reading, within a pass. Once the cleanup has
-/// read the window's marks, the wrapper runs — at its first scan of each reference class's key
-/// prefix in turn, one run per prefix (`mpu:`, `sidx:`, `part:`, `inode:`, `retire:bytes:`) — the
-/// production Complete publishing the part and the records drain's deletes of its `part:`/`psum:`
-/// keys, then lets the scan proceed. Before the staged class has read the part, the stale mark
-/// ends **dropped**; after, the lap reports **blocked**. The marker is never written with the mark
-/// in place; then a Complete supersede and GC passes before the drain reclaim nothing.
-#[tokio::test]
-async fn r2_a_reference_moving_during_a_pass_never_yields_a_marker_over_a_stale_mark() {
-    for (class, expect) in [
-        (&b"mpu:"[..], "dropped"),
-        (b"sidx:", "dropped"),
-        (b"part:", "dropped"),
-        (b"inode:", "blocked"),
-        (b"retire:bytes:", "blocked"),
-    ] {
-        let run = name(class);
-        let rig = Rig::new().await;
-        let (at, publish) = r2_fixture(&rig).await;
-        *rig.store.at_scan.lock().unwrap() = Some((class.to_vec(), publish));
-        rig.pass().await;
-        assert!(
-            rig.store.at_scan.lock().unwrap().is_none(),
-            "{run}: the writer ran"
-        );
-        let events = rig.audit.take();
-        r2_settle(&rig, at, &events, expect, &run, true).await;
-    }
-}
-
-/// The class a read of the cleanup's belongs to, in its order, or the window or a judgment.
-fn phase_of(read: &Read) -> &'static str {
-    match read {
-        Read::Page { prefix, .. } if prefix.as_slice() == b"orphan:" => "window",
-        Read::Page { prefix, .. } if prefix.starts_with(b"mpu:") => "staged",
-        Read::Page { prefix, .. } if prefix.starts_with(b"sidx:") => "staged",
-        Read::Page { prefix, .. } if prefix.starts_with(b"part:") => "staged",
-        Read::Page { prefix, .. } if prefix.as_slice() == b"inode:" => "committed",
-        Read::Page { prefix, .. } if prefix.as_slice() == b"retire:bytes:" => "pending",
-        Read::Page { .. } => "segments",
-        Read::Get(key) if key.starts_with(b"orphan:") => "judge",
-        Read::Get(_) => "keyed",
-    }
-}
-
-/// The fixed reads every pass of the cleanup begins with — the fence, the marker, the lap, the
-/// position — when the position is the head or a canonical mark key.
-const FIXED: usize = 4;
-
-/// One capped (R2) run's rig: the backend's page cap is one record, the drain held off, the fixture
-/// planted, and `fillers` records that size the pass boundary: malformed ledger keys ahead of the
-/// fixture's mark, each a window of its own that judges nothing (before the staged class); parts
-/// of a second, open session (between staged and committed); roots (between committed and
-/// pending); `{chunks}` obligations (between pending and the judgments).
-async fn r2_capped(boundary: usize, fillers: u64) -> (Rig, At, Hook) {
-    let rig = Rig::capped(1).await;
-    rig.store.hold_drain.store(true, Ordering::SeqCst);
-    let (at, publish) = r2_fixture(&rig).await;
-    match boundary {
-        0 => {
-            // `orphan:0:0…` sorts before the fixture's `orphan:0:1…`.
-            let malformed = (0..fillers)
-                .map(|n| (format!("orphan:0:0m{n:04}").into_bytes(), legacy(STALE)))
-                .collect();
-            rig.plant(malformed).await;
-        }
-        1 => {
-            let id = rig.session(2, "photos/r2-filler").await;
-            let parts: Vec<(u32, Vec<ChunkRef>)> = (1..=fillers as u32)
-                .map(|n| (n, chunks_from(rig.mint(1), 1)))
-                .collect();
-            rig.plant_parts(&id, &parts).await;
-        }
-        2 => {
-            let mut puts = Vec::new();
-            for n in 0..fillers {
-                let record = InodeRecord {
-                    size: CHUNK_LEN,
-                    chunk_map: chunks_from(rig.mint(1), 1).into(),
-                    state: InodeState::Committed,
-                    version: 1,
-                    ..Default::default()
-                };
-                puts.push((md::inode_key(10_000 + n), md::encode(&record)));
-            }
-            rig.plant(puts).await;
-        }
-        _ => {
-            let mut puts = Vec::new();
-            for n in 0..fillers {
-                let (key, value, _) = chunks_obligation(1_000 + n, &chunks_from(rig.mint(1), 1));
-                puts.push((key, value));
-            }
-            rig.plant(puts).await;
-        }
-    }
-    (rig, at, publish)
-}
-
-/// The reads of the pass's budget that come before the boundary's first read: the fixture's
-/// window for boundary 0 (the read before its staged class), the committed class for 1, the
-/// pending class for 2, a judgment for 3.
-fn reads_before(reads: &[Read], boundary: usize) -> usize {
-    let budget = &reads[FIXED..];
-    let first = match boundary {
-        0 => budget
-            .iter()
-            .position(|r| phase_of(r) == "staged")
-            .map(|i| i - 1),
-        1 => budget.iter().position(|r| phase_of(r) == "committed"),
-        2 => budget.iter().position(|r| phase_of(r) == "pending"),
-        _ => budget.iter().position(|r| phase_of(r) == "judge"),
+/// (R2) One run: a stale legacy mark on a fragment of an unpublished part of session 1; before
+/// the cleanup's `nth` page under `prefix`, the production Complete publishes the part and the
+/// records drain's exact deletes retire its `part:`/`psum:` records. The mark ends dropped (seen
+/// as committed) or the lap blocks (seen as staged) — never a marker with the mark in place. Then a
+/// production Complete supersedes the object, and GC before the drain reclaims nothing — on the
+/// uncapped backend only: GC reads `inode:` with one whole-prefix scan, which fails past the scan
+/// cap on this base (`gc.rs`, `referenced_fragments`). Whether the mark was dropped.
+async fn r2_run(prefix: &[u8], nth: usize, cap: Option<usize>) -> bool {
+    let rig = match cap {
+        Some(cap) => Rig::capped(cap).await,
+        None => Rig::new().await,
     };
-    first.expect("the boundary's first read")
+    let id = rig.session(1, "photos/r2").await;
+    let marked = chunks_from(17_000, 1);
+    rig.plant_parts(&id, &[(1, marked.clone())]).await;
+    let other = rig.session(2, "photos/r2-other").await;
+    rig.plant_parts(
+        &other,
+        &[
+            (1, chunks_from(17_100, 1)),
+            (2, chunks_from(17_101, 1)),
+            (3, chunks_from(17_102, 1)),
+        ],
+    )
+    .await;
+    rig.session(3, "photos/r2-third").await;
+    for (i, object) in ["photos/r2-a", "photos/r2-b", "photos/r2-c"]
+        .into_iter()
+        .enumerate()
+    {
+        rig.object(object, 171 + i as InodeId, 17_200 + 10 * i as ChunkId, 1)
+            .await;
+    }
+    for n in 20..23 {
+        let chunks = chunks_from(17_300 + ChunkId::from(n), 1);
+        rig.fleet.store_all(&chunks);
+        let (key, value, _) = chunks_obligation(n, &chunks);
+        rig.store.plant(vec![(key, value)]).await;
+    }
+    rig.hold_drain(true);
+    let at = positions(&marked)[0];
+    rig.plant_mark(at, legacy(STALE)).await;
+    let meta = rig.store.inner.clone();
+    let session = id.clone();
+    rig.store.arm(
+        When::Page {
+            prefix: prefix.to_vec(),
+            nth,
+        },
+        Box::new(move || {
+            Box::pin(async move {
+                complete_on(&meta, &session, "photos/r2", &[1], 170).await;
+                retire_records_on(&meta, &session).await;
+            })
+        }),
+    );
+
+    let outcome = rig.step().await.unwrap();
+    let label = format!("{} page {nth}, cap {cap:?}", name(prefix));
+    assert!(rig.store.fired(), "{label}: the interleaving ran");
+    let events = rig.audit.take();
+    let was_dropped = dropped(at, &events);
+    let mark = rig.mark(at).await;
+    if was_dropped {
+        assert_eq!(mark, None, "{label}");
+    } else {
+        assert_eq!(
+            outcome,
+            Reconciled::Blocked,
+            "{label}: seen as staged: {events:?}"
+        );
+        assert!(
+            blocked_on(&events, &part_key(&id, part(1))),
+            "{label}: {events:?}"
+        );
+        assert_eq!(mark, Some(legacy(STALE)), "{label}");
+    }
+    assert!(
+        rig.marker().await.is_none() || mark.is_none(),
+        "{label}: a marker with the mark in place: {events:?}"
+    );
+
+    if cap.is_none() {
+        rig.clock.advance(GRACE);
+        rig.supersede(9, "photos/r2", 170, 17_900).await;
+        rig.gc_before_the_drain().await;
+        rig.assert_kept(&positions(&marked));
+    }
+    was_dropped
 }
 
-/// **(R2, between passes)** The same race with the backend's page cap at one record, so each
-/// class's reading spans as many passes as it has records: fillers size the first pass so its
-/// budget runs out exactly at a class boundary of the fixture's window — before the staged class
-/// (behind windows of malformed ledger keys, which judge nothing), between staged and committed, between committed and pending,
-/// and between pending and the judgments — each checked from the reads the next pass begins
-/// with. Between those two passes the production Complete publishes the part and its records are
-/// retired. The resumed reading keeps the order: before the staged class, the mark ends
-/// **dropped**; at every later boundary, **blocked**; no marker is written over it.
+/// **(R2)** A leave verdict never rests on a torn reading: the publish lands at the first page read
+/// of each class's prefix in turn — the session listing, the `sidx:` and `part:` ranges, `inode:`,
+/// `retire:bytes:` — and every run ends dropped or blocked. Both endings occur.
 #[tokio::test]
-async fn r2_between_passes_the_resumed_reading_keeps_source_before_destination() {
-    const BUDGET: usize = STATED_READS_PER_PASS - FIXED - 1;
-    for (boundary, expect, starts) in [
-        (0, "dropped", "staged"),
-        (1, "blocked", "committed"),
-        (2, "blocked", "pending"),
-        (3, "blocked", "judge"),
+async fn r2_a_publish_during_the_reading_is_seen_by_one_class_or_the_next() {
+    let mut endings = BTreeSet::new();
+    for prefix in [
+        &b"mpu:"[..],
+        b"sidx:",
+        b"part:",
+        b"inode:",
+        b"retire:bytes:",
     ] {
-        // A probe with one filler counts the reads before the boundary; each filler is one read.
-        let (probe, _, _) = r2_capped(boundary, 1).await;
-        probe.pass().await;
-        let before = reads_before(&probe.store.reads(), boundary);
-        let target = if boundary == 0 { BUDGET - 1 } else { BUDGET };
-        let fillers = 1 + (target - before) as u64;
+        endings.insert(r2_run(prefix, 1, None).await);
+    }
+    assert_eq!(endings.len(), 2, "both a drop and a block occurred");
+}
 
-        let (rig, at, publish) = r2_capped(boundary, fillers).await;
-        rig.pass().await;
-        let first = rig.audit.take();
-        assert_eq!(rig.marker().await, None);
-        let position = rig.value(POSITION_KEY).await.unwrap();
-        publish().await;
-        rig.pass().await;
-        let reads = rig.store.reads();
-        // A position that is not a canonical mark key costs one more fixed read: is it still in
-        // the ledger.
-        let fixed = match &reads[FIXED] {
-            Read::Get(key) if !position.is_empty() && key.as_slice() == position.as_ref() => {
-                FIXED + 1
-            }
-            _ => FIXED,
-        };
-        let resumed = &reads[fixed];
-        assert_eq!(
-            phase_of(resumed),
-            starts,
-            "boundary {boundary}: {resumed:?}"
-        );
-        if let Read::Page { after, .. } = resumed {
-            assert_eq!(
-                *after, None,
-                "boundary {boundary}: the class begins in the next pass"
-            );
-        }
-        let mut events = first;
-        events.extend(rig.audit.take());
-        let run = format!("boundary {boundary}");
-        r2_settle(&rig, at, &events, expect, &run, false).await;
+/// **(R2)** The same at a page boundary **inside** each class, the backend's pages two rows long.
+#[tokio::test]
+async fn r2_a_publish_at_a_page_boundary_inside_a_class() {
+    for prefix in [
+        &b"mpu:"[..],
+        b"sidx:",
+        b"part:",
+        b"inode:",
+        b"retire:bytes:",
+    ] {
+        r2_run(prefix, 2, Some(2)).await;
     }
 }
 
 // ─────────────────────────────── (K) completion ───────────────────────────────
 
-/// **(K1)** A lap meets one record it cannot read — an inode, a `seg:` record of a committed
-/// segmented root, a `part:` record, an `sidx:` entry, a `retire:bytes:` obligation, one fixture
-/// each, beside one stale mark no record names. Every lap reaches the end and writes **no**
-/// marker; the pass answers `Blocked`, the record named on the audit seam. After repair a later
-/// lap completes.
-#[tokio::test]
-async fn k1_an_unreadable_record_keeps_the_marker_unwritten_until_repaired() {
-    for case in ["inode", "seg", "part", "sidx", "obligation"] {
-        let rig = Rig::new().await;
-        unnamed_marks(&rig, 1, |_| legacy(STALE)).await;
-        let (record, repaired): (Vec<u8>, Option<Bytes>) = match case {
-            "inode" => (md::inode_key(777), None),
-            "seg" => {
-                let (_, group) = rig.segmented(1, "photos/k1", 190).await;
-                retire_part_records(&rig, &upload(1), &[1, 2]).await;
-                let (key, value) = rig
-                    .under(&md::seg_range_prefix(&group))
-                    .await
-                    .into_iter()
-                    .next()
-                    .unwrap();
-                (key, Some(value))
-            }
-            "part" => {
-                let id = rig.session(2, "photos/k1").await;
-                (part_key(&id, part(1)), None)
-            }
-            "sidx" => {
-                let id = rig.session(3, "photos/k1").await;
-                let mut key = mp::sidx_range(&id);
-                key.extend_from_slice(b"not-a-chunk");
-                (key, None)
-            }
-            _ => (b"retire:bytes:g:5:1".to_vec(), None),
-        };
-        rig.plant(vec![(record.clone(), Bytes::from_static(b"not a record"))])
-            .await;
-
-        for _ in 0..2 {
-            assert_eq!(rig.pass().await, Reconciled::Blocked, "{case}");
-        }
-        let events = rig.audit.take();
-        assert_eq!(rig.marker().await, None, "{case}");
-        let unreadable = cleanup(&events, "orphan-identity-unreadable-record");
-        assert!(
-            unreadable
-                .iter()
-                .any(|f| f.get("record") == Some(&name(&record))),
-            "{case}: {unreadable:?}"
-        );
-        let ended = cleanup(&events, "orphan-identity-lap-ended");
-        assert!(
-            !ended.is_empty() && ended.iter().all(|f| f["certified"] == "false"),
-            "{case}"
-        );
-
-        match repaired {
-            Some(value) => rig.plant(vec![(record, value)]).await,
-            None => rig.remove(vec![record]).await,
-        }
-        rig.until_marker(3, 0).await;
-    }
-}
-
-/// **(K1, a gap in a committed segmented root's segments)** A segmented root names its segments
-/// `0..count`; with its first `seg:` record gone, the range holds the rest, every one readable.
-/// That is a root the lap could not read whole: it answers `Blocked`, names the first segment out
-/// of place, and writes no marker; once the segment is back, a later lap completes.
-#[tokio::test]
-async fn k1_a_gap_in_a_segmented_roots_segments_keeps_the_marker_unwritten() {
-    let rig = Rig::new().await;
-    unnamed_marks(&rig, 1, |_| legacy(STALE)).await;
-    let (_, group) = rig.segmented(1, "photos/k1-gap", 195).await;
-    retire_part_records(&rig, &upload(1), &[1, 2]).await;
-    let segments = rig.under(&md::seg_range_prefix(&group)).await;
-    assert!(segments.len() >= 2, "a root of {} segments", segments.len());
-    let mut keys = segments.keys();
-    let first = keys.next().unwrap().clone();
-    let second = keys.next().unwrap().clone();
-    let value = segments[&first].clone();
-    rig.remove(vec![first.clone()]).await;
-
-    for _ in 0..2 {
-        assert_eq!(rig.pass().await, Reconciled::Blocked);
-    }
+/// (K1) One step over a store holding one unreadable `record`: the lap reaches the end of the
+/// ledger, reports blocked naming the record, drops nothing, and writes no marker.
+async fn k1_blocked_on(rig: &Rig, record: &[u8]) {
+    assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked);
     let events = rig.audit.take();
-    assert_eq!(rig.marker().await, None);
-    let unreadable = cleanup(&events, "orphan-identity-unreadable-record");
     assert!(
-        unreadable
+        !named(&events, "unreadable-record", record).is_empty(),
+        "{}: {events:?}",
+        name(record)
+    );
+    assert!(
+        !events
             .iter()
-            .any(|f| f.get("record") == Some(&name(&second))),
-        "{unreadable:?}"
+            .any(|e| e.get("action").map(String::as_str) == Some("drop-mark")),
+        "a reading that met an unreadable record drops nothing: {events:?}"
     );
-
-    rig.plant(vec![(first, value)]).await;
-    rig.until_marker(3, 0).await;
-}
-
-/// **(K1, an obligation owing an unlisted session's staged records)** A session-scoped obligation
-/// names positions only through its session's staged records, which the staged class finds
-/// through the session's listing. One owing only the residue (`{session}`), and one owing only
-/// parts (`{parts}`), each with no session record listing what they owe: the lap cannot read what
-/// they name, so it answers `Blocked`, names the obligation, and writes no marker; once the
-/// obligation is gone, a later lap completes.
-#[tokio::test]
-async fn k1_an_obligation_owing_an_unlisted_sessions_records_keeps_the_marker_unwritten() {
-    for payload in [r#"{"session":true}"#, r#"{"parts":[[1,1]]}"#] {
-        let rig = Rig::new().await;
-        rig.store.hold_drain.store(true, Ordering::SeqCst);
-        unnamed_marks(&rig, 1, |_| legacy(STALE)).await;
-        let key = retire_key(
-            RetireMode::Bytes,
-            &RetireToken::Session {
-                upload_id: upload(5),
-                epoch: 1,
-                part: None,
-            },
-        );
-        let (_, _, decoded) =
-            decode_retire_obligation(&key, payload.as_bytes()).expect("a payload a writer spells");
-        assert_eq!(md::encode(&decoded), payload.as_bytes(), "canonical");
-        rig.plant(vec![(key.clone(), Bytes::from(payload))]).await;
-        assert_eq!(rig.value(&mp::mpu_key(&upload(5))).await, None, "unlisted");
-
-        for _ in 0..2 {
-            assert_eq!(rig.pass().await, Reconciled::Blocked, "{payload}");
-        }
-        let events = rig.audit.take();
-        assert_eq!(rig.marker().await, None, "{payload}");
-        assert!(
-            cleanup(&events, "orphan-identity-unreadable-record")
-                .iter()
-                .any(|f| f.get("record") == Some(&name(&key))),
-            "{payload}: {events:?}"
-        );
-
-        rig.remove(vec![key]).await;
-        rig.until_marker(3, 0).await;
-    }
-}
-
-/// **(K1, an unreadable fence record)** No marker is valid against a restore-fence generation
-/// nobody can read. A marker is certified over an unlinked object; the fence record is then
-/// overwritten with bytes that do not decode and the clock moves past every grace. GC holds every
-/// marked fragment and names the gate closed `fence-generation-unreadable`; the cleanup's pass
-/// answers `Blocked`, names the fault, and writes nothing. Once the record is repaired the marker
-/// is valid again and GC reclaims.
-#[tokio::test]
-async fn k1_an_unreadable_fence_record_holds_every_marked_fragment_until_repaired() {
-    let rig = Rig::new().await;
-    let unlinked = positions(&rig.write("photos/k1-fence", 197, 1).await);
-    rig.unlink("photos/k1-fence").await;
-    rig.until_marker(2, 0).await;
-    let marker = rig.value(MARKER_KEY).await.unwrap();
-    rig.plant(vec![(
-        FENCE_KEY.to_vec(),
-        Bytes::from_static(b"not a generation"),
-    )])
-    .await;
-    rig.clock.advance(3 * GRACE);
-
-    rig.gc_only(2).await;
-    rig.assert_kept(&unlinked);
-    let events = rig.audit.take();
-    assert!(
-        events.iter().any(|(target, f)| target == GC_AUDIT
-            && f.get("reason").map(String::as_str) == Some("fence-generation-unreadable")),
-        "{events:?}"
-    );
-
-    assert_eq!(rig.pass().await, Reconciled::Blocked);
-    let events = rig.audit.take();
+    let pass = events
+        .iter()
+        .find(|event| event.get("action").map(String::as_str) == Some("pass"))
+        .expect("the pass's own event");
     assert_eq!(
-        cleanup(&events, "orphan-identity-fence-unreadable").len(),
-        1,
-        "{events:?}"
+        pass.get("at_end").map(String::as_str),
+        Some("true"),
+        "{pass:?}"
     );
-    assert_eq!(rig.value(MARKER_KEY).await, Some(marker), "untouched");
-    assert_eq!(rig.value(LAP_KEY).await, None, "no lap begun");
-
-    rig.remove(vec![FENCE_KEY.to_vec()]).await;
-    rig.gc_only(2).await;
-    rig.assert_gone(&unlinked);
-}
-
-/// **(K2)** A lap interrupted mid-way writes no marker. Four hundred stale marks no record names
-/// span more than one pass: the first stores the lap and its position and no marker; a store
-/// fault at the second pass's hundredth read fails that pass, which writes nothing; the passes
-/// after resume where the lap was stored and the last of them writes the marker.
-#[tokio::test]
-async fn k2_an_interrupted_lap_writes_no_marker() {
-    let rig = Rig::new().await;
-    unnamed_marks(&rig, 400, |_| legacy(STALE)).await;
-    rig.pass().await;
     assert_eq!(rig.marker().await, None);
-    let lap = rig.value(LAP_KEY).await.expect("a lap under way");
-    let position = rig.value(POSITION_KEY).await.expect("its position");
+}
 
-    *rig.store.fail_at.lock().unwrap() = Some(100);
-    assert!(rig.step().await.is_err(), "the fault fails the pass");
-    *rig.store.fail_at.lock().unwrap() = None;
-    assert_eq!(rig.marker().await, None);
-    assert_eq!(
-        rig.value(LAP_KEY).await,
-        Some(lap),
-        "nothing of the lap written"
-    );
-    assert_eq!(rig.value(POSITION_KEY).await, Some(position));
+/// A committed object carrying a stale mark the cleanup would drop, beside the unreadable record.
+async fn k1_with_a_droppable_mark(rig: &Rig) -> Position {
+    let at = positions(&rig.object("photos/k1-beside", 299, 29_900, 1).await)[0];
+    rig.plant_mark(at, legacy(STALE)).await;
+    at
+}
 
-    let (passes, _) = rig.until_marker(4, 0).await;
-    assert!(passes >= 1);
+/// **(K1)** An inode that does not decode.
+#[tokio::test]
+async fn k1_an_undecodable_inode_blocks_until_repaired() {
+    let rig = Rig::new().await;
+    let beside = k1_with_a_droppable_mark(&rig).await;
+    let key = md::inode_key(200);
+    rig.store
+        .plant(vec![(key.clone(), Bytes::from_static(b"not an inode"))])
+        .await;
+    k1_blocked_on(&rig, &key).await;
+    assert_eq!(rig.mark(beside).await, Some(legacy(STALE)));
+    rig.store.remove(vec![key]).await;
+    rig.certify(2).await;
     assert_eq!(
-        rig.value(LAP_KEY).await,
+        rig.mark(beside).await,
         None,
-        "deleted with the certification"
+        "dropped once the reading is whole"
     );
-    assert_eq!(rig.value(POSITION_KEY).await, None);
 }
 
-/// A lap record spelled byte for byte as the cleanup's codec spells one (`Lap::encode` in
-/// `crates/custodian/src/orphan_identity.rs`): restore-fence generation 0, untainted, one window
-/// holding `marks` — each with no evidence gathered — through the last of them and reaching the
-/// ledger's end, its reading at `phase` (the codec's spelling of a phase). Built from its bytes, so
-/// this file compiles against the base.
-fn lap_record(marks: &[(Vec<u8>, Bytes)], phase: &[u8]) -> Bytes {
-    let mut out = b"oil\x01".to_vec();
-    out.extend_from_slice(&0_u64.to_be_bytes());
-    out.push(0); // untainted
-    out.push(1); // a window under way
-    let through = &marks.last().expect("a mark").0;
-    out.push(1);
-    out.extend_from_slice(&(through.len() as u32).to_be_bytes());
-    out.extend_from_slice(through);
-    out.push(1); // the window reaches the ledger's end
-    out.extend_from_slice(&(marks.len() as u32).to_be_bytes());
-    for (key, mark) in marks {
-        for bytes in [key.as_slice(), mark.as_ref()] {
-            out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-            out.extend_from_slice(bytes);
-        }
-        // No staged, whole-chunk or own staged namer, no committed namer, no own flag, no other.
-        out.extend_from_slice(&[0; 6]);
-    }
-    out.extend_from_slice(phase);
-    Bytes::from(out)
+/// The segmented object `photos/k1s` under inode 201, and its group's `seg:` key `index`.
+async fn k1_segmented(rig: &Rig) -> (Vec<ChunkRef>, SegmentGroup) {
+    rig.publish_segmented(1, "photos/k1s", 201, 20_100).await
 }
 
-/// **(K2, a damaged lap record)** A stored lap is resumed only when it is a window a pass could
-/// have stored; any other restarts the lap from the head, named, through the production resume
-/// path. A committed object's fragment carries a stale mark, and the lap record holds a window of
-/// that one mark. Stored as a pass stores it, the lap resumes (no restart) and the mark is dropped
-/// under its root. Damaged — a judgment cursor at the window's end or past it, which would certify
-/// a mark never judged; an owned-entry range under no session, or under a session key that does
-/// not parse — the pass neither fails nor panics, names the restart, and judges the mark afresh:
-/// no marker is ever written over it. A Complete supersede and GC passes before the drain then
-/// reclaim nothing.
+/// **(K1)** A `seg:` record that does not decode: the root it belongs to is named.
 #[tokio::test]
-async fn k2_a_damaged_lap_record_restarts_the_lap_and_never_certifies_past_its_marks() {
-    let judge = |next: u32| [&[3_u8][..], &next.to_be_bytes()].concat();
-    let mut unparsable = vec![0_u8, 1];
-    unparsable.extend_from_slice(&(b"mpu:zz".len() as u32).to_be_bytes());
-    unparsable.extend_from_slice(b"mpu:zz");
-    unparsable.extend_from_slice(&[0, 0]);
-    let cases: [(&str, Vec<u8>, bool); 5] = [
-        ("the window as a pass stores it", vec![0, 0, 2], false),
-        ("a judgment cursor at the window's end", judge(1), true),
-        ("a judgment cursor past it", judge(2), true),
-        (
-            "an owned-entry range under no session",
-            vec![0, 0, 0, 0],
-            true,
-        ),
-        (
-            "a range under a session key that does not parse",
-            unparsable,
-            true,
-        ),
-    ];
-    for (case, phase, damaged) in cases {
-        let rig = Rig::new().await;
-        let object = "photos/k2-damaged";
-        let prior = positions(&rig.write(object, 250, 1).await);
-        rig.plant_mark(prior[0], legacy(STALE)).await;
-        let window = [(key_of(prior[0]), legacy(STALE))];
-        rig.plant(vec![
-            (LAP_KEY.to_vec(), lap_record(&window, &phase)),
-            (POSITION_KEY.to_vec(), Bytes::new()),
+async fn k1_an_undecodable_segment_record_blocks_until_repaired() {
+    let rig = Rig::new().await;
+    k1_with_a_droppable_mark(&rig).await;
+    let (_, group) = k1_segmented(&rig).await;
+    let seg = seg_key(&group, 1).unwrap();
+    let kept = rig.store.value(&seg).await.unwrap();
+    rig.store
+        .plant(vec![(seg.clone(), Bytes::from_static(b"not a segment"))])
+        .await;
+    k1_blocked_on(&rig, &md::inode_key(201)).await;
+    rig.store.plant(vec![(seg, kept)]).await;
+    rig.certify(2).await;
+}
+
+/// **(K1)** A segmented map whose `seg:` records all decode but whose extents disagree with the
+/// root's table (the resolver's `SegmentBoundsMismatch`): blocked naming the root. After the map
+/// is repaired the lap drops the stale mark on it and certifies; a production Complete then
+/// supersedes the object, and GC before the drain reclaims nothing.
+#[tokio::test]
+async fn k1_a_segment_extents_mismatch_blocks_until_repaired() {
+    let rig = Rig::new().await;
+    let (chunks, group) = k1_segmented(&rig).await;
+    let at = positions(&chunks);
+    rig.plant_mark(at[7], legacy(STALE)).await;
+    let (zero, one) = (seg_key(&group, 0).unwrap(), seg_key(&group, 1).unwrap());
+    let (first, second) = (
+        rig.store.value(&zero).await.unwrap(),
+        rig.store.value(&one).await.unwrap(),
+    );
+    assert!(
+        md::decode::<SegmentRecord>(&second).is_ok(),
+        "each record decodes"
+    );
+    rig.store
+        .plant(vec![
+            (zero.clone(), second.clone()),
+            (one.clone(), first.clone()),
         ])
         .await;
+    k1_blocked_on(&rig, &md::inode_key(201)).await;
+    assert_eq!(rig.mark(at[7]).await, Some(legacy(STALE)));
 
-        let outcome = rig.step().await;
-        assert!(outcome.is_ok(), "{case}: the pass failed: {outcome:?}");
-        let events = rig.audit.take();
-        let restarted = cleanup(&events, "orphan-identity-restarted")
-            .iter()
-            .any(|f| f["reason"] == "unreadable-lap-record");
-        assert_eq!(restarted, damaged, "{case}: {events:?}");
-        for _ in 0..3 {
-            if rig.marker().await.is_some() {
-                break;
-            }
-            rig.pass().await;
-        }
-        assert!(rig.marker().await.is_some(), "{case}: the lap completed");
-        assert_eq!(
-            rig.mark(prior[0]).await,
-            None,
-            "{case}: judged and dropped before the marker"
-        );
-        rig.supersede(1, object, 250).await;
-        rig.clock.advance(10 * GRACE);
-        rig.gc_only(3).await;
-        rig.assert_kept(&prior);
-    }
+    rig.store.plant(vec![(zero, first), (one, second)]).await;
+    rig.certify(2).await;
+    assert_eq!(rig.mark(at[7]).await, None);
+    rig.clock.advance(GRACE);
+    rig.supersede(2, "photos/k1s", 201, 20_900).await;
+    rig.gc_before_the_drain().await;
+    rig.assert_kept(&at);
 }
 
-/// **(K2, a pass whose lap moved under it)** A lap's records are written only over the records
-/// the pass began from. Eight hundred unnamed stale marks span several passes; as one pass is
-/// about to store its lap, another custodian's passes — a deposed leader's still in flight — run
-/// the lap to its end and certify. The first pass's write loses and writes **nothing**: the marker
-/// stands, and no lap or position is left behind it.
+/// **(K1)** A segmented map with a `seg:` index gap (the resolver's `SegmentAbsent`).
 #[tokio::test]
-async fn k2_a_pass_whose_lap_moved_under_it_writes_nothing() {
+async fn k1_a_segment_gap_blocks_until_repaired() {
     let rig = Rig::new().await;
-    unnamed_marks(&rig, 800, |_| legacy(STALE)).await;
-    rig.pass().await;
-    assert!(rig.value(LAP_KEY).await.is_some(), "a lap under way");
-    let world = rig.world.clone();
-    *rig.store.before_lap_write.lock().unwrap() = Some((
-        false,
-        hook(move || async move {
-            for _ in 0..8 {
-                world.pass_outside().await;
-                if world.value(MARKER_KEY).await.is_some() {
-                    return;
-                }
-            }
-            panic!("the other custodian's passes never certified");
-        }),
-    ));
-
-    rig.pass().await;
-    assert!(
-        rig.store.before_lap_write.lock().unwrap().is_none(),
-        "the other custodian's passes ran before the lap's write"
-    );
-    assert!(rig.value(MARKER_KEY).await.is_some(), "their marker");
-    assert_eq!(rig.value(LAP_KEY).await, None, "no lap behind the marker");
-    assert_eq!(rig.value(POSITION_KEY).await, None, "no position either");
+    k1_with_a_droppable_mark(&rig).await;
+    let (_, group) = k1_segmented(&rig).await;
+    let seg = seg_key(&group, 1).unwrap();
+    let kept = rig.store.value(&seg).await.unwrap();
+    rig.store.remove(vec![seg.clone()]).await;
+    k1_blocked_on(&rig, &md::inode_key(201)).await;
+    rig.store.plant(vec![(seg, kept)]).await;
+    rig.certify(2).await;
 }
 
-/// **(K3)** With a steady stream of inline unreferences under way — before every pass one object
-/// overwritten and another unlinked, the gate closed — the marker is still written within four
-/// passes. Thirty committed objects start with every fragment stale-marked.
+/// **(K1)** A `part:` record that does not decode.
 #[tokio::test]
-async fn k3_a_steady_stream_of_unreferences_does_not_starve_the_marker() {
-    const STATED_PASSES: usize = 4;
+async fn k1_an_undecodable_part_record_blocks_until_repaired() {
     let rig = Rig::new().await;
-    let mut puts = Vec::new();
-    for i in 0..30 {
-        let chunks = rig.write(&format!("photos/k3-{i:02}"), 300 + i, 1).await;
-        for at in positions(&chunks) {
-            puts.push((key_of(at), legacy(STALE)));
-        }
-    }
-    rig.plant(puts).await;
-    for pass in 0..STATED_PASSES as u64 {
-        rig.clock.advance(TICK);
-        rig.overwrite(300 + pass).await;
-        rig.unlink(&format!("photos/k3-{:02}", 29 - pass)).await;
-        rig.pass().await;
-        if rig.marker().await.is_some() {
-            return;
-        }
-    }
-    panic!("no marker within {STATED_PASSES} passes under a steady stream of unreferences");
+    k1_with_a_droppable_mark(&rig).await;
+    let id = rig.session(1, "photos/k1p").await;
+    let key = part_key(&id, part(1));
+    rig.store
+        .plant(vec![(key.clone(), Bytes::from_static(b"not a part"))])
+        .await;
+    k1_blocked_on(&rig, &key).await;
+    rig.plant_parts(&id, &[(1, chunks_from(20_200, 1))]).await;
+    rig.certify(2).await;
 }
 
-// ─────────────────────────────── (W) the walk's position ───────────────────────────────
-
-/// **(W1)** A stored position that is not a key the walk could have ended a window on restarts the
-/// lap — named — and never lets it write the marker. Page cap one record; three hundred malformed
-/// ledger keys ahead of a stale mark on a committed object's fragment, so the first pass ends with
-/// the walk between windows, its position a malformed key still in the ledger. That position is
-/// then overwritten with `{"after":"ff"}`, `orphan:~`, `orphan:\xff`, a truncated key, one
-/// longer than any backend accepts and a key the store holds outside the ledger: the next pass
-/// names the position unusable (once, with its length), restarts from the head and writes no
-/// marker. Passes after it judge the stale mark (dropped) before any marker; then a Complete
-/// supersede and GC passes before the drain reclaim nothing.
+/// **(K1)** An `sidx:` entry whose key names no chunk: its positions are unknown.
 #[tokio::test]
-async fn w1_an_unusable_position_restarts_the_lap_and_never_writes_the_marker() {
-    let mut over_long = b"orphan:".to_vec();
-    over_long.resize(STATED_LEDGER_KEY_MAX + 1, b'z');
-    let cases: [Vec<u8>; 6] = [
-        br#"{"after":"ff"}"#.to_vec(),
-        b"orphan:~".to_vec(),
-        b"orphan:\xff".to_vec(),
-        b"orphan:1:m02".to_vec(),
-        over_long,
-        // A key the store holds, outside the ledger: the lap record's own.
-        LAP_KEY.to_vec(),
-    ];
-    for bad in cases {
-        let run = name(&bad[..bad.len().min(24)]);
-        let rig = Rig::capped(1).await;
-        let object = "photos/w1";
-        let prior = positions(&rig.write(object, 230, 1).await);
-        let stale = *prior.iter().find(|at| at.0 == 2).unwrap();
-        rig.plant_mark(stale, legacy(STALE)).await;
-        let malformed = (0..300)
-            .map(|n| (format!("orphan:1:m{n:04}").into_bytes(), legacy(STALE)))
-            .collect();
-        rig.plant(malformed).await;
-
-        rig.pass().await;
-        assert_eq!(rig.marker().await, None, "{run}");
-        let resumable = rig.value(POSITION_KEY).await.unwrap();
-        assert!(
-            resumable.starts_with(b"orphan:1:m"),
-            "{run}: between windows"
-        );
-        rig.plant(vec![(POSITION_KEY.to_vec(), Bytes::from(bad.clone()))])
-            .await;
-
-        rig.pass().await;
-        let events = rig.audit.take();
-        let restarted = cleanup(&events, "orphan-identity-restarted");
-        assert!(
-            restarted.iter().any(|f| f["reason"] == "unusable-position"),
-            "{run}: {restarted:?}"
-        );
-        let unusable = cleanup(&events, "orphan-identity-unusable-position");
-        assert_eq!(unusable.len(), 1, "{run}: named once");
-        assert_eq!(unusable[0]["len"], bad.len().to_string(), "{run}");
-        assert_eq!(rig.marker().await, None, "{run}: no marker");
-        assert_eq!(
-            rig.mark(stale).await,
-            Some(legacy(STALE)),
-            "{run}: not judged yet"
-        );
-
-        rig.until_marker(6, 0).await;
-        // Dropped under its root — not necessarily named: the pass's names went to the malformed
-        // keys it left first.
-        assert_eq!(
-            rig.mark(stale).await,
-            None,
-            "{run}: judged before the marker"
-        );
-        rig.supersede(1, object, 230).await;
-        rig.clock.advance(10 * GRACE);
-        rig.gc_only(3).await;
-        rig.assert_kept(&prior);
-    }
+async fn k1_an_unparsable_staged_index_entry_blocks_until_repaired() {
+    let rig = Rig::new().await;
+    k1_with_a_droppable_mark(&rig).await;
+    let id = rig.session(1, "photos/k1x").await;
+    let key = format!("sidx:{id}:garbage").into_bytes();
+    rig.store
+        .plant(vec![(key.clone(), Bytes::from_static(b"{}"))])
+        .await;
+    k1_blocked_on(&rig, &key).await;
+    rig.store.remove(vec![key]).await;
+    rig.certify(2).await;
 }
 
-/// **(W1, a position the walk may go on from)** A stored position need not hold a mark any more.
-/// With a lap stored between windows, the position is overwritten with a canonical mark key whose
-/// mark is gone (GC reclaimed it, or a drop took it), then with a key no writer spells that the
-/// ledger still holds, at the longest length a backend accepts. Each is where the walk goes on
-/// from: the next pass restarts nothing and names no position unusable.
+/// **(K1)** A `retire:bytes:` obligation that does not decode.
 #[tokio::test]
-async fn w1_a_position_the_walk_could_have_ended_a_window_on_resumes_the_lap() {
-    // The lap a pass stores between windows (`oil\x01`, fence generation 0, untainted, no window).
-    let between_windows = [&b"oil\x01"[..], &[0; 8], &[0, 0]].concat();
-    let gone = key_of((
-        1,
-        FragmentId {
-            chunk: 0x5_0000,
-            index: 0,
-        },
-    ));
-    let mut longest = b"orphan:1:m".to_vec();
-    longest.resize(STATED_LEDGER_KEY_MAX, b'z');
-    for (what, position, in_ledger) in [
-        ("a canonical mark key whose mark is gone", gone, false),
-        ("a malformed key of the longest length", longest, true),
-    ] {
-        let rig = Rig::new().await;
-        unnamed_marks(&rig, 2, |_| legacy(STALE)).await;
-        let mut puts = vec![
-            (LAP_KEY.to_vec(), Bytes::from(between_windows.clone())),
-            (POSITION_KEY.to_vec(), Bytes::from(position.clone())),
-        ];
-        if in_ledger {
-            puts.push((position.clone(), legacy(STALE)));
-        }
-        rig.plant(puts).await;
-
-        rig.pass().await;
-        let events = rig.audit.take();
-        assert!(
-            cleanup(&events, "orphan-identity-restarted").is_empty(),
-            "{what}: {events:?}"
-        );
-        assert!(
-            cleanup(&events, "orphan-identity-unusable-position").is_empty(),
-            "{what}"
-        );
-    }
+async fn k1_an_undecodable_obligation_blocks_until_repaired() {
+    let rig = Rig::new().await;
+    k1_with_a_droppable_mark(&rig).await;
+    rig.session(1, "photos/k1o-session").await;
+    rig.hold_drain(true);
+    let key = b"retire:bytes:g:999:1".to_vec();
+    rig.store
+        .plant(vec![(
+            key.clone(),
+            Bytes::from_static(b"not an obligation"),
+        )])
+        .await;
+    k1_blocked_on(&rig, &key).await;
+    rig.store.remove(vec![key]).await;
+    rig.certify(2).await;
 }
 
-/// **(W2)** Six hundred malformed ledger keys sharing a hundred-byte prefix, page cap one record —
-/// more than two passes' windows of them — ahead of a stale mark no record names. Every pass moves
-/// the stored position strictly past where the last one left it, never reading the same window
-/// for ever, each names the keys it left (bounded, the rest counted), and the lap ends with the
-/// marker within four passes.
+/// **(K1)** An obligation whose named positions the pass cannot establish: a production Complete's
+/// generation obligation over a segmented prior whose `seg:` group does not read.
 #[tokio::test]
-async fn w2_malformed_ledger_keys_are_walked_past() {
-    const STATED_PASSES: usize = 4;
-    let rig = Rig::capped(1).await;
-    let shared = format!("orphan:1:{}", "x".repeat(100));
-    let malformed = (0..600)
-        .map(|n| (format!("{shared}{n:04}").into_bytes(), legacy(STALE)))
-        .collect();
-    rig.plant(malformed).await;
-    let stale = unnamed_marks(&rig, 1, |_| legacy(STALE)).await[0];
-    assert!(
-        key_of(stale) < shared.clone().into_bytes(),
-        "the unnamed mark is on server 0"
-    );
-
-    let mut last: Option<Bytes> = None;
-    for pass in 1..=STATED_PASSES {
-        rig.pass().await;
-        let events = rig.audit.take();
-        if rig.marker().await.is_some() {
-            return;
-        }
-        let left = cleanup(&events, "orphan-identity-left");
-        assert!(!left.is_empty(), "pass {pass}: the malformed keys named");
-        let summed = cleanup(&events, "orphan-identity-unnamed");
-        assert_eq!(summed.len(), 1, "pass {pass}: the rest summed once");
-        assert_eq!(
-            summed[0]["named"],
-            STATED_NAMED_PER_PASS.to_string(),
-            "pass {pass}: the stated bound"
-        );
-        assert_ne!(summed[0]["unnamed"], "0", "pass {pass}");
-        let position = rig.value(POSITION_KEY).await.expect("a position");
-        if let Some(last) = &last {
-            assert!(position > *last, "pass {pass}: the position did not move");
-        }
-        last = Some(position);
-    }
-    panic!("no marker within {STATED_PASSES} passes");
+async fn k1_an_obligation_whose_group_does_not_read_blocks_until_repaired() {
+    let rig = Rig::new().await;
+    k1_with_a_droppable_mark(&rig).await;
+    let (_, group) = k1_segmented(&rig).await;
+    rig.hold_drain(true);
+    rig.supersede(2, "photos/k1s", 201, 20_950).await;
+    let seg = seg_key(&group, 0).unwrap();
+    let kept = rig.store.value(&seg).await.unwrap();
+    rig.store
+        .plant(vec![(seg.clone(), Bytes::from_static(b"not a segment"))])
+        .await;
+    k1_blocked_on(&rig, &seg).await;
+    rig.store.plant(vec![(seg, kept)]).await;
+    rig.certify(2).await;
 }
 
 // ─────────────────────────────── (P) bounded reads ───────────────────────────────
 
-/// **(P1)** The lap completes on a store whose `inode:` count, staged-record count and
-/// `retire:bytes:` count each exceed the backend's page cap (four records): six committed objects
-/// and six `{chunks}` obligations each with a stale mark on one position (the drain held off), and
-/// an open session with six parts. Each class is read in more than one page; every stale mark is
-/// dropped, naming its root or its obligation; the marker is written.
+/// **(P1)** The lap completes on a store whose `inode:` count, staged-record count and `retire:`
+/// count each exceed the backend's scan cap: the cleanup pages every class. (GC reads `inode:`
+/// with one whole-prefix scan and fails past the cap on this base, so no GC pass runs here.)
 #[tokio::test]
-async fn p1_the_lap_completes_past_the_backends_page_cap() {
+async fn p1_the_lap_completes_past_the_scan_cap() {
     const CAP: usize = 4;
     let rig = Rig::capped(CAP).await;
-    rig.store.hold_drain.store(true, Ordering::SeqCst);
-    let mut named = Vec::new();
+    let mut committed = Vec::new();
     for i in 0..6 {
-        let at = positions(&rig.write(&format!("photos/p1-{i}"), 400 + i, 1).await)[0];
-        rig.plant_mark(at, legacy(STALE)).await;
-        named.push((at, format!("inode:{}", 400 + i)));
+        let object = format!("photos/p1-{i}");
+        committed.extend(
+            rig.object(&object, 300 + i, 30_000 + 10 * ChunkId::from(i), 1)
+                .await,
+        );
     }
-    for n in 0..6 {
-        let chunks = chunks_from(rig.mint(1), 1);
-        rig.fleet.store_all(&chunks);
-        let at = positions(&chunks)[0];
-        let (key, value, _) = chunks_obligation(50 + n, &chunks);
-        rig.plant(vec![(key.clone(), value), (key_of(at), legacy(STALE))])
-            .await;
-        named.push((at, name(&key)));
-    }
-    let id = rig.session(1, "photos/p1-staged").await;
-    let parts: Vec<(u32, Vec<ChunkRef>)> =
-        (1..=6).map(|n| (n, chunks_from(rig.mint(1), 1))).collect();
-    rig.plant_parts(&id, &parts).await;
-
-    let mut events = Vec::new();
-    let mut pages: HashMap<&str, usize> = HashMap::new();
-    for _ in 0..4 {
-        rig.pass().await;
-        events.extend(rig.audit.take());
-        for read in rig.store.reads() {
-            *pages.entry(phase_of(&read)).or_default() += 1;
-        }
-        if rig.marker().await.is_some() {
-            break;
-        }
-    }
-    assert!(rig.marker().await.is_some(), "the lap completed");
-    for (at, record) in named {
-        assert_eq!(rig.mark(at).await, None, "{record}: dropped");
-        assert_eq!(dropped_by(&events, at), Some(record));
-    }
-    for class in ["staged", "committed", "pending"] {
-        assert!(pages[class] > 2, "{class}: read in pages, {pages:?}");
-    }
-}
-
-/// **(P1, a reading that ends inside one session's owned entries)** Page cap one record; an open
-/// session staging three hundred owned entries — more than one pass's reads — beside a stale mark
-/// no record names. The first pass's budget runs out inside that session's `sidx:` range and the
-/// lap stores where; the next pass's first budgeted read resumes the range after the entry it
-/// stopped at — no restart — and the lap completes, leaving the mark for GC.
-#[tokio::test]
-async fn p1_a_reading_that_ends_inside_an_owned_entry_range_resumes_there() {
-    let rig = Rig::capped(1).await;
-    let id = rig.session(1, "photos/p1-sidx").await;
-    let first = rig.mint(300);
-    let entries = (0..300_u64)
-        .map(|i| owned(&id, 1, first + ChunkId::from(i), vec![0, 1, 2]))
-        .collect();
-    rig.plant(entries).await;
-    let at = unnamed_marks(&rig, 1, |_| legacy(STALE)).await[0];
-
-    rig.pass().await;
-    assert_eq!(rig.marker().await, None, "one pass cannot read the range");
-    rig.pass().await;
-    let reads = rig.store.reads();
-    let events = rig.audit.take();
-    assert!(
-        cleanup(&events, "orphan-identity-restarted").is_empty(),
-        "{events:?}"
-    );
-    let sidx = mp::sidx_range(&id);
-    match &reads[FIXED] {
-        Read::Page {
-            prefix,
-            after: Some(after),
-        } if *prefix == sidx && after.starts_with(&sidx) => {}
-        other => panic!("the second pass began at {other:?}"),
-    }
-    rig.until_marker(3, 0).await;
-    assert_eq!(rig.mark(at).await, Some(legacy(STALE)), "left for GC");
-}
-
-/// **(P1, a reading that ends inside a pending generation's segments)** Page cap one record; a
-/// segmented object superseded by the production Complete, its generation obligation pending (the
-/// drain held off), and a stale mark no record names behind windows of malformed ledger keys that
-/// size the first pass, from a probe pass, so its budget runs out after the first page of that
-/// generation's `seg:` range. The next pass's first budgeted read resumes the range after that
-/// segment — no restart — and the lap completes.
-#[tokio::test]
-async fn p1_a_reading_that_ends_inside_a_pending_generations_segments_resumes_there() {
-    const BUDGET: usize = STATED_READS_PER_PASS - FIXED - 1;
-    async fn fixture(fillers: u64) -> (Rig, Vec<u8>) {
-        let rig = Rig::capped(1).await;
-        rig.store.hold_drain.store(true, Ordering::SeqCst);
-        let object = "photos/p1-seg";
-        let (_, group) = rig.segmented(1, object, 260).await;
-        retire_part_records(&rig, &upload(1), &[1, 2]).await;
-        rig.supersede(2, object, 260).await;
-        let malformed = (0..fillers)
-            .map(|n| (format!("orphan:0:0m{n:04}").into_bytes(), legacy(STALE)))
+    for n in 1..=2 {
+        let id = rig.session(n, &format!("photos/p1-session-{n}")).await;
+        let first = 31_000 + 100 * ChunkId::from(n);
+        let parts: Vec<_> = (1..=3)
+            .map(|p| (p, chunks_from(first + ChunkId::from(p), 1)))
             .collect();
-        rig.plant(malformed).await;
-        unnamed_marks(&rig, 1, |_| legacy(STALE)).await;
-        (rig, md::seg_range_prefix(&group))
+        rig.plant_parts(&id, &parts).await;
     }
-    let first_segment = |reads: &[Read], prefix: &[u8]| {
-        let budget = &reads[FIXED..];
-        let pending = budget
-            .iter()
-            .position(|r| phase_of(r) == "pending")
-            .expect("the pending class");
-        pending
-            + budget[pending..]
-                .iter()
-                .position(|r| matches!(r, Read::Page { prefix: p, .. } if p == prefix))
-                .expect("the generation's segments")
-    };
+    rig.hold_drain(true);
+    let mut owed = Vec::new();
+    for n in 20..26 {
+        let chunks = chunks_from(32_000 + ChunkId::from(n), 1);
+        rig.fleet.store_all(&chunks);
+        let (key, value, _) = chunks_obligation(n, &chunks);
+        rig.store.plant(vec![(key, value)]).await;
+        owed.extend(chunks);
+    }
+    assert!(rig.store.under(b"inode:").await.len() > CAP);
+    let staged = rig.store.under(b"part:").await.len() + rig.store.under(b"mpu:").await.len();
+    assert!(staged > CAP);
+    assert!(rig.store.under(b"retire:").await.len() > CAP);
+    let marked = [positions(&committed)[4], positions(&owed)[10]];
+    for position in marked {
+        rig.plant_mark(position, legacy(STALE)).await;
+    }
 
-    let (probe, prefix) = fixture(1).await;
-    probe.pass().await;
-    let at = first_segment(&probe.store.reads(), &prefix);
-    let fillers = 1 + (BUDGET - 1 - at) as u64;
-
-    let (rig, prefix) = fixture(fillers).await;
-    rig.pass().await;
-    assert_eq!(rig.marker().await, None);
-    let position = rig.value(POSITION_KEY).await.unwrap();
-    rig.pass().await;
-    let reads = rig.store.reads();
+    rig.certify(3).await;
     let events = rig.audit.take();
-    assert!(
-        cleanup(&events, "orphan-identity-restarted").is_empty(),
-        "{events:?}"
-    );
-    let fixed = match &reads[FIXED] {
-        Read::Get(key) if !position.is_empty() && key.as_slice() == position.as_ref() => FIXED + 1,
-        _ => FIXED,
-    };
-    match &reads[fixed] {
-        Read::Page {
-            prefix: p,
-            after: Some(after),
-        } if *p == prefix && after.starts_with(&prefix) => {}
-        other => panic!("the second pass began at {other:?}"),
+    for position in marked {
+        assert!(dropped(position, &events), "{position:?}: {events:?}");
     }
-    rig.until_marker(3, 0).await;
 }
 
-/// **(P3)** The pass's store reads, counted through the wrapper, never exceed the stated bound —
-/// including a pass whose budget runs out with drops losing their commits. A hundred and twenty
-/// stale marks on forty committed objects, every drop made to lose (the mark still the bytes
-/// judged, so each is unsettled and re-read): every pass reads at most the bound, and the first
-/// is within one judgment of it with at least two lost drops.
+/// **(P3)** One reading per class per pass, counted in a step: the store tells the cleanup's reads
+/// from the other legs' (the cleanup is the step's last leg, and its first read after the fence
+/// record is the marker's), and counts every key handed out and every keyed read that found
+/// nothing. Two drops lose their commit — another writer rewrites both marks first — and each is
+/// settled by one more read.
+///
+/// - No key under a reference-class prefix is handed out twice, but a segmented root's `inode:`
+///   key, which the shared resolver re-reads once (`metadata.rs`, `read_segments`).
+/// - At most one window of `orphan:` entries — here the whole ledger — is handed out.
+/// - The total stays within the bound `build-notes.md` states: the marker and lap reads, the
+///   ledger's entries, every reference record once, one re-read per segmented root, and one read
+///   per lost drop.
 #[tokio::test]
-async fn p3_a_pass_reads_no_more_than_the_stated_bound() {
+async fn p3_one_reading_per_class_per_pass() {
     let rig = Rig::new().await;
-    let mut puts = Vec::new();
-    for i in 0..40 {
-        for at in positions(&rig.write(&format!("photos/p3-{i:02}"), 500 + i, 1).await) {
-            puts.push((key_of(at), legacy(STALE)));
+    let flat = positions(&rig.object("photos/p3-a", 400, 40_000, 2).await);
+    let other = positions(&rig.object("photos/p3-b", 401, 40_100, 1).await);
+    let (segmented, _) = rig.publish_segmented(1, "photos/p3-s", 402, 40_200).await;
+    let segmented = positions(&segmented);
+    let (prior, _) = rig.publish_segmented(2, "photos/p3-g", 403, 40_600).await;
+    rig.supersede(3, "photos/p3-g", 403, 40_990).await;
+    let id = rig.session(4, "photos/p3-staged").await;
+    let staged = chunks_from(41_000, 2);
+    rig.plant_parts(&id, &[(1, staged[..1].to_vec()), (2, staged[1..].to_vec())])
+        .await;
+    let placement = StagedPlacement::new(RS21, vec![0, 1, 2]).unwrap();
+    let entry = OwnedEntry::new(id.clone(), T0 + 10 * GRACE, placement).to_pending();
+    rig.store
+        .plant(vec![(sidx_key(&id, part(3), 41_100), md::encode(&entry))])
+        .await;
+    let owed = chunks_from(41_200, 1);
+    rig.fleet.store_all(&owed);
+    let (key, value, _) = chunks_obligation(9, &owed);
+    rig.store.plant(vec![(key, value)]).await;
+    rig.hold_drain(true);
+
+    let losing = [flat[0], other[1]];
+    let marked = [
+        losing[0],
+        losing[1],
+        segmented[40],
+        positions(&prior)[3],
+        positions(&staged)[0],
+        positions(&owed)[2],
+    ];
+    for position in marked {
+        rig.plant_mark(position, legacy(STALE)).await;
+    }
+    let meta = rig.store.inner.clone();
+    rig.store.arm(
+        When::Drop,
+        Box::new(move || {
+            Box::pin(async move {
+                let mut batch = WriteBatch::new();
+                for position in losing {
+                    batch.puts.push((mark_key(position), legacy(STALE + 1)));
+                }
+                assert_eq!(meta.commit(batch).await.unwrap(), CommitOutcome::Committed);
+            })
+        }),
+    );
+
+    let prefixes: [&[u8]; 6] = [
+        b"mpu:",
+        b"sidx:",
+        b"part:",
+        b"inode:",
+        b"seg:",
+        b"retire:bytes:",
+    ];
+    let mut references = 0;
+    for prefix in prefixes {
+        references += rig.store.under(prefix).await.len();
+    }
+    let ledger = rig.store.under(b"orphan:").await.len();
+    let segmented_roots = 1;
+    *rig.store.counting.lock().unwrap() = None;
+    rig.store.count_next.store(true, Ordering::SeqCst);
+    rig.step().await.unwrap();
+    let counted = rig
+        .store
+        .counting
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the cleanup's reads were counted");
+    assert!(rig.store.fired(), "two drops lost their commit");
+    let events = rig.audit.take();
+    let pass = events
+        .iter()
+        .find(|event| event.get("action").map(String::as_str) == Some("pass"))
+        .expect("the pass's own event");
+    assert_eq!(pass.get("moot").map(String::as_str), Some("2"), "{pass:?}");
+
+    let mut times: BTreeMap<&[u8], usize> = BTreeMap::new();
+    for key in &counted.handed {
+        *times.entry(key.as_slice()).or_default() += 1;
+    }
+    let root = md::inode_key(402);
+    for (key, n) in &times {
+        if prefixes.iter().any(|prefix| key.starts_with(prefix)) {
+            let allowed = if *key == root.as_slice() { 2 } else { 1 };
+            assert!(*n <= allowed, "{} handed out {n} times", name(key));
         }
     }
-    rig.plant(puts).await;
-    rig.store.lose_drops.store(usize::MAX, Ordering::SeqCst);
-    for pass in 0..3 {
-        rig.pass().await;
-        let reads = rig.store.reads().len();
-        let (drops, lost) = rig.store.drops();
-        assert!(reads <= STATED_READS_PER_PASS, "pass {pass}: {reads} reads");
-        if pass == 0 {
-            assert!(
-                reads > STATED_READS_PER_PASS - 5,
-                "pass 0 ends at the bound: {reads}"
-            );
-            assert!(
-                lost >= 2 && lost == drops,
-                "pass 0: {lost} of {drops} drops lost"
-            );
-        }
-        assert_eq!(rig.marker().await, None);
-    }
+    let window = counted
+        .handed
+        .iter()
+        .filter(|key| key.starts_with(b"orphan:"))
+        .count();
+    assert!(
+        window <= ledger + losing.len(),
+        "{window} ledger entries handed out, {ledger} stored"
+    );
+    let total = counted.handed.len() + counted.misses;
+    let bound = 2 + ledger + references + segmented_roots + losing.len();
+    assert!(total <= bound, "{total} reads, bound {bound}: {counted:?}");
 }
 
 // ─────────────────────────────── (T) restore ───────────────────────────────
 
-/// **(T, a restore racing the certification)** The marker's write requires the restore-fence
-/// record as the certifying pass read it. A production post-restore pass lands between that
-/// pass's reads and its certification: the certification loses and writes **nothing** — no
-/// marker, not even one of the generation the restore ended, and no lap records — and the next
-/// passes walk the ledger again under the new generation and certify for it.
+/// The stored fence record's generation, or `None` before any restore.
+async fn fence_generation(rig: &Rig) -> Option<u64> {
+    let stored = rig.store.value(FENCE_KEY).await?;
+    Some(
+        decode_fence_generation(&stored)
+            .expect("the restore's own fence")
+            .generation(),
+    )
+}
+
+/// **(T1)** A marker certified before a restore is not valid after it: the production post-restore
+/// pass opens a new fence generation and leaves the old marker's bytes, which now name another;
+/// GC holds every mark, the restored stale ones included. The cleanup walks again and writes a
+/// marker valid for the new generation.
 #[tokio::test]
-async fn t_a_restore_between_the_reads_and_the_certification_leaves_no_marker() {
+async fn t1_a_restore_invalidates_the_marker() {
     let rig = Rig::new().await;
-    unnamed_marks(&rig, 1, |_| legacy(STALE)).await;
-    let world = rig.world.clone();
-    *rig.store.before_lap_write.lock().unwrap() = Some((
-        true,
-        hook(move || async move { world.restore_outside().await }),
-    ));
+    let object = positions(&rig.object("photos/t1", 500, 50_000, 1).await);
+    rig.certify(2).await;
+    let before = rig.store.value(MARKER_KEY).await.unwrap();
+    assert_eq!(rig.marker().await.unwrap().0, "none");
 
-    rig.pass().await;
-    assert!(
-        rig.store.before_lap_write.lock().unwrap().is_none(),
-        "the restore ran before the certification"
-    );
-    let events = rig.audit.take();
-    let certifications = cleanup(&events, "orphan-identity-certified");
-    assert_eq!(certifications.len(), 1, "{certifications:?}");
-    assert_eq!(certifications[0]["landed"], "false", "named as lost");
-    assert!(rig.value(FENCE_KEY).await.is_some(), "a generation opened");
-    assert_eq!(rig.value(MARKER_KEY).await, None, "the loser wrote nothing");
-    assert_eq!(rig.value(LAP_KEY).await, None);
-    assert_eq!(rig.value(POSITION_KEY).await, None);
-
-    rig.until_marker(3, 0).await;
+    let free = chunks_from(50_100, 1);
+    rig.fleet.store_all(&free);
+    let free = positions(&free);
+    rig.plant_mark(object[0], legacy(STALE)).await;
+    rig.plant_mark(free[0], legacy(STALE)).await;
+    restore_on(&rig.store.inner, &rig.fleet, rig.now()).await;
+    assert_eq!(fence_generation(&rig).await, Some(1));
     assert_eq!(
-        rig.marker().await.map(|(generation, _)| generation),
-        Some(1)
+        rig.store.value(MARKER_KEY).await,
+        Some(before),
+        "the old marker's bytes"
+    );
+
+    rig.clock.advance(3 * GRACE);
+    rig.audit.take_skips();
+    assert_eq!(rig.gc().await, Reconciled::Partial);
+    rig.assert_kept(&object);
+    rig.assert_kept(&free);
+    let skips = rig.audit.take_skips();
+    assert!(
+        skips.iter().filter(|reason| *reason == UNPROVEN).count() >= 2,
+        "the restored marks held as unproven: {skips:?}"
+    );
+
+    rig.certify(2).await;
+    let (fence, certified) = rig.marker().await.unwrap();
+    assert_eq!(fence, "1", "valid for the new generation");
+    assert_eq!(
+        rig.mark(object[0]).await,
+        None,
+        "the committed object's stale mark dropped"
+    );
+    rig.clock.set(certified + GRACE);
+    rig.gc().await;
+    rig.assert_kept(&object);
+    assert!(
+        !rig.fleet.holds(free[0]),
+        "the unnamed mark is GC's ordinary input again"
     );
 }
 
-/// **(T)** A marker is written; stale marks are planted the way a restored image carries them and
-/// the production post-restore pass runs. The marker now reads as **not** valid: GC, past every
-/// grace, holds every marked fragment. The cleanup walks again and writes a marker valid for the
-/// new fence generation; GC holds until one grace window past it, then reclaims.
+/// **(T2)** A restore's new fence generation landing between the certifying pass's reads and its
+/// marker commit makes the commit lose: no marker for the old generation. The next step certifies
+/// under the new one.
 #[tokio::test]
-async fn t_a_restore_invalidates_the_marker_until_the_cleanup_walks_again() {
+async fn t2_a_restore_before_the_marker_commit_wins() {
     let rig = Rig::new().await;
-    let unlinked = positions(&rig.write("photos/t", 600, 1).await);
-    rig.unlink("photos/t").await;
-    rig.until_marker(2, 0).await;
-    let before = rig.value(MARKER_KEY).await.unwrap();
-    assert_eq!(read_marker(&before), (0, T0));
-
-    let stale = unnamed_marks(&rig, 2, |_| legacy(STALE)).await;
-    rig.clock.advance(2 * GRACE);
-    rig.restore().await;
-    assert_eq!(
-        rig.value(MARKER_KEY).await,
-        Some(before),
-        "the image's marker"
+    rig.object("photos/t2", 510, 51_000, 1).await;
+    let meta = rig.store.inner.clone();
+    let fleet = rig.fleet.clone();
+    let now = rig.now();
+    rig.store.arm(
+        When::Certify,
+        Box::new(move || Box::pin(async move { restore_on(&meta, &fleet, now).await })),
     );
-    rig.gc_only(2).await;
-    rig.assert_kept(&unlinked);
-    rig.assert_kept(&stale);
-    let events = rig.audit.take();
-    assert!(events.iter().any(|(target, f)| target == GC_AUDIT
-        && f.get("reason").map(String::as_str) == Some("no-valid-marker")));
 
-    let mut certified = None;
-    for _ in 0..3 {
-        rig.pass().await;
-        if let Some((generation, at)) = rig.marker().await.filter(|&(g, _)| g != 0) {
-            assert_eq!(generation, 1, "the generation the post-restore pass opened");
-            certified = Some(at);
-            break;
-        }
+    rig.step().await.unwrap();
+    assert!(
+        rig.store.fired(),
+        "the restore ran before the marker's commit"
+    );
+    assert_eq!(rig.marker().await, None, "no marker for the old generation");
+    assert_eq!(fence_generation(&rig).await, Some(1));
+
+    rig.certify(2).await;
+    assert_eq!(rig.marker().await.unwrap().0, "1");
+}
+
+// ─────────────────────────────── (W) the walk's position ───────────────────────────────
+
+/// **(W1)** A stored lap record the walk could not have written — a position that is not a
+/// canonical `orphan_key` the walk could have judged, a record that does not decode exactly, or
+/// one naming a state the walk cannot be in — restarts the lap from the head, never panics, and
+/// never writes the marker past a mark that blocks. Each case then goes through a production
+/// publish and supersede and GC before the drain: nothing is reclaimed.
+#[tokio::test]
+async fn w1_a_lap_record_the_walk_could_not_have_written_restarts_the_lap() {
+    let cases: [&[u8]; 11] = [
+        b"{\"after\":\"ff\"}",
+        b"fence=none clean=yes after=orphan:~",
+        b"fence=none clean=yes after=6f727068616e3a7e",
+        b"fence=none clean=yes after=orphan:\xff",
+        b"fence=none clean=yes after=0:51200",
+        b"fence=none clean=yes after=0:51200:0:0",
+        b"fence=none clean=yes after=0:051200:0",
+        b"fence=none clean=yes",
+        b"fence=none clean=maybe after=0:51200:0",
+        b"fence=none clean=yes after=0:51200:0 more",
+        b"fence=0 clean=yes after=9:99999:9",
+    ];
+    for (i, case) in cases.into_iter().enumerate() {
+        let rig = Rig::new().await;
+        let id = rig.session(1, "photos/w1").await;
+        let chunks = chunks_from(51_200, 1);
+        rig.plant_parts(&id, &[(1, chunks.clone())]).await;
+        let at = positions(&chunks);
+        rig.plant_mark(at[0], legacy(STALE)).await;
+        rig.store
+            .plant(vec![(LAP_KEY.to_vec(), Bytes::copy_from_slice(case))])
+            .await;
+
+        assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked, "case {i}");
+        let events = rig.audit.take();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.get("action").map(String::as_str) == Some("lap-restarted")),
+            "case {i}: {events:?}"
+        );
+        assert!(
+            blocked_on(&events, &part_key(&id, part(1))),
+            "case {i}: {events:?}"
+        );
+        assert_eq!(rig.marker().await, None, "case {i}");
+
+        rig.complete(&id, "photos/w1", &[1], 512).await;
+        rig.clock.advance(GRACE);
+        rig.supersede(2, "photos/w1", 512, 51_900).await;
+        rig.clock.advance(2 * GRACE);
+        rig.gc_before_the_drain().await;
+        rig.assert_kept(&at);
     }
-    let certified = certified.expect("a marker for the new generation");
-    rig.clock.set(certified + GRACE - 1);
-    rig.gc_only(2).await;
-    rig.assert_kept(&unlinked);
-    rig.assert_kept(&stale);
-    rig.clock.set(certified + GRACE);
-    rig.gc_only(2).await;
-    rig.assert_gone(&unlinked);
-    rig.assert_gone(&stale);
+}
+
+/// **(W2)** Malformed ledger keys — under `orphan:`, not spelled by `orphan_key` — never pin the
+/// walk: the lap reads past them to a stale mark after them in key order, drops it, and certifies;
+/// each is named, and none is touched.
+#[tokio::test]
+async fn w2_malformed_ledger_keys_never_pin_the_walk() {
+    let rig = Rig::new().await;
+    let at = positions(&rig.object("photos/w2", 520, 52_000, 1).await);
+    let malformed: [&[u8]; 4] = [
+        b"orphan:0:01:0",
+        b"orphan:0:1:0~",
+        b"orphan:0:x",
+        b"orphan:0:\xff",
+    ];
+    for key in malformed {
+        rig.store.plant(vec![(key.to_vec(), legacy(STALE))]).await;
+    }
+    let last = *at.last().unwrap();
+    assert!(
+        malformed.iter().all(|key| key.to_vec() < mark_key(last)),
+        "the mark sorts after them"
+    );
+    rig.plant_mark(last, legacy(STALE)).await;
+
+    rig.certify(2).await;
+    let events = rig.audit.take();
+    assert!(dropped(last, &events), "{events:?}");
+    for key in malformed {
+        assert!(
+            !named(&events, "malformed-orphan-key", key).is_empty(),
+            "{}: {events:?}",
+            name(key)
+        );
+        assert_eq!(rig.store.value(key).await, Some(legacy(STALE)), "untouched");
+    }
 }
