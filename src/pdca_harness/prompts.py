@@ -46,7 +46,9 @@ def _parse(path: Path) -> dict[str, str]:
     text = path.read_text(encoding="utf-8")
     text = _DOC.sub("", text, count=1)
     parts = _SECTION.split(text)
-    sections = {"main": parts[0]}
+    # An override that only changes a section has no `main` text before its first marker:
+    # leave `main` out then, so the default's survives the overlay in load().
+    sections = {"main": parts[0]} if parts[0].strip() else {}
     for name, body in zip(parts[1::2], parts[2::2]):
         sections[name] = body
     return {k: v.strip("\n") for k, v in sections.items()}

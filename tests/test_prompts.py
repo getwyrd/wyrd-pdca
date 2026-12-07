@@ -86,6 +86,29 @@ class Render(unittest.TestCase):
         self.assertTrue(out.startswith("MAIN 42 [The LAST line of commit-msg.txt"))
         self.assertIn("`Fixes #42`", out)  # trailer_line came from the default file
 
+    def test_section_only_override_keeps_the_default_main(self) -> None:
+        # PR #317 review: an override holding only a section must not blank `main`.
+        cfg = _cfg(self.tmp)
+        self._write("prompts/publish.headless.md",
+                    "<!-- notes -->\n<!-- section: trailer_line -->\nTRAILER {{trailer}}\n")
+        out = leaves._publish_prompt(self._bundle("issue_42"), cfg)
+        self.assertTrue(out.startswith("You are the Publish leaf"), out[:80])
+        self.assertIn("TRAILER Fixes #42", out)
+
+    def test_advisory_prompts_honour_run_mode_overrides(self) -> None:
+        # PR #317 review: the advisory callers must pass their leaf, or a
+        # <name>.headless.md override is never looked up.
+        cfg = _cfg(self.tmp)
+        self._write("prompts/advisory.headless.md", "ADV {{leaf_id}}\n")
+        self._write("prompts/plan-advisory.headless.md", "PADV {{leaf_id}}\n")
+        headless = LeafConfig(mode="command", interactive=False)
+        self.assertTrue(leaves._advisory_prompt({}, "x", "", cfg, headless)
+                        .startswith("ADV x"))
+        self.assertTrue(leaves._plan_advisory_prompt({}, "y", cfg, headless)
+                        .startswith("PADV y"))
+        # Without a leaf the mode is unknown, so only <name>.md applies: the default.
+        self.assertIn("ADVISORY code reviewer", leaves._advisory_prompt({}, "x", "", cfg))
+
     def test_mode_specific_override_wins_for_that_mode_only(self) -> None:
         cfg = _cfg(self.tmp)
         self._write("prompts/publish.md", "GENERIC\n")

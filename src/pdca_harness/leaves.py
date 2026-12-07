@@ -3549,9 +3549,10 @@ def _advisory_applies(spec: dict, d: Path) -> bool:
 
 
 def _advisory_prompt(spec: dict, leaf_id: str, rubric: str = "",
-                     cfg: Config | None = None) -> str:
-    # Words in prompts/advisory.md (#316).
-    p = prompts.load("advisory", cfg)
+                     cfg: Config | None = None, leaf: LeafConfig | None = None) -> str:
+    # Words in prompts/advisory.md (#316). `leaf` picks a run-mode override
+    # (advisory.headless.md / .interactive.md).
+    p = prompts.load("advisory", cfg, leaf)
     role = spec.get("role") or p.render("default_role")
     return p.render(role=role, leaf_id=leaf_id) + rubric + _COMPLETION_INSTRUCTION.format(
         artifact=f"check-advisory-{leaf_id}.md")   # last, after the rubric (#541)
@@ -3754,7 +3755,7 @@ def _run_advisory_sandboxed(d: Path, cfg: Config, leaf: LeafConfig, spec: dict, 
             empty_reason="produced no artifact",
         ).run(
             leaf, sandbox,
-            _advisory_prompt(spec, leaf_id, rubric_mod.for_reviewer(d, cfg), cfg),
+            _advisory_prompt(spec, leaf_id, rubric_mod.for_reviewer(d, cfg), cfg, leaf),
             error_log=error_log,
             label=f"Advisory {leaf_id} {d.name}",
             status=lambda: progress.bundle_activity(sandbox, (out.name,)),
@@ -3806,9 +3807,11 @@ def plan_advisory_artifact(d: Path, leaf_id: str) -> Path:
     return d / f"plan-advisory-{leaf_id}.md"
 
 
-def _plan_advisory_prompt(spec: dict, leaf_id: str, cfg: Config | None = None) -> str:
-    # Words in prompts/plan-advisory.md (#316). #541: the closing instruction goes LAST.
-    p = prompts.load("plan-advisory", cfg)
+def _plan_advisory_prompt(spec: dict, leaf_id: str, cfg: Config | None = None,
+                          leaf: LeafConfig | None = None) -> str:
+    # Words in prompts/plan-advisory.md (#316); `leaf` picks a run-mode override.
+    # #541: the closing instruction goes LAST.
+    p = prompts.load("plan-advisory", cfg, leaf)
     role = spec.get("role") or p.render("default_role")
     return p.render(role=role, leaf_id=leaf_id) + _COMPLETION_INSTRUCTION.format(
         artifact=f"plan-advisory-{leaf_id}.md")
@@ -4188,7 +4191,7 @@ def _run_plan_advisory_sandboxed(d: Path, cfg: Config, leaf: LeafConfig, spec: d
                 d, leaf_id, reason, failure=failure, error_log=error_log),
             empty_reason="produced no artifact", explain=sandbox_account,
         ).run(
-            leaf, sandbox, _plan_advisory_prompt(spec, leaf_id, cfg),
+            leaf, sandbox, _plan_advisory_prompt(spec, leaf_id, cfg, leaf),
             error_log=error_log,
             label=f"Plan advisory {leaf_id} {d.name}",
             status=lambda: progress.bundle_activity(sandbox, (out.name,)),
