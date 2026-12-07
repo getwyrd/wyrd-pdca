@@ -79,3 +79,15 @@ marked ready before sign-off accepts.
 - Failing gate: C5 surviving mutants on the bundle diff (cargo mutants --in-diff) (advisory) — 2 mutants tested in 6m: 1 caught, 1 timeouts
 - Full previous attempt preserved in `iteration-v1/` (patch.diff, build-notes.md, SUMMARY.md, check-*).
 - Address the above; do NOT re-attempt the rejected approach unchanged. Satisfy the brief's Success criterion (the end result).
+
+## Iteration 2 — carry-forward (from the previous attempt)
+- Sign-off rationale: Iteration 3 — close the two remaining implementation findings from the adversarial review; no scope change.
+- Failing gate: C5 surviving mutants on the bundle diff (cargo mutants --in-diff) (advisory) — 2 mutants tested in 6m: 1 caught, 1 timeouts
+- Full previous attempt preserved in `iteration-v2/` (patch.diff, build-notes.md, SUMMARY.md, check-*).
+- Address the above; do NOT re-attempt the rejected approach unchanged. Satisfy the brief's Success criterion (the end result).
+
+## Iteration 3 — carry-forward (from the previous attempt)
+- Sign-off rationale: Iteration 4 — one doc line, no other change.
+- Failing gate: C5 surviving mutants on the bundle diff (cargo mutants --in-diff) (advisory) — 2 mutants tested in 6m: 1 caught, 1 timeouts
+- Full previous attempt preserved in `iteration-v3/` (patch.diff, build-notes.md, SUMMARY.md, check-*).
+- Address the above; do NOT re-attempt the rejected approach unchanged. Satisfy the brief's Success criterion (the end result).

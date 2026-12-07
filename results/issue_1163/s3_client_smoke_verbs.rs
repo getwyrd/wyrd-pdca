@@ -3819,7 +3819,8 @@ async fn bytes_after_a_bodiless_answer_that_frames_a_body_are_still_an_overrun()
 }
 
 #[tokio::test]
-async fn a_bodiless_answer_whose_framing_no_server_may_send_stays_refused() {
+async fn a_bodiless_answer_whose_framing_no_server_may_send_is_refused_unless_a_coding_overrides_its_length(
+) {
     let refused = |coding: Option<&str>, length: Option<&str>| {
         Outcome::BodyFailed(BodyFailure::Framing {
             transfer_encoding: coding.map(str::to_string),
@@ -3837,13 +3838,22 @@ async fn a_bodiless_answer_whose_framing_no_server_may_send_stays_refused() {
     // overrides the `Content-Length` (RFC 9112 §6.3 rule 3), and hyper drops the length before
     // the client sees the head, so each answer reads as it does with the `Transfer-Encoding`
     // alone, which a bodiless answer may carry (RFC 9112 §6.1): a `304` to a GET as the
-    // bodiless `304` it is, a HEAD's `200` as an empty success. A length that is none stays
-    // refused.
+    // bodiless `304` it is, a HEAD's `200` as an empty success, its head carrying the
+    // `Transfer-Encoding` as sent and no `Content-Length`. That the server sent both, which
+    // §6.3 says to handle as an error, is not reported (deferred: #1165). A length that is
+    // none stays refused.
     let no_body = Outcome::Error {
         code: ErrorCode::NoBody,
         message: None,
     };
     let empty_success = Outcome::Success { body: Bytes::new() };
+    // A `both` answer's head: the `Transfer-Encoding` line as sent, and no `Content-Length`,
+    // hyper having dropped it.
+    let coding_alone = |answer: &Answer| {
+        carries_codings(answer, &["gzip, chunked"])
+            && answer.head.header_lines("content-length").next().is_none()
+    };
+    const ALONE: &str = "the `Transfer-Encoding` as sent and no `Content-Length`";
     type Headers<'a> = &'a [(&'a str, String)];
     let conditional: [(Headers<'_>, &Outcome); 2] =
         [(&both, &no_body), (&not_a_length, &length_refused)];
@@ -3864,6 +3874,12 @@ async fn a_bodiless_answer_whose_framing_no_server_may_send_stays_refused() {
         };
         assert_eq!(answer.head.status, 304, "{answer:?}");
         assert_eq!(&answer.outcome, expected, "{headers:?}");
+        if headers == both.as_slice() {
+            assert!(
+                coding_alone(&answer),
+                "{headers:?}: expected {ALONE}, got {answer:?}"
+            );
+        }
     }
     // The same on a HEAD, and a `204` that frames a body, which RFC 9112 §6.1 forbids in answer
     // to anything.
@@ -3884,6 +3900,12 @@ async fn a_bodiless_answer_whose_framing_no_server_may_send_stays_refused() {
         let _ = endpoint.heads().await;
         assert_eq!(answer.head.status, code, "{answer:?}");
         assert_eq!(&answer.outcome, expected, "{status} {headers:?}");
+        if headers == both.as_slice() {
+            assert!(
+                coding_alone(&answer),
+                "{status} {headers:?}: expected {ALONE}, got {answer:?}"
+            );
+        }
     }
 }
 
@@ -3999,10 +4021,10 @@ async fn a_head_answered_with_a_body_keeps_its_200_and_reports_the_bytes_as_an_o
     }
 }
 
-// --- framing that cannot mark where a body ends: refused, the status kept -------------------
+// --- framing that cannot mark where a body ends: refused, the status kept; both headers: chunked ---
 
 #[tokio::test]
-async fn an_answer_whose_framing_cannot_mark_its_end_is_refused_beside_its_status() {
+async fn an_unknown_coding_is_refused_beside_the_answers_status_and_both_headers_read_as_chunked() {
     let error = b"<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>";
     let mut failures = Vec::new();
     for verb in READ_VERBS {
@@ -4025,7 +4047,8 @@ async fn an_answer_whose_framing_cannot_mark_its_end_is_refused_beside_its_statu
             // Chunked beside a `Content-Length` is not refused: the `Transfer-Encoding`
             // overrides the length (RFC 9112 §6.3 rule 3), and hyper drops it before the client
             // sees the head, so the head reports the `Transfer-Encoding` alone and the body is
-            // read to its terminal chunk, as with `chunked` alone (deferred: #1165).
+            // read to its terminal chunk, as with `chunked` alone. That the server sent both,
+            // which §6.3 says to handle as an error, is not reported (deferred: #1165).
             let unknown_coding = {
                 let mut response = head(
                     status,
@@ -4194,7 +4217,8 @@ async fn a_get_2xx_whose_framing_cannot_mark_the_objects_end_keeps_its_status_an
         // Chunked beside a `Content-Length`: the `Transfer-Encoding` overrides the length (RFC
         // 9112 §6.3 rule 3), and hyper drops it before the client sees the head, so the body
         // streams as chunked. Raw bytes that are no chunk fail when drained; whole chunks
-        // stream to their terminal chunk.
+        // stream to their terminal chunk. That the server sent both, which §6.3 says to handle
+        // as an error, is not reported (deferred: #1165).
         let both = [
             ("Transfer-Encoding", "chunked".to_string()),
             ("Content-Length", sent.len().to_string()),

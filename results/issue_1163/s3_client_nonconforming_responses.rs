@@ -1309,7 +1309,8 @@ async fn an_error_body_whose_length_disagrees_with_its_declaration_is_unreadable
     // Chunked and also a `Content-Length`: agreeing, shorter, and longer than the chunked
     // data. A `Transfer-Encoding` overrides a `Content-Length` (RFC 9112 §6.3 rule 3), and
     // hyper drops the length before the client sees the head, so each is the whole chunked
-    // document, read field by field, whatever length it declares.
+    // document, read field by field, whatever length it declares. That the server sent both,
+    // which §6.3 says to handle as an error, is not reported (deferred: #1165).
     let read = Expect::Service {
         status: 503,
         code: ErrorCode::Code("SlowDown".to_string()),
@@ -2129,6 +2130,8 @@ async fn a_get_whose_length_disagrees_with_its_declaration_is_a_body_error() {
     // data. A `Transfer-Encoding` overrides a `Content-Length` (RFC 9112 §6.3 rule 3), and
     // hyper drops the length before the client sees the head, so the chunked framing alone
     // marks the end: each is the whole object, byte for byte, whatever length it declares.
+    // That the server sent both, which §6.3 says to handle as an error, is not reported
+    // (deferred: #1165).
     for (case, declared) in [
         ("chunked-and-length-over", len + 1000),
         ("chunked-and-length-under", len - 1000),
