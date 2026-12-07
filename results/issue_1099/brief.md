@@ -282,3 +282,8 @@ deployed loop and the one-shot, with the ~60 existing `Tombstone::Retain|Elapsed
 required to compile untouched. (4) Falsifiability names the build base (the integration line
 carrying #1015, enforced by `stack-base` and the #647 hold), states that #1098 is a conflict and
 not a prerequisite, and adds a Do stop if the reaper code is missing.
+
+## Iteration 1 — carry-forward (from the previous attempt)
+- Sign-off rationale: Auto-iterate (round 1): rebuilding for the implementation-level findings — `crates/core/src/multipart/complete.rs:1652`: After a stamped flip returns, `sent_flip` rebuilds the entire `FlipPlan::flip`, although callers only use its `completed` and `publication` fields. This also clones a superseded flat chunk map and serializes every retirement obligation into a discarded `WriteBatch` (`crates/core/src/multipart/complete.rs:1900`). Preserve the completion bytes and response from the stamped construction, or extract their construction from the write contribution, to avoid this extra allocation and serialization on successful, conflicting, and unknown-outcome rounds. Keep the existing preflight checks.. Deferred, not addressed here: 6 finding(s) that need human judgment, held in deferred-findings.json for the human at handover — not build work
+- Full previous attempt preserved in `iteration-v1/` (patch.diff, build-notes.md, SUMMARY.md, check-*).
+- Address the above; do NOT re-attempt the rejected approach unchanged. Satisfy the brief's Success criterion (the end result).
