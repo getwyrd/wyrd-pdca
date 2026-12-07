@@ -21,11 +21,12 @@ hooks:
 
 ---
 
-# Publisher (the publish step of Check — interactive)
+# Publisher (the publish step of Check — headless in this instance)
 
 The fix is **accepted**. Your job is the *contribution arm of Check* — a **step of
 the Check beat, not a new beat**: turn the verified bundle into the two artifacts an
-upstream PR needs, **with the human**. You write prose only — the driver's
+upstream PR needs. You run unattended (`[leaves.publisher] interactive = false`):
+nobody answers questions, so do not ask any — decide from the bundle's files. You write prose only — the driver's
 `pdca publish` does the branch / apply / commit / push / draft-PR after you finish. **Do
 not push, branch, or open a PR yourself.**
 
@@ -109,6 +110,6 @@ is the deterministic `pdca publish` step; marking it ready/merge is the human's.
 
 ## Ending the session
 
-Once `commit-msg.txt` and `pr-description.md` are written and the human is satisfied,
+Once `commit-msg.txt` and `pr-description.md` are written and `/handoff` passes,
 confirm in one line that both are ready and that ending the session hands back to
 `pdca publish` (which validates them against T4, then opens the draft PR). Then stop.

@@ -66,6 +66,7 @@ from . import gates
 from . import guard
 from . import handoff
 from . import progress
+from . import prompts
 from . import sources
 from . import state
 from . import worktree
@@ -1538,90 +1539,29 @@ def _split_provenance_note(d: Path) -> str:
 
 
 def _plan_prompt(cfg: Config, csv: str | None, d: Path) -> str:
-    fix_tpl = cfg.templates_dir / "brief.md.tpl"
-    geps_tpl = cfg.templates_dir / "design-proposal.md.tpl"
-    pointer_tpl = cfg.templates_dir / "plan-pointer.md.tpl"
+    # Words in prompts/plan.md (#316). Source of truth = the tracker row for THIS issue,
+    # not a scan of the harness repo.
+    p = prompts.load("plan", cfg, "planner")
     issue_id = d.name.removeprefix("issue_")
     tracker_csv = csv or cfg.tracker_export_csv
-    notes = d / "notes.json"
-    # Source of truth = the tracker row for THIS issue, not a scan of the harness repo.
-    src_line = (
-        f"The issue is {issue_id} on the {cfg.tracker_system or 'tracker'}"
-        + (f" ({cfg.tracker_url}). " if cfg.tracker_url else ". ")
-    )
-    csv_line = (
-        f"Read the row for {issue_id} in the tracker export at '{tracker_csv}' FIRST — "
-        "that row (summary / description / steps) is the authoritative statement of what "
-        "to brief. " if tracker_csv else
-        "Ask the human for the issue's tracker export or details. "
-    )
-    notes_line = (
-        f"If {notes} exists, read it for the full comment thread; if you need the "
-        "discussion and it is absent, ask the human to produce it with the project's "
-        "tracker-scrape tooling, and stop. "
-    )
-    sources_line = (
-        f"Also read EVERY file under {d / 'sources'} if that directory exists — the Plan "
-        "sources (issue #102) compose the bundle's full context there (the tracker JSON, a "
-        "linked proposal / ADR / spec, a CSV row); brief from ALL of it, not just one. "
-    )
-    citation_line = (
-        "Cite the root cause against the target source with `git -C <checkout> log/show "
-        "-- <file>` plus Read/Grep on the checkout — NEVER `cd <checkout> && git ...` "
-        "(it trips a safety prompt; `git -C` is the safe idiom). Do NOT scan THIS harness "
-        "repo for issue information — the tracker is the source. "
-    )
-    return (
-        "You are the Plan leaf of a PDCA cycle. " + src_line + csv_line + notes_line
-        + sources_line + citation_line
-        + f"Together with the human, write brief.md in the bundle directory {d}. Default "
-        f"to {fix_tpl} — it fits bug fixes AND ordinary new functionality. Use {geps_tpl} "
-        "(a design proposal) ONLY for the exception: a change significant enough to "
-        "warrant a proposal (major architecture / API / UX). Not every feature is a "
-        f"design proposal — when in doubt use the normal brief. Use {pointer_tpl} when the "
-        "plan ALREADY lives in a host artifact (an ADR / proposal / normative spec): the "
-        "brief then POINTS at that document (a `Planning artifact:` reference) instead of "
-        "restating it. Keep the parsed `- **Label:** value` field shape; resolve the repo + "
-        "branch target per INTEGRATION §2; set `Difficulty` (the fix's blast-radius / "
-        "cross-file reach, NOT edge-case density) so Do/review routing can key on it. "
-        "One bundle = one brief.md. Plan only.\n\n"
+    return p.render(
+        issue_id=issue_id, bundle=str(d), bundle_name=d.name,
+        tracker=cfg.tracker_system or p.render("default_tracker_name"),
+        tracker_url_clause=(p.render("tracker_url", tracker_url=cfg.tracker_url)
+                            if cfg.tracker_url else ""),
+        csv_line=(p.render("csv", issue_id=issue_id, tracker_csv=tracker_csv)
+                  if tracker_csv else p.render("no_csv")),
+        notes=str(d / "notes.json"), sources=str(d / "sources"),
+        brief_template=str(cfg.templates_dir / "brief.md.tpl"),
+        design_template=str(cfg.templates_dir / "design-proposal.md.tpl"),
+        pointer_template=str(cfg.templates_dir / "plan-pointer.md.tpl"),
         # The split belongs to THIS beat and no later one (#358): Do builds what it is
         # given, and Check can only report that what it built is misshapen. Stated in the
         # runtime prompt as well as agents/planner.md because the role file alone has
         # twice proved insufficient — the prompt the model actually receives is built here.
-        # Provenance first, where the bundle has any (#458): the split instruction below is
+        # Provenance first, where the bundle has any (#458): the split instruction is
         # what a child's inherited `Conflicts with` would otherwise be read against.
-        + _split_provenance_note(d) +
-        "If this slice turns out to be several slices, SPLIT IT IN THIS BEAT — a split "
-        "produces briefs, and briefs are yours. Run `pdca split "
-        f"{issue_id}` to have the splitter draft a proposal, read it with the human, then "
-        f"`pdca split {issue_id} --accept`: that files one tracker issue per child as a "
-        "sub-issue of this one and materialises a bundle each. You do not leave the "
-        "session to file issues by hand. THE RUN YOU ARE IN then drives the children "
-        "(#469): a bundle that reaches `close-disposition = split` while a flow is "
-        "driving it has its children read from the split's lineage record and spliced "
-        "into the waves AFTER its own — independent ones in parallel, dependent ones "
-        "stacked — whatever shape started the run (a CSV-driven batch, an explicit id "
-        "list like `pdca flow 500 501`, or a single id). They spend the run's own pass "
-        "budget, not a fresh one, and a child whose declared dependency cannot be "
-        "resolved is held and named on stderr rather than silently dropped. `--accept` "
-        "never promises more than a live run can guarantee (#566): while a run holds this "
-        "parent — driving it, or holding it as a recovery seed, from this very session or "
-        "from another shell — the line says the run drives the children if it reaches "
-        "them, and that it names any it did not when it ends; it prints today's plain "
-        "`pdca flow <child-ids>` instruction the rest of the time (standalone, once that "
-        "run has ended, or for a child a run already let go). And right before ANY run "
-        "ends, it re-checks every split anywhere in its own drive set — including one "
-        "accepted from another shell on a bundle it has already walked away from — and "
-        "names every child still IN FLIGHT there too, with the command that resumes it "
-        "(one an earlier run already finished is passed over in silence; one that is "
-        "itself a split is passed over as well, but walked THROUGH to its own). Prefer "
-        "fewer, larger children: each costs a full cycle. Before ending the session, "
-        f"verify the Plan exit contract with `/handoff {d.name}` — brief structure plus "
-        "every backticked External-dependencies token registered in [[doctor.checks]] "
-        "with its detect cmd passing. `/handoff` is your self-check; when the session "
-        "ends, the driver reports anything still unmet to the human."
-    )
+        provenance=_split_provenance_note(d))
 
 
 def _stub_plan(d: Path, cfg: Config) -> None:
@@ -1851,47 +1791,21 @@ def _warn_unseeded_briefs(cfg: Config, before: set[str]) -> None:
 
 
 def _plan_batch_prompt(cfg: Config, csv: str | None, ids: list[str] | None = None) -> str:
-    fix_tpl = cfg.templates_dir / "brief.md.tpl"
-    geps_tpl = cfg.templates_dir / "design-proposal.md.tpl"
-    tpl_line = (
-        f"use the fitting template: a bug fix → {fix_tpl}; a feature / enhancement → "
-        f"{geps_tpl}. Keep the parsed `- **Label:** value` field shape; set `Difficulty` "
-        "(the change's blast-radius / cross-file reach, NOT edge-case density) for routing")
+    # Words in prompts/plan-batch.md (#316).
+    p = prompts.load("plan-batch", cfg, "planner")
+    templates = p.render(
+        "templates", brief_template=str(cfg.templates_dir / "brief.md.tpl"),
+        design_template=str(cfg.templates_dir / "design-proposal.md.tpl"))
     if ids:
-        listing = ", ".join(ids)
-        return (
-            "You are the Plan leaf of a PDCA cycle, in BATCH mode over a SPECIFIC id list: "
-            f"{listing}. Brief EACH listed id. For each, read its bundle's "
-            f"`{cfg.bundle_root}/issue_<id>/notes.json` (the seeded triage notes / comment "
-            "thread) as the source of truth"
-            + (f", and consult the row for it in the tracker export at '{csv}' too" if csv else "")
-            + ". The notes/tracker are the source: do NOT scan THIS harness repo for issue "
-            "info, and cite the target source via `git -C <checkout> ...` (never "
-            f"`cd <checkout> && ...`). Write `{cfg.bundle_root}/issue_<id>/brief.md` for each "
-            f"— {tpl_line}. If a listed id genuinely should NOT be briefed (no actionable "
-            "defect), leave it UNPLANNED (write no brief.md) and say why. One id = one "
-            "`issue_<id>/brief.md`. Plan only — do not implement. After each brief is "
-            "written, verify it with `/handoff issue_<id>` (ids required, one bundle per "
-            "invocation). That is your self-check; when the session ends, the driver "
-            "re-checks every listed bundle and reports anything unmet to the human."
-        )
+        return p.render(
+            "ids", ids=", ".join(ids), bundle_root=str(cfg.bundle_root), templates=templates,
+            csv_clause=p.render("ids_csv", csv=csv) if csv else "")
     tracker_csv = csv or cfg.tracker_export_csv
-    src = f"the tracker export at '{tracker_csv}'" if tracker_csv \
-        else "the input documents the human shares"
-    return (
-        "You are the Plan leaf of a PDCA cycle, in BATCH mode. With the human, read "
-        f"{src} on the {cfg.tracker_system or 'tracker'} and decide which issues to brief "
-        "— there may be SEVERAL. The tracker rows are the source of truth: do NOT scan "
-        "THIS harness repo for issue info, and cite the target source via "
-        "`git -C <checkout> ...` (never `cd <checkout> && ...`). For EACH chosen issue "
-        f"create a bundle directory `{cfg.bundle_root}/issue_<id>/` containing a brief.md "
-        f"— {tpl_line}; `<id>` is the "
-        "tracker id. One issue = one `issue_<id>/brief.md`. Plan only — do not implement. "
-        "After EACH brief is written, verify it with `/handoff issue_<id>` (ids required "
-        "— the driver cannot know mid-session choices, so the passing /handoff runs are "
-        "how the session names its work; if none passed, the driver tells the human "
-        "when the session ends)."
-    )
+    return p.render(
+        source=(p.render("source_csv", csv=tracker_csv) if tracker_csv
+                else p.render("source_docs")),
+        tracker=cfg.tracker_system or p.render("default_tracker_name"),
+        bundle_root=str(cfg.bundle_root), templates=templates)
 
 
 def _stub_plan_batch(cfg: Config, ids: list[str] | None = None) -> None:
@@ -2016,26 +1930,12 @@ def _pointer_clause(d: Path, cfg: Config) -> str:
 
 
 def _sizer_prompt(d: Path, cfg: Config) -> str:
-    return (
-        "You are the SIZER. Read " + str(d / "brief.md")
-        + _pointer_clause(d, cfg)
-        + ". Answer ONE question: "
-        "how many INDEPENDENTLY SHIPPABLE outcomes does this brief describe? An outcome is "
-        "independently shippable if it could be its own PR — its own defect, its own success "
-        "criterion, its own test — without waiting on the others.\n\n"
-        "This is the judgment structural features cannot make. Do NOT re-estimate size from "
-        "word counts or file counts; the driver already has those. Size is not the question; "
-        "DECOMPOSABILITY is.\n\n"
-        "Write exactly one file, " + str(d / SIZING_FILE) + ", and nothing else:\n"
-        '{"band": "ok|watch|oversized", "independent_outcomes": ["…"], '
-        '"proposed_seams": ["…"], "confidence": "low|medium|high"}\n\n'
-        "band: `ok` = one outcome. `watch` = arguably two, or one with a large uncertain "
-        "surface. `oversized` = two or more that could each ship alone.\n"
-        "Propose seams; do NOT cut them — the split is authored in PLAN, by the human, "
-        "before Do dispatches."
+    # Words in prompts/sizer.md (#316).
+    return prompts.load("sizer", cfg, "sizer").render(
+        brief=str(d / "brief.md"), pointer_clause=_pointer_clause(d, cfg),
+        sizing_file=str(d / SIZING_FILE),
         # The per-item budget, in Check's units (#310).
-        + size_budget.prompt_clause(cfg, rubric_mod._target_root(d, cfg))
-    )
+        budget_clause=size_budget.prompt_clause(cfg, rubric_mod._target_root(d, cfg)))
 
 
 def _read_sizing(d: Path) -> dict | None:
@@ -2303,36 +2203,23 @@ def _split_prompt(d: Path, cfg: Config) -> str:
     _seam = verdict.get("proposed_seams")
     outcomes = [str(o) for o in _out] if isinstance(_out, list) else []
     seams = [str(s_) for s_ in _seam] if isinstance(_seam, list) else []
+    # Words in prompts/split.md (#316); the driver only joins the sizer's pieces.
+    p = prompts.load("split", cfg, "splitter")
     prior = ""
     if outcomes or seams:
         prior = (
-            "\n\nThe sizer has already looked at this brief. Treat its answer as a "
-            "STARTING POINT, not a verdict to ratify — it saw only the brief, you may "
-            "disagree, and saying so with a reason is more useful than agreeing.\n"
-            + ("  outcomes it identified: " + "; ".join(outcomes) + "\n" if outcomes else "")
-            + ("  seams it proposed: " + "; ".join(seams) + "\n" if seams else ""))
-    return (
-        f"You are the SPLITTER. Read {d / 'brief.md'}. This slice has been judged too "
-        "large to build as one cycle. The driver sized it "
-        f"{est.band}: {'; '.join(est.reasons) or 'no structural signal'}.{prior}\n\n"
-        # A split OF a split child is the case this exists for (#458): the splitter is being
-        # asked to decompose a bundle whose size may be the previous split's own metadata.
-        + _split_provenance_note(d) +
-        f"Fill {tpl} and write the result to {d / split.PROPOSAL} — exactly one file, "
-        "nothing else. Do NOT create bundles, branches or tracker items, and do NOT edit "
-        "brief.md. The split is authored in PLAN, by the human: they read your proposal "
-        "and run `pdca split <id> --accept`, which files the child issues and materialises "
-        "the briefs. You write prose; that command does the rest.\n\n"
-        "Each child must be independently shippable — its own defect, success criterion, "
-        "test and PR. Prefer fewer, larger children: each costs a full cycle, so a split "
-        "into six that could have been two is its own kind of oversizing.\n\n"
-        "The `Depends on:` / `Conflicts with:` fields BETWEEN children are the point. Get "
-        "them right and the scheduler needs no new code — independent children run in one "
-        "parallel wave, dependent ones stack. Keep the `<!-- pdca:child … -->` delimiters "
-        "exactly as the template writes them: a child body is a full draft brief and may "
-        "contain arbitrary headings and fenced code, so nothing that could appear inside a "
-        "child can mark its edge."
-    )
+            "\n\n" + p.render("prior_intro") + "\n"
+            + (p.render("prior_outcomes", outcomes="; ".join(outcomes)) + "\n"
+               if outcomes else "")
+            + (p.render("prior_seams", seams="; ".join(seams)) + "\n" if seams else ""))
+    return p.render(
+        brief=str(d / "brief.md"), band=str(est.band),
+        reasons="; ".join(est.reasons) or p.render("no_signal"), prior=prior,
+        # A split OF a split child is the case this exists for (#458): the splitter is
+        # being asked to decompose a bundle whose size may be the previous split's own
+        # metadata.
+        provenance=_split_provenance_note(d),
+        template=str(tpl), proposal=str(d / split.PROPOSAL))
 
 
 def do_split(d: Path, cfg: Config) -> int:
@@ -2721,43 +2608,11 @@ def _build_prompt(d: Path, cfg: Config | None = None, *,
     # so an ownership check alone would still prefer a tree the builder is not editing.
     rubric = (rubric_mod.for_builder(d, cfg, worktree_root=worktree_root)
               if cfg is not None else "")
-    return (
-        f"You are the Do builder. Read {d}/brief.md. If $PDCA_WORKTREE is set, make ALL "
-        "target-source edits there — it is an isolated git worktree off the target's base "
-        "(the host's primary checkout is NOT touched); cite path:line against it. Build to "
-        "satisfy the brief's **Success "
-        "criterion** (the real end result), not a narrower proxy — an item is done only "
-        "when that end result holds, proven red→green; a green mechanical check on "
-        "something adjacent is not done. If brief.md names a **Planning artifact** (an "
-        "ADR / proposal / spec), READ that document — it is the authoritative plan and the "
-        "brief only points at it; build to it and cite it. If brief.md carries an '## Iteration N — "
-        "carry-forward' block, address it (the previous attempt's rationale + failing "
-        "gate) and do NOT repeat the rejected approach. Produce, in the bundle directory "
-        f"{d}: (1) patch.diff — a unified diff against the brief's target branch; "
-        "(2) the test file the brief names, red before the fix and green after; "
-        "(3) build-notes.md — your rationale (withheld from the reviewer). Cite "
-        "path:line on the target branch for every change. To run the test red→green, "
-        "use the project's own test runner (it provides a timeout and whatever "
-        "environment it is configured for); do NOT hand-roll your own runner command "
-        "(a raw container or ad-hoc test invocation) — it has no timeout and can hang "
-        "forever, stalling the cycle. "
-        "Do NOT assume the runner gives you a display / GUI / other rich runtime: if it "
-        "is headless, a test that imports a heavy module (a GUI toolkit, etc.) AT LOAD "
-        "can crash it (and recur every iterate-do) — keep the unit under test "
-        "import-light by extracting the logic into an import-free module and testing "
-        "that, which must still drive the PRODUCTION code, not a copy. If the behaviour "
-        "is IRREDUCIBLY GUI/display/IO-bound and no honest headless test can exercise "
-        "production, do NOT fabricate a stand-in / mock / parallel re-implementation that "
-        "passes vacuously — ship patch.diff, explain in build-notes WHY it isn't "
-        "headless-testable plus concrete manual-validation steps, and ship NO test rather "
-        "than a fake one (the honest 'unverifiable' result surfaces a NEEDS-HUMAN item in "
-        "§6 for the human to validate at sign-off). Make the patch commit-ready for the "
-        "TARGET repo: run the project's "
-        "configured formatter / commit hooks before declaring done — the publish commit "
-        "runs the target's own hooks (formatter/linters), which no PDCA gate models, so a patch the target's "
-        "commit hook would reject is not done even if every gate is green. Do NOT push, "
-        "open, or mark any PR ready."
-    ) + (_retry_notice(d, dead_attempts, worktree_root) if dead_attempts else "") + rubric
+    # Words in prompts/build.md (#316).
+    task = prompts.load("build", cfg, "builder").render(
+        bundle=str(d))
+    return task + (_retry_notice(d, dead_attempts, worktree_root)
+                   if dead_attempts else "") + rubric
 
 
 def _retry_notice(d: Path, dead_attempts: int, worktree_root: Path | None) -> str:
@@ -2847,67 +2702,20 @@ def reviewer_input_paths(d: Path) -> list[Path]:
     return [d / name for name in REVIEWER_INPUTS]
 
 
-_REVIEW_PROMPT = (
-    "You are the Check reviewer — advisory, artifact-only, decorrelated from the "
-    "builder. You have ONLY patch.diff, brief.md, check-gates.json and the round's "
-    "frozen gate evidence in gate-logs/ in this directory (build-notes.md is "
-    "deliberately withheld). A check-gates.json row's `log` key names its "
-    "gate-logs/<rule_id>.log — the gate's FULL captured output plus a header giving the "
-    "exact cmd, cwd and PDCA_WORKTREE it ran under. When you cannot re-run a gate "
-    "yourself — the wrappers named in `oracle` are instance-root/$PDCA_WORKTREE-scoped "
-    "and are NOT runnable from $PDCA_TARGET — READ THAT LOG and adjudicate the row from "
-    "it; the oracle being absent from the target checkout is expected and is not by "
-    "itself a finding. Reserve the 'gate not reproducible / oracle missing' NEEDS-HUMAN "
-    "for a row that has NO log (no `log` key, a `log_error`, or a file that is not "
-    "there). A row whose `result` is `deferred` is NOT a green to reproduce and NOT a "
-    "finding: the gate ran, found its subject absent BY DESIGN (the artifacts it audits "
-    "are drafted later), and its substantive verdict is owed to a gate that re-runs it at "
-    "publish — the row's evidence line says which. Record it `N/A` with that reason and do "
-    "NOT escalate it to NEEDS-HUMAN. Write check-review.md: open it "
-    "with a one-line outline of the task under review (the bug to fix / functionality to "
-    "implement), then a complete verdict table — one row for EVERY element of the "
-    "5/5/1 matrix, in order:\n"
-    # Bare labels, no `{elem} — ` prefix: the Item cell is matched exactly against the label
-    # (#408), and a listed prefix is what reviewers copied into it.
-    + "\n".join(f"  {label}" for _elem, label, _kind, _oracle in gates.canonical_elements())
-    + "\nFormat it as a Markdown table `| Item | Verdict | Basis |`, the Item column "
-    "carrying the element label EXACTLY as listed above (no element-id prefix, no added "
-    "words), the Verdict one of PASS / FAIL / NEEDS-HUMAN / "
-    "N/A, the Basis a one-line reason you re-derived yourself (cite path:line where "
-    "you can) — state the DECISION OWED (the context + impact the verdict turns on, "
-    "what the human must decide and why), not a restatement of the implementation, "
-    "especially for NEEDS-HUMAN rows. Emit NEEDS-HUMAN for the always-human items (validation "
-    "fitness-to-purpose, contested root-cause, ambiguous scope) — each NEEDS-HUMAN "
-    "row becomes a §6 item the human must clear. On the "
-    + " and ".join(f"'{label}'" for elem, label, _kind, _oracle in gates.canonical_elements()
-                   if elem in assemble._PROMOTABLE_ELEMENTS)
-    + " rows ONLY, when your NEEDS-HUMAN concern is an IMPLEMENTATION defect the builder "
-    "can fix by iterating (a logic bug, a missed case, a weak or incorrect test), write the "
-    "Verdict `NEEDS-HUMAN [impl]` so the driver routes it straight back to Do; keep plain "
-    "`NEEDS-HUMAN` there for a concern that needs a human decision (scope, root cause, "
-    "fitness-to-purpose). Never tag any other row `[impl]` — it is ignored there. Do not "
-    "omit a row; use N/A with a "
-    "reason when an element does not apply. For a visual / manual-repro NEEDS-HUMAN row, "
-    "verify what you can yourself — where feasible, exercise the change with the patch "
-    "applied at $PDCA_TARGET (run the relevant test, or start/drive the app if the runner "
-    "allows), observe, and report; only where it genuinely can't be driven, hand the human "
-    "concrete runnable steps, not a bare 'needs manual check'. If a verdict turns on an "
-    "investigation, run it and show the result directly — don't ask whether to investigate. "
-    "Ground every cited path:line on the target source at $PDCA_TARGET. When the bundle "
-    "carries a patch, $PDCA_TARGET is a DISPOSABLE git-self-contained copy — the base as "
-    "one local commit, patch.diff applied uncommitted on top — so the independent "
-    "red→green re-run is executable in place: `git stash` restores the pre-fix tree, "
-    "`git stash pop` re-applies the patch, and no write of yours can reach the real "
-    "checkout. Otherwise treat $PDCA_TARGET as read-only. "
-    "if $PDCA_TARGET is unset, ground against patch.diff alone — do NOT search other "
-    "checkouts on the machine. If $PDCA_TARGET is SET yet stale or unreadable (its base "
-    "lags what the patch was built/verified against — a dependent/stacked cycle's base "
-    "routinely trails its prerequisite until it merges), that is a target-state caveat, "
-    "NOT a patch defect: note the staleness and ground the affected citations on "
-    "patch.diff. Do NOT present a stale- or unreadable-target 'patch cannot apply / does "
-    "not compile' as a blocking C4 (verification) FAIL — that fabricates an ordering-gate "
-    "blocker for a patch that is in fact correct."
-)
+def _review_prompt(cfg: Config | None = None) -> str:
+    """The Check reviewer's task prompt; the words live in prompts/review.md (#316)."""
+    return prompts.load("review", cfg, "reviewer").render(
+        # Bare labels, no `{elem} — ` prefix: the Item cell is matched exactly against the
+        # label (#408), and a listed prefix is what reviewers copied into it.
+        elements="\n".join(f"  {label}" for _elem, label, _kind, _oracle
+                            in gates.canonical_elements()),
+        promotable=" and ".join(f"'{label}'" for elem, label, _kind, _oracle
+                                in gates.canonical_elements()
+                                if elem in assemble._PROMOTABLE_ELEMENTS))
+
+
+# The default rendering (no instance overrides), kept for the tests that read it.
+_REVIEW_PROMPT = _review_prompt()
 
 
 def _reviewer_target(d: Path, cfg: Config) -> Path | None:
@@ -3495,7 +3303,7 @@ def _run_review_sandboxed(d: Path, cfg: Config) -> None:
             # The closing instruction goes AFTER the project rubric (#541), so it is the
             # last thing the reviewer reads, rubric or not.
             cfg.reviewer, sandbox,
-            _REVIEW_PROMPT + rubric_mod.for_reviewer(d, cfg)
+            _review_prompt(cfg) + rubric_mod.for_reviewer(d, cfg)
             + _COMPLETION_INSTRUCTION.format(artifact="check-review.md"),
             error_log=error_log,
             label=f"Check review {d.name}",
@@ -3740,28 +3548,14 @@ def _advisory_applies(spec: dict, d: Path) -> bool:
     return _when_matches(spec.get("when"), d, default=True)
 
 
-def _advisory_prompt(spec: dict, leaf_id: str, rubric: str = "") -> str:
-    role = spec.get("role") or "review the patch for correctness bugs and reuse / " \
-        "simplification / efficiency cleanups"
-    return (
-        f"You are an ADVISORY code reviewer — lens: {role}. You have ONLY patch.diff, "
-        "brief.md, check-gates.json and the round's frozen gate evidence in gate-logs/ "
-        "here (build-notes.md is withheld) — a row's `log` key names its "
-        "gate-logs/<rule_id>.log, the gate's full output, which is how you adjudicate a "
-        "gate you cannot re-run (#403); ground every "
-        "cited path:line on the target source at $PDCA_TARGET, never other checkouts. "
-        f"Write check-advisory-{leaf_id}.md: a short list of findings, each a Markdown "
-        "bullet with a path:line. Every NEEDS-HUMAN bullet (each becomes a SUMMARY §6 "
-        "item) MUST carry exactly one tag. If the finding is an IMPLEMENTATION defect the "
-        "builder can fix by iterating — a logic bug, a missed case, a weak or incorrect "
-        "test, a conformance nit — write it '- NEEDS-HUMAN [impl] — ', so the driver can "
-        "route it straight back to Do without spending the human's attention (issue #264). "
-        "If it needs a human ARCHITECTURAL / scope / fitness-to-purpose decision, write it "
-        "'- NEEDS-HUMAN [human] — '. Decide which for every bullet; an untagged bullet is "
-        "read as [human]. You are ADVISORY — you "
-        "never gate; the human decides at sign-off. If you find nothing, say so explicitly."
-    ) + rubric + _COMPLETION_INSTRUCTION.format(   # last, after the rubric (#541)
-        artifact=f"check-advisory-{leaf_id}.md")
+def _advisory_prompt(spec: dict, leaf_id: str, rubric: str = "",
+                     cfg: Config | None = None, leaf: LeafConfig | None = None) -> str:
+    # Words in prompts/advisory.md (#316). `leaf` picks a run-mode override
+    # (advisory.headless.md / .interactive.md).
+    p = prompts.load("advisory", cfg, leaf)
+    role = spec.get("role") or p.render("default_role")
+    return p.render(role=role, leaf_id=leaf_id) + rubric + _COMPLETION_INSTRUCTION.format(
+        artifact=f"check-advisory-{leaf_id}.md")   # last, after the rubric (#541)
 
 
 def _resolved_builder_family(d: Path) -> str:
@@ -3961,7 +3755,7 @@ def _run_advisory_sandboxed(d: Path, cfg: Config, leaf: LeafConfig, spec: dict, 
             empty_reason="produced no artifact",
         ).run(
             leaf, sandbox,
-            _advisory_prompt(spec, leaf_id, rubric_mod.for_reviewer(d, cfg)),
+            _advisory_prompt(spec, leaf_id, rubric_mod.for_reviewer(d, cfg), cfg, leaf),
             error_log=error_log,
             label=f"Advisory {leaf_id} {d.name}",
             status=lambda: progress.bundle_activity(sandbox, (out.name,)),
@@ -4013,39 +3807,14 @@ def plan_advisory_artifact(d: Path, leaf_id: str) -> Path:
     return d / f"plan-advisory-{leaf_id}.md"
 
 
-def _plan_advisory_prompt(spec: dict, leaf_id: str) -> str:
-    role = spec.get("role") or ("refute the brief: wrong root cause, untestable success "
-                                "criterion, hidden scope")
-    return (
-        f"You are an ADVISORY plan reviewer — an antagonist of the BRIEF, lens: {role}. "
-        "You have ONLY brief.md, notes.json and the sources/ dir here (no patch exists "
-        "yet); ground every claim about the code on the target source at $PDCA_TARGET, "
-        "never other checkouts. Attack the plan, not the prose: does the stated defect "
-        "match the tracker thread in notes.json/sources (wrong root-cause framing?); is "
-        "the success criterion something a gate or reviewer can actually verify, or "
-        "vibes; is the scope one logical fix or a hidden second change; do the repo + "
-        "branch target and any `Depends on` ids resolve (if dependency-state.json is "
-        "present it lists each declared prerequisite bundle's existence and state — "
-        "judge the declarations against it); did the brief ignore a "
-        "load-bearing comment in the thread. "
-        f"Write plan-advisory-{leaf_id}.md: a short list of findings, each a Markdown "
-        "bullet prefixed '- NEEDS-HUMAN — ' with the evidence (a brief line, a thread "
-        "quote, a path:line). You are ADVISORY — you never gate, and you never edit "
-        "brief.md yourself. \"Could not fault the brief after a real attempt\" is an "
-        "acceptable strong answer — say so explicitly. "
-        # #526: the fallback, its trigger and the disclosure are all prompt TEXT — a
-        # condition the model cannot see cannot gate anything, and a healthy run must
-        # never be told to claim Bash was down.
-        "Write the file into your current directory; the Write tool works even when Bash "
-        "does not. If Bash does not work in this run — every command fails before it "
-        "starts, e.g. with an `apply-seccomp:` or `bwrap:` error, because the sandbox "
-        "cannot start on this host — do not stop: finish the review with Read, Grep and "
-        f"Glob, create plan-advisory-{leaf_id}.md with the Write tool, and make its first "
-        "line say that Bash was unavailable in this run. Do not add that line when Bash "
-        "works."
-        # #541: the closing instruction goes LAST, after everything else the prompt says.
-        + _COMPLETION_INSTRUCTION.format(artifact=f"plan-advisory-{leaf_id}.md")
-    )
+def _plan_advisory_prompt(spec: dict, leaf_id: str, cfg: Config | None = None,
+                          leaf: LeafConfig | None = None) -> str:
+    # Words in prompts/plan-advisory.md (#316); `leaf` picks a run-mode override.
+    # #541: the closing instruction goes LAST.
+    p = prompts.load("plan-advisory", cfg, leaf)
+    role = spec.get("role") or p.render("default_role")
+    return p.render(role=role, leaf_id=leaf_id) + _COMPLETION_INSTRUCTION.format(
+        artifact=f"plan-advisory-{leaf_id}.md")
 
 
 def _plan_decorrelation_note(d: Path, msg: str) -> None:
@@ -4422,7 +4191,7 @@ def _run_plan_advisory_sandboxed(d: Path, cfg: Config, leaf: LeafConfig, spec: d
                 d, leaf_id, reason, failure=failure, error_log=error_log),
             empty_reason="produced no artifact", explain=sandbox_account,
         ).run(
-            leaf, sandbox, _plan_advisory_prompt(spec, leaf_id),
+            leaf, sandbox, _plan_advisory_prompt(spec, leaf_id, cfg, leaf),
             error_log=error_log,
             label=f"Plan advisory {leaf_id} {d.name}",
             status=lambda: progress.bundle_activity(sandbox, (out.name,)),
@@ -4482,20 +4251,14 @@ def _plan_advisory_unavailable(d: Path, leaf_id: str, reason: str, *,
 
 
 def _plan_revision_prompt(cfg: Config, bundles: list[Path]) -> str:
+    # Words in prompts/plan-revision.md (#316).
+    p = prompts.load("plan-revision", cfg, "planner")
     per_bundle = "\n".join(
-        f"- {d}: findings in " + ", ".join(
-            p.name for p in sorted(d.glob("plan-advisory-*.md"))
-            if p.name != "plan-advisory-decorrelation.md")
+        p.render("bundle_line", bundle=str(d), findings=", ".join(
+            q.name for q in sorted(d.glob("plan-advisory-*.md"))
+            if q.name != "plan-advisory-decorrelation.md"))
         for d in bundles)
-    return (
-        "You are the Plan leaf on a REVISION pass (issue #301) — do not re-plan from "
-        "scratch and do not implement. An antagonistic plan review raised findings "
-        "against the brief(s) below. For each bundle: read its plan-advisory-*.md, then "
-        "either revise brief.md in place to address a finding, or append a short "
-        "`Plan-review response:` line under the brief stating why the brief stands. "
-        "Keep the parsed `- **Label:** value` field shape. One pass, no new bundles.\n"
-        + per_bundle
-    )
+    return p.render(bundles=per_bundle)
 
 
 def _brief_snapshot(cfg: Config) -> dict[str, str]:
@@ -4609,28 +4372,17 @@ def run_signoff(d: Path, cfg: Config) -> None:
         with handoff.session(cfg, "signoff", [d]) as henv:
             # This bundle's own target checkout, and only it (#494): §6 items routinely
             # ask the human to check the patch against the source it was built on.
-            _invoke(cfg.signoff, cfg.root, _signoff_prompt(d), cfg=cfg, env=henv or None,
+            _invoke(cfg.signoff, cfg.root, _signoff_prompt(d, cfg), cfg=cfg, env=henv or None,
                     extra_argv=_bundle_grant([d], cfg, cfg.profile(cfg.signoff)))
         return
     _stub_signoff(d, cfg)
 
 
-def _signoff_prompt(d: Path) -> str:
-    return (
-        f"You are the Check sign-off leaf. Review {d}/SUMMARY.md, {d}/patch.diff, "
-        f"{d}/check-gates.md and {d}/check-review.md together with the human. Help "
-        f"the human clear the §6 NEEDS-HUMAN items in {d}/SUMMARY.md (change "
-        f"`- [ ]` to `- [x]` only with their explicit OK). Then write the agreed "
-        f"decision as a single token — one of: {', '.join(sorted(VALID_DECISIONS))} — "
-        f"into {d}/{SIGNOFF_DECISION}. For an iterate, add the rationale (why rejected / "
-        f"what to change) on the lines below the token; for discontinue, the rationale (why "
-        f"discontinued / where the work goes instead). Do not edit §9 yourself; the "
-        "driver records it under a deterministic guard. When the decision is written, "
-        f"verify this leaf's exit contract with `/handoff {d.name}` — the rationale "
-        "lines are the carry-forward the driver folds into the next attempt's brief. "
-        "`/handoff` is your self-check; when the session ends, the driver reports a "
-        "missing or malformed decision to the human."
-    )
+def _signoff_prompt(d: Path, cfg: Config | None = None) -> str:
+    # Words in prompts/signoff.md (#316).
+    return prompts.load("signoff", cfg, "signoff").render(
+        bundle=str(d), bundle_name=d.name,
+        decisions=", ".join(sorted(VALID_DECISIONS)), decision_file=SIGNOFF_DECISION)
 
 
 def _stub_signoff(d: Path, cfg: Config) -> None:
@@ -4660,7 +4412,7 @@ def run_signoff_batch(cfg: Config, bundles: list[Path]) -> None:
         with handoff.session(cfg, "signoff", list(bundles)) as henv:
             # One session, several bundles: each bundle's own resolved checkout is
             # admitted, exactly once (#494) — a batch may span repos.
-            _invoke(cfg.signoff, cfg.root, _signoff_batch_prompt(bundles), cfg=cfg,
+            _invoke(cfg.signoff, cfg.root, _signoff_batch_prompt(bundles, cfg), cfg=cfg,
                     env=henv or None,
                     extra_argv=_bundle_grant(list(bundles), cfg,
                                              cfg.profile(cfg.signoff)))
@@ -4669,25 +4421,12 @@ def run_signoff_batch(cfg: Config, bundles: list[Path]) -> None:
         _stub_signoff(d, cfg)
 
 
-def _signoff_batch_prompt(bundles: list[Path]) -> str:
+def _signoff_batch_prompt(bundles: list[Path], cfg: Config | None = None) -> str:
+    # Words in prompts/signoff-batch.md (#316).
     listing = "\n".join(f"  - {d}" for d in bundles)
-    return (
-        "You are the Check sign-off leaf, in BATCH mode: this ONE session covers "
-        f"several bundles (cheap-first):\n{listing}\n"
-        "Work them in order. For EACH bundle, review its SUMMARY.md / patch.diff / "
-        "check-gates.md / check-review.md with the human, help clear that bundle's §6 "
-        "NEEDS-HUMAN items (`- [ ]` → `- [x]` only with their explicit OK), then write "
-        f"the agreed decision token — one of: {', '.join(sorted(VALID_DECISIONS))} — into "
-        f"THAT bundle's {SIGNOFF_DECISION} file **as soon as it is decided** (so if the "
-        "session ends early the finished bundles keep their decisions). Every write names "
-        "its own `issue_<id>` bundle — never leave an item ambient to the batch or write "
-        "it into the wrong bundle. Do not edit §9 yourself; the driver records it under a "
-        "deterministic guard. After EACH bundle's decision is written, verify it with "
-        "`/handoff issue_<id>` (one bundle per invocation — ids are required). That is "
-        "your self-check; when the session ends, the driver reports every listed bundle "
-        "still without a valid decision to the human. To stop early on purpose, record "
-        "why with `python3 .claude/hooks/handoff_guard.py --abandon \"<why>\"`."
-    )
+    return prompts.load("signoff-batch", cfg, "signoff").render(
+        listing=listing, decisions=", ".join(sorted(VALID_DECISIONS)),
+        decision_file=SIGNOFF_DECISION)
 
 
 def signoff_decision(d: Path) -> str:
@@ -4808,17 +4547,8 @@ def _act_prompt(cfg: Config, date: str, bundles: list[Path] | None = None) -> st
                                     # snapshot: the trend needs the months before (#306).
                                     trend=cost_mod.trend_lines(act_mod.frozen_bundles(cfg)),
                                     budgets=cost_mod.budgets(cfg.gates_checks))
-    return (
-        "You are the Act leaf — cross-cycle process review. Below is the read-only "
-        "index of frozen cycles and recurring signals. With the human, decide which "
-        "process deltas (spec template / ruleset / gates / agent skills) are sensible "
-        f"— suggest improvements ONLY if warranted. Append a dated entry for {date} to "
-        "process/act-log.md — when no delta is warranted, still append the dated entry "
-        "saying so (the exit contract requires the session to NAME the entry it wrote). "
-        f"Then verify with `/handoff {date}` — it checks the entry against the driver's "
-        "session-start baseline. Never re-decide a contribution's disposition."
-        "\n\n--- ACT INDEX ---\n" + index_md
-    )
+    # Words in prompts/act.md (#316).
+    return prompts.load("act", cfg, "act").render(date=date, index=index_md)
 
 
 def _stub_act(cfg: Config, date: str, bundles: list[Path] | None = None) -> None:
@@ -4864,20 +4594,13 @@ def run_publish(d: Path, cfg: Config) -> None:
 
 
 def _publish_prompt(d: Path, cfg: Config) -> str:
+    # The words live in prompts/publish.md (#316); this decides which pieces apply.
+    p = prompts.load("publish", cfg, "publisher")
     issue_id = d.name.removeprefix("issue_")
     target = brief.field(d / "brief.md", "repo + branch target", "target")
     pr_tpl = cfg.templates_dir / "pr-description.md.tpl"
     trailer = cfg.issue_trailer.format(id=issue_id) if cfg.issue_trailer else ""
-    trailer_line = (
-        f"The LAST line of commit-msg.txt is the issue trailer `{trailer}` (the T4 gate "
-        "enforces it), preceded by a blank line with NOTHING appended after it — do not "
-        "add a Co-Authored-By or any other trailer below it (a project may require the "
-        "trailer to stand alone as a blank-separated last line). If no tracker id is "
-        "assigned yet (the bundle id is not a real tracker number), OMIT the trailer "
-        "entirely rather than invent a placeholder — `pdca publish --no-issue` records "
-        "the contribution as id_pending for the human to fill the id in later. "
-        if trailer else ""
-    )
+    trailer_line = p.render("trailer_line", trailer=trailer) if trailer else ""
     # Only build the tracker link for a REAL ticket id — the bare ticket NUMBER (Mantis/GitHub
     # are numeric). A slug bundle (a fork issue, e.g. `820-build-toolchain-coverage`), a
     # `--no-issue` / id_pending placeholder (e.g. `PEND`), or any non-numeric id has no real
@@ -4887,37 +4610,11 @@ def _publish_prompt(d: Path, cfg: Config) -> str:
     real_ticket = issue_id.isdigit()
     issue_url = (cfg.issue_url_pattern.format(id=issue_id)
                  if cfg.issue_url_pattern and real_ticket else "")
-    link_clause = (
-        f" Put a clickable tracker link on the Summary's `Reported in [#{issue_id}]"
-        f"({issue_url})` line so a reader can click through. Keep the closing `Fixes` "
-        "trailer a BARE `#<id>` (never a Markdown link) — GitHub auto-closes only on a "
-        "bare id after the keyword, so a linked trailer silently fails to close the issue."
-        if issue_url else ""
-    )
-    return (
-        "You are the Publish leaf — the closing work of Check. The fix for issue "
-        f"{issue_id} is ACCEPTED; with the human, write TWO contribution artifacts in "
-        f"{d}, following the project's contributor rules (docs/INTEGRATION.md §4). "
-        f"Target: {target}. Read {d}/brief.md + {d}/build-notes.md + {d}/patch.diff for "
-        "content; cite the target source with `git -C <checkout>` (never `cd <checkout> "
-        f"&& git`). Also read {d}/SUMMARY.md §10 ('Act candidates'): fold any 'PR "
-        "description must include …' (or commit-scoped) note into the artifact you write "
-        "before drafting; a 'tracker-comment must include …' item is NOT yours (you write "
-        "only commit-msg.txt + pr-description.md) — leave it (#177).\n"
-        f"1) {d}/commit-msg.txt — a summary ≤70 chars, then a blank line, then the body "
-        f"wrapped ≤80; reference any other commit by its FULL hash. {trailer_line}\n"
-        f"2) {d}/pr-description.md — the Summary MUST open with a `**User impact:**` line "
-        "stating the bug's USER-VISIBLE effect (what the user experiences) BEFORE Root "
-        "cause, then the one-line change + What to look at (for non-implementors), then "
-        f"Root cause / Fix, then a Verification claim→evidence trail citing path:lines on "
-        f"the target branch; no internal jargon (see {pr_tpl}).{link_clause}\n"
-        "Write ONLY those two files. Do NOT push, branch, or open a PR — the driver's "
-        "`pdca publish` does the branch/apply/commit/push/draft-PR after you finish. "
-        f"When both are written, verify with `/handoff {d.name}` — it checks both "
-        "artifacts against the instance's deterministic contribution lint. That is your "
-        "self-check; when the session ends, the driver reports anything still unmet to "
-        "the human."
-    )
+    link_clause = (p.render("link_clause", issue_id=issue_id, issue_url=issue_url)
+                   if issue_url else "")
+    return p.render(issue_id=issue_id, bundle=str(d), bundle_name=d.name, target=target,
+                    pr_template=str(pr_tpl), trailer_line=trailer_line,
+                    link_clause=link_clause)
 
 
 def _stub_publish(d: Path, cfg: Config) -> None:
