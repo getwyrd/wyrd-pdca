@@ -5,33 +5,65 @@
 //!
 //! Every pass goes through `reconcile_step` with the contexts the deployed loop passes
 //! (`crates/server/src/custodian.rs`, `reaper_pass` and the GC pass, both through
-//! `reconcile_pass`): a **step** is the reconstruction context with the reaper's (cleanup, reaper,
-//! drain), a **GC pass** the GC context alone, one clock behind both. Objects are written,
+//! `reconcile_pass`): a **step** is the reconstruction context with the reaper's (reconstruction,
+//! reaper, the retirement leg — or, when the reaper refuses, the records drain alone — then the
+//! cleanup), a **GC pass** the GC context alone, one clock behind both. Objects are written,
 //! overwritten, unlinked, published and superseded by the production functions — the write path's
-//! metadata phases and fan-out, `metadata::unlink`, `commit_overwrite`, `create_session` and
-//! `complete_upload` — and restores go through `reconcile_after_restore`, over a real metadata
-//! backend (`RedbMetadataStore::in_memory()`) behind a wrapper that can interleave another writer
-//! with the cleanup's reads and commits, and a placement-aware chunk-store double.
+//! metadata phases and fan-out, `metadata::unlink`, `commit_overwrite`, `create_session`,
+//! `stage_part`, `commit_part`, `complete_upload` and `abort_session` — and restores go through
+//! `reconcile_after_restore`, over a real metadata backend (`RedbMetadataStore::in_memory()`)
+//! behind a wrapper that can interleave another writer with a step's reads and commits, and a
+//! placement-aware chunk-store double.
+//!
+//! **What holds which drain.** A refusing reaper ([`Rig::hold_drain`]) holds the session leg and
+//! the marking (`retire:bytes:`) drain, and nothing else: a refused step still drains
+//! `retire:records:` obligations. A leg that needs a published part's `part:`/`psum:` records left
+//! in place holds the records drain by its own commit fault ([`Rig::hold_records`]).
 //!
 //! **This file compiles against the base's public API.** It names no type this change adds: the
 //! cleanup's records are reached by their key bytes ([`MARKER_KEY`], [`LAP_KEY`]) and its verdicts
 //! through the audit seam ([`CLEANUP_AUDIT`]). The legs that need the cleanup's own types, or a
 //! window smaller than GC's 65,536 marks, are inline unit tests (`src/orphan_identity/tests.rs`):
-//! the record codecs and lap restarts (W1), K2, K3, K4, P2 and W2's window-ending key.
+//! the record codecs and lap restarts (W1), K2, K3, K4, P2, W2's window-ending key, a lap that
+//! met a block or an unreadable record windows before its end, and the damage-only rules.
 //!
 //! * **(G)** the gate: no valid marker, no marked reclaim (G1); the base's live gap, a Complete over
 //!   a flat and a segmented object carrying a stale mark (G2); a valid marker one grace old leaves
-//!   GC's keyed lookup as it was (G3).
-//! * **(D)** dispatch: a reaper refusal does not stop the cleanup (D1); the no-fleet step runs none
-//!   (D2); a cleanup fault costs the step nothing else (D3).
-//! * **(J)** the per-mark rules, J1–J8, J3a–c, J5a, J6a.
-//! * **(R)** races: a drop never lands over a namer that moved (R1, R3); a leave never rests on a
-//!   torn reading (R2).
-//! * **(K)** unreadable records block the marker until repaired (K1).
+//!   GC's keyed lookup as it was (G3); a marker certified while the clock ran ahead does not hold
+//!   the gate shut once the clock is set back (G4).
+//! * **(D)** dispatch: a reaper refusal does not stop the cleanup (D1); the no-fleet step runs
+//!   none, and refused it leaves the store byte-identical with a records obligation present (D2);
+//!   a cleanup fault costs the step nothing else, and a store fault inside a committed map's read
+//!   is the step's error, never a root read as naming nothing (D3); a refusal does not hold the
+//!   marker through a published upload's leftover records, the object unlinked or overwritten —
+//!   the records drain runs alone, within its own bounds and from its own position, and the
+//!   session record is untouched (D4) — nor through an ended upload's, left under a staged
+//!   repair's pre-mark by an Abort or by a Complete that left the part unnamed (D4b).
+//! * **(J)** the per-mark rules, J1–J8, J3a–d (J3d: an ended upload's part record is its teardown
+//!   obligation's namer, with four controls that still block), J5a with its step 7 (the supersede
+//!   inside the certifying step), J6a (a staged record the mark's own
+//!   obligation does not owe: of its own upload, and of another); J4's whole-chunk namer on the
+//!   staged side (a record that decodes with a placement no rule trusts, and one that does not
+//!   decode),
+//!   on the committed side under a mark's own obligation (J6), and with J5 on the obligation side
+//!   through a production Complete over a damaged map.
+//! * **(R)** races: a drop never lands over a namer that moved — the inode, or the `seg:` record
+//!   that named the position for a committed root or for a pending generation (R1, R3); a leave
+//!   never rests on a torn reading (R2) — a publish, a supersede and a part commit each land at
+//!   every boundary of the reading they move a namer across.
+//! * **(K)** unreadable records block the marker until repaired, the restore-fence record and a
+//!   session key that spells no upload included (K1); one pass names sixteen records on the audit
+//!   seam and counts the rest, and the exported counters count every record, named or not (K4).
 //! * **(P)** the lap completes past the scan cap (P1); one reading per class per pass (P3).
 //! * **(T)** restore invalidates the marker (T1), and lands between a certifying pass's reads and
-//!   its commit without a marker for the old generation (T2).
+//!   its commit without a marker for the old generation (T2) — a second restore of the same
+//!   backup, which writes the same fence bytes, included, and with it a lap begun again over the
+//!   restored store at the same clock reading.
 //! * **(W)** a lap record the walk could not have written, and malformed ledger keys, through steps.
+//!
+//! deferred: #660 — seeded Tier-0 DST of the cleanup's drops and certification. This file drives
+//! each race deterministically instead: the real racing writer runs at the exact read or commit
+//! boundary of the cleanup's pass, through the store wrapper (R1–R3, T2, D3).
 
 #![forbid(unsafe_code)]
 
@@ -44,6 +76,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
+use futures_util::stream;
 use tracing::field::{Field, Visit};
 use tracing::instrument::WithSubscriber;
 use tracing::Dispatch;
@@ -55,24 +88,32 @@ use wyrd_core::metadata::{
     EcScheme, InodeId, InodeRecord, InodeState, OrphanMark, SegmentGroup, SegmentNonce,
     SegmentRecord,
 };
+use wyrd_core::multipart::abort::abort_session;
+use wyrd_core::multipart::commit::commit_part;
 use wyrd_core::multipart::complete::{
     complete_upload, CompleteRequest, NamedParts, PublishRequest,
 };
 use wyrd_core::multipart::create::{create_session, CreateRequest, CreateRuntime};
+use wyrd_core::multipart::stage::{
+    stage_part, StageClock, StageOutcome, StageRequest, StageRuntime,
+};
 use wyrd_core::multipart::{
     decode_fence_generation, decode_part_record, decode_part_summary, decode_retire_obligation,
-    part_key, psum_key, retire_key, sidx_key, AttemptId, Budget, CompleteOutcome, CreateOutcome,
-    Digest, OwnedEntry, PartNumber, PartSummary, RetireMode, RetireToken, StagedPlacement,
-    UploadId,
+    mpu_key, part_key, psum_key, retire_key, sidx_key, AbortOutcome, AttemptId, Budget,
+    CompleteOutcome, CreateOutcome, Digest, OwnedEntry, PartNumber, PartSummary, RetireMode,
+    RetireToken, RetiredMap, StagedPlacement, UploadId, UploadPartOutcome, MAX_INFLIGHT_PARTS,
+    MAX_PART_CHUNKS,
 };
 use wyrd_core::placement::Topology;
+use wyrd_core::repair::enqueue_repair;
 use wyrd_core::write::{
     commit_create, commit_overwrite, intent, plan_write, release, write_fragments,
 };
 use wyrd_custodian::gc::W_WRITE_MILLIS;
 use wyrd_custodian::{
-    reconcile_after_restore, reconcile_step, Custodian, ExpiredPendingPolicy, FencedZone,
-    GcContext, ReaperContext, ReaperPolicy, ReconcileError, Reconciled, ReconstructionContext,
+    reconcile_after_restore, reconcile_step, Custodian, DurabilityTelemetry, ExpiredPendingPolicy,
+    ExporterConfig, FencedZone, GcContext, ReaperContext, ReaperPolicy, ReconcileError, Reconciled,
+    ReconstructionContext,
 };
 use wyrd_metadata_redb::RedbMetadataStore;
 use wyrd_testkit::{Clock, ManualClock};
@@ -89,6 +130,8 @@ const MARKER_KEY: &[u8] = b"custodian:orphan-identity-marker";
 const LAP_KEY: &[u8] = b"custodian:orphan-identity-lap";
 /// The restore fence's record (`MPUFENCE_KEY`).
 const FENCE_KEY: &[u8] = b"mpufence";
+/// The admission ledger (`MPUCTL_KEY`): the reaper's profile check is a step's first read of it.
+const MPUCTL_KEY: &[u8] = b"mpuctl";
 /// The audit target the cleanup names its blocks and drops on.
 const CLEANUP_AUDIT: &str = "wyrd.custodian.orphan_identity.audit";
 /// GC's audit target, where a held fragment's skip reason is named.
@@ -233,6 +276,23 @@ fn chunks_obligation(n: u64, chunks: &[ChunkRef]) -> (Vec<u8>, Bytes, String) {
     (key, Bytes::from(value), token.to_string())
 }
 
+/// A publication's records obligation for upload `id`, owing part 1's `part:`/`psum:` records —
+/// the `retire:records:` row a Complete installs for the part it published, under the epoch its
+/// fence opened: its key and value.
+fn records_obligation(id: &UploadId) -> (Vec<u8>, Bytes) {
+    let token = RetireToken::Session {
+        upload_id: id.clone(),
+        epoch: 1,
+        part: None,
+    };
+    let key = retire_key(RetireMode::Records, &token);
+    let value = r#"{"parts":[[1,1]]}"#;
+    let (mode, _, payload) = decode_retire_obligation(&key, value.as_bytes()).expect("valid");
+    assert!(matches!(mode, RetireMode::Records));
+    assert_eq!(md::encode(&payload), value.as_bytes(), "canonical");
+    (key, Bytes::from(value))
+}
+
 /// A profile admitting eight sessions; Complete and the part commit read no other cap of it.
 fn profile() -> Budget {
     let json = "{\"w_ref\":16,\"max_part_chunks\":1,\"max_parts_per_session\":1,\
@@ -266,7 +326,21 @@ async fn complete_on(
     named: &[u32],
     inode: InodeId,
 ) {
-    let list = NamedParts::new(named.iter().map(|&n| (part(n), digest_of(n))).collect()).unwrap();
+    let named: Vec<(u32, Digest)> = named.iter().map(|&n| (n, digest_of(n))).collect();
+    complete_with(meta, id, object, &named, inode).await;
+}
+
+/// [`complete_on`], naming each part by the digest given: a planted part's is [`digest_of`], a
+/// part the production `commit_part` wrote carries its content's.
+async fn complete_with(
+    meta: &RedbMetadataStore,
+    id: &UploadId,
+    object: &str,
+    named: &[(u32, Digest)],
+    inode: InodeId,
+) {
+    let list =
+        NamedParts::new(named.iter().map(|&(n, digest)| (part(n), digest)).collect()).unwrap();
     let request = CompleteRequest {
         bucket: BUCKET,
         parent: ROOT,
@@ -275,11 +349,8 @@ async fn complete_on(
         fenced_at_millis: 2_000,
         clock_source: "wall",
     };
-    let publish = PublishRequest {
-        fresh_inode: inode,
-        completed_at_millis: 3_000,
-    };
-    let outcome = complete_upload(meta, id, &request, &publish).await;
+    let publish = PublishRequest { fresh_inode: inode };
+    let outcome = complete_upload(meta, id, &request, &publish, || 3_000).await;
     assert!(
         matches!(outcome, Ok(CompleteOutcome::Published(_))),
         "{outcome:?}"
@@ -310,8 +381,8 @@ struct Counted {
 
 /// `RedbMetadataStore` behind a wrapper that tells the cleanup's reads from the other legs' — the
 /// cleanup is a step's last leg, and its first read of a record of its own is the lap record —
-/// and can run another writer at an instant of the cleanup's pass, fault one keyed read, and count
-/// the cleanup's reads.
+/// and can run another writer at an instant of the cleanup's pass, fault one keyed read or one of
+/// the cleanup's page reads, and count the cleanup's reads.
 struct Store {
     inner: Arc<RedbMetadataStore>,
     armed: Mutex<Option<(When, Action)>>,
@@ -321,9 +392,24 @@ struct Store {
     pages: Mutex<HashMap<Vec<u8>, usize>>,
     /// Fail the next keyed read of this key, once.
     faulting: Mutex<Option<Vec<u8>>>,
+    /// Fail the cleanup's next page read under this prefix, once.
+    faulting_page: Mutex<Option<Vec<u8>>>,
     /// Count the cleanup's reads from its read of the marker on, when armed.
     counting: Mutex<Option<Counted>>,
     count_next: AtomicBool,
+    /// Refuse every records step's commit ([`Rig::hold_records`]).
+    holding_records: AtomicBool,
+    /// The `retire:records:` obligations whose records step's commit is refused, by key
+    /// ([`Rig::hold_records_of`]).
+    held_obligations: Mutex<BTreeSet<Vec<u8>>>,
+    /// Run this once, at the step's first read of `mpuctl` ([`Rig::at_the_reapers_check`]).
+    at_mpuctl: Mutex<Option<Action>>,
+    /// Run this once, at the first commit that deletes the repair-queue entry of a chunk
+    /// ([`Rig::before_the_adoption`]).
+    before_adoption: Mutex<Option<Action>>,
+    /// Whether the next staged repair's adoption commit fails with a store fault
+    /// ([`Rig::fail_the_adoption`]).
+    failing_adoption: AtomicBool,
 }
 
 impl Store {
@@ -335,8 +421,14 @@ impl Store {
             in_cleanup: AtomicBool::new(false),
             pages: Mutex::new(HashMap::new()),
             faulting: Mutex::new(None),
+            faulting_page: Mutex::new(None),
             counting: Mutex::new(None),
             count_next: AtomicBool::new(false),
+            holding_records: AtomicBool::new(false),
+            held_obligations: Mutex::new(BTreeSet::new()),
+            at_mpuctl: Mutex::new(None),
+            before_adoption: Mutex::new(None),
+            failing_adoption: AtomicBool::new(false),
         }
     }
 
@@ -447,6 +539,13 @@ impl MetadataStore for Store {
         if key == MARKER_KEY && self.count_next.swap(false, Ordering::SeqCst) {
             *self.counting.lock().unwrap() = Some(Counted::default());
         }
+        if key == MPUCTL_KEY {
+            // The reaper's profile check: after the step's reconstruction, before its cleanup.
+            let action = self.at_mpuctl.lock().unwrap().take();
+            if let Some(action) = action {
+                action().await;
+            }
+        }
         if key == LAP_KEY {
             self.in_cleanup.store(true, Ordering::SeqCst);
         }
@@ -514,6 +613,19 @@ impl MetadataStore for Store {
                     }
                 }
             }
+            let faulting = {
+                let mut faulting = self.faulting_page.lock().unwrap();
+                match faulting
+                    .as_deref()
+                    .is_some_and(|under| prefix.starts_with(under))
+                {
+                    true => faulting.take(),
+                    false => None,
+                }
+            };
+            if faulting.is_some() {
+                return Err("injected: a page read of the cleanup's failed".into());
+            }
         }
         let (rows, next) = self.inner.scan_page(prefix, after, limit).await?;
         for (key, _) in &rows {
@@ -523,6 +635,39 @@ impl MetadataStore for Store {
     }
 
     async fn commit(&self, batch: WriteBatch) -> StoreResult<CommitOutcome> {
+        // A records step's batch is the one that requires its `retire:records:` obligation's
+        // exact bytes (`retirement.rs`, `visit`): refused, the drain holds that obligation as
+        // `commit-failed` and its `part:`/`psum:` records stay.
+        let records_step = batch
+            .preconditions
+            .iter()
+            .any(|p| p.key.starts_with(b"retire:records:") && p.expected.is_some());
+        if records_step && self.holding_records.load(Ordering::SeqCst) {
+            return Err("injected: the records step's commit was refused".into());
+        }
+        let held = {
+            let held = self.held_obligations.lock().unwrap();
+            batch
+                .preconditions
+                .iter()
+                .any(|p| p.expected.is_some() && held.contains(&p.key))
+        };
+        if held {
+            return Err("injected: this obligation's records step was refused".into());
+        }
+        // A staged repair's adoption is the batch that repoints a `part:` record and consumes a
+        // pre-mark it requires (`reconstruction/staged.rs`, `repair`).
+        let adoption = batch.puts.iter().any(|(key, _)| key.starts_with(b"part:"))
+            && batch.deletes.iter().any(|key| key.starts_with(b"orphan:"));
+        if adoption {
+            let action = self.before_adoption.lock().unwrap().take();
+            if let Some(action) = action {
+                action().await;
+            }
+            if self.failing_adoption.swap(false, Ordering::SeqCst) {
+                return Err("injected: the adoption's commit failed".into());
+            }
+        }
         let cleanup_drop = batch.preconditions.iter().any(|p| p.key == LAP_KEY)
             && batch.deletes.iter().any(|key| key.starts_with(b"orphan:"));
         if cleanup_drop {
@@ -793,8 +938,12 @@ struct Rig {
     clock: ManualClock,
     audit: Audit,
     /// Whether the reaper's profile is other than the stored one: every step's reaper then
-    /// refuses, and the retirement leg — the drain — does not run (`reconciliation.rs`, `reap`).
+    /// refuses, and the session leg and the marking (`retire:bytes:`) drain do not run
+    /// (`reconciliation.rs`, `reap`). The records drain still does.
     refusing: AtomicBool,
+    /// Whether each step's reconstruction context places every D server in a failure domain of its
+    /// own, which a staged repair needs to choose a destination ([`Rig::with_domains`]).
+    domains: AtomicBool,
 }
 
 impl Rig {
@@ -814,6 +963,7 @@ impl Rig {
             clock: ManualClock::new(T0),
             audit: Audit::default(),
             refusing: AtomicBool::new(false),
+            domains: AtomicBool::new(false),
         };
         rig.store
             .plant(vec![(
@@ -828,57 +978,102 @@ impl Rig {
         self.clock.now_millis()
     }
 
-    /// Hold the drain off: the reaper refuses every step from here on. Its refusal is a profile
-    /// other than the stored one, and none is stored before a first Create, so a caller makes a
-    /// session before its step.
+    /// Hold the **marking** drain and the session leg off: the reaper refuses every step from
+    /// here on. Its refusal is a profile other than the stored one, and none is stored before a
+    /// first Create, so a caller makes a session before its step. A refusal does **not** hold the
+    /// records drain — a refused step still retires a published upload's `part:`/`psum:` records
+    /// — so a leg that needs those left in place holds it too ([`Rig::hold_records`]).
     fn hold_drain(&self, held: bool) {
         self.refusing.store(held, Ordering::SeqCst);
+    }
+
+    /// Hold the **records** drain off, whatever the reaper answers: the store refuses every
+    /// records step's commit, so the drain holds each `retire:records:` obligation as
+    /// `commit-failed` and leaves its `part:`/`psum:` records where they are — the hold
+    /// `h_a_refused_commit_holds_its_obligation_only` pins (`tests/multipart_retirement_drain.rs`).
+    fn hold_records(&self, held: bool) {
+        self.store.holding_records.store(held, Ordering::SeqCst);
+    }
+
+    /// Hold the records drain off for the obligations at `keys` alone, the same way: each one's
+    /// records step loses its commit, and every other obligation drains.
+    fn hold_records_of(&self, keys: impl IntoIterator<Item = Vec<u8>>) {
+        *self.store.held_obligations.lock().unwrap() = keys.into_iter().collect();
+    }
+
+    /// Register every D server in a failure domain of its own (`d<id>`) for every step from here
+    /// on, as a deployed fleet is: the topology a staged repair chooses its destination from.
+    fn with_domains(&self) {
+        self.domains.store(true, Ordering::SeqCst);
+    }
+
+    /// The topology each step's reconstruction context carries.
+    fn topology(&self) -> Topology {
+        let mut topology = Topology::default();
+        if self.domains.load(Ordering::SeqCst) {
+            for server in self.fleet.ids() {
+                topology.register(server, format!("d{server}"));
+            }
+        }
+        topology
+    }
+
+    /// Run `action` once, inside the next step, at its first read of `mpuctl` — the reaper's
+    /// profile check, which comes after the step's reconstruction and before its cleanup.
+    fn at_the_reapers_check(&self, action: Action) {
+        *self.store.at_mpuctl.lock().unwrap() = Some(action);
+    }
+
+    /// Run `action` once, inside a step's reconstruction, after a staged repair has pre-marked
+    /// its destination and written the fragment and before its adoption commits.
+    fn before_the_adoption(&self, action: Action) {
+        *self.store.before_adoption.lock().unwrap() = Some(action);
+    }
+
+    /// Fail the next staged repair's adoption commit with a store fault, once: the fragment it
+    /// wrote and its pre-mark stay, and the session is as it was.
+    fn fail_the_adoption(&self) {
+        self.store.failing_adoption.store(true, Ordering::SeqCst);
     }
 
     /// One step as the deployed loop runs it (`reaper_pass` with the reconstruction context): a
     /// fresh leadership term and contexts, `now_millis` and the contexts' clock one source.
     async fn step(&self) -> Result<Reconciled, ReconcileError> {
         self.store.begin_step();
-        let (zone, custodian) = elect().await;
-        let servers = self.fleet.servers();
-        let fleet: Vec<(DServerId, &dyn ChunkStore)> = servers
-            .iter()
-            .map(|s| (s.id, s as &dyn ChunkStore))
-            .collect();
-        let topology = Topology::default();
-        let mut policy = ReaperPolicy::default();
-        if !self.refusing.load(Ordering::SeqCst) {
-            policy.profile = profile();
-        }
-        let ctx = ReconstructionContext {
-            meta: &self.store,
-            fleet: &fleet,
-            topology: &topology,
-            unreachable: &[],
-            clock: &self.clock,
-            staged_write_window_millis: W_WRITE_MILLIS,
-            operator_fleet_size: fleet.len(),
-            tombstone: policy.tombstone(),
-        };
-        let reaper = ReaperContext {
-            meta: &self.store,
-            clock: &self.clock,
-            clock_source: "wall",
-            policy: &policy,
-        };
-        let now = self.now();
-        reconcile_step(
-            &zone,
-            &custodian,
-            None,
-            None,
-            Some(&ctx),
-            None,
-            Some(&reaper),
-            now,
+        let refusing = self.refusing.load(Ordering::SeqCst);
+        step_in(
+            &self.store,
+            &self.fleet,
+            &self.clock,
+            refusing,
+            &self.topology(),
         )
         .with_subscriber(self.audit.dispatch())
         .await
+    }
+
+    /// One step as [`Rig::step`] runs it, under the audit capture **and** the real metrics bridge
+    /// (`DurabilityTelemetry`, the one `wyrd custodian` installs): its outcome, and the Prometheus
+    /// surface once it has ended — what an operator's scrape reads after that step.
+    async fn step_exported(&self) -> (Result<Reconciled, ReconcileError>, String) {
+        let telemetry = DurabilityTelemetry::new(ExporterConfig::Prometheus).unwrap();
+        let bridge = Dispatch::new(
+            tracing_subscriber::registry()
+                .with(self.audit.clone())
+                .with(telemetry.metrics_layer()),
+        );
+        // A second dispatcher stays registered while the step runs. With one alone, `tracing`
+        // settles a callsite's interest by the default of whichever thread reaches it first, so
+        // the counters' callsites would depend on what the other legs' threads were doing.
+        let _second = Dispatch::new(tracing_subscriber::registry());
+        self.store.begin_step();
+        let refusing = self.refusing.load(Ordering::SeqCst);
+        let topology = self.topology();
+        let outcome = step_in(&self.store, &self.fleet, &self.clock, refusing, &topology)
+            .with_subscriber(bridge)
+            .await;
+        telemetry.flush().unwrap();
+        (outcome, telemetry.gather_prometheus().unwrap())
     }
 
     /// One GC pass over the whole fleet at the clock's reading.
@@ -1012,6 +1207,59 @@ impl Rig {
         complete_on(&self.store.inner, id, object, named, inode).await;
     }
 
+    /// Part `n` of `id`, one RS(2,1) chunk with id `chunk`, staged and committed by the production
+    /// `stage_part` and `commit_part`: its fragments are real erasure-coded shards on the fleet,
+    /// one D server each. The chunk as its `part:` record names it, and the part's digest.
+    async fn commit_staged_part(
+        &self,
+        id: &UploadId,
+        n: u32,
+        chunk: ChunkId,
+    ) -> (ChunkRef, Digest) {
+        let mut topology = Topology::default();
+        for server in self.fleet.ids() {
+            topology.register(server, format!("d{server}"));
+        }
+        let attempt_id = attempt(u64::from(n));
+        let request = StageRequest {
+            upload_id: id,
+            part_number: part(n),
+            attempt_id: &attempt_id,
+            max_inflight_parts: MAX_INFLIGHT_PARTS,
+            lease_ttl_millis: 10_000,
+            chunk_size: 32,
+            scheme: RS21,
+            topology: &topology,
+            write_window_millis: 3_000,
+            max_part_chunks: MAX_PART_CHUNKS,
+            body_idle_millis: 1_000_000,
+        };
+        let mut runtime = Staging {
+            clock: self.clock.clone(),
+            next_chunk: chunk - 1,
+        };
+        let body: StoreResult<Bytes> = Ok(Bytes::from(vec![n as u8; 24]));
+        let staged = stage_part(
+            &*self.store.inner,
+            &self.fleet,
+            &mut runtime,
+            &request,
+            stream::iter(vec![body]),
+        )
+        .await;
+        let Ok(StageOutcome::Staged(staged)) = staged else {
+            panic!("part {n} stages: {staged:?}")
+        };
+        let chunks = staged.chunks().to_vec();
+        assert_eq!(chunks.len(), 1, "one chunk a part");
+        assert_eq!(chunks[0].id, chunk);
+        let committed = commit_part(&*self.store.inner, &runtime, *staged).await;
+        let Ok(UploadPartOutcome::Committed { digest, .. }) = committed else {
+            panic!("part {n} commits: {committed:?}")
+        };
+        (chunks[0].clone(), digest)
+    }
+
     /// The records drain's exact deletes for session `id`'s published parts: its `part:` and
     /// `psum:` records (`retirement.rs`, `parts_step`) and the records obligation that owed them.
     async fn retire_records(&self, id: &UploadId) {
@@ -1138,7 +1386,69 @@ impl Rig {
     }
 }
 
-/// The production overwrite of `inode` on `meta` with one chunk `id`, written to `fleet`.
+/// One step as the deployed loop runs it over `meta` (`reaper_pass` with the reconstruction
+/// context): a fresh leadership term and contexts, `now_millis` and the contexts' clock one
+/// source. `refusing` sizes the reaper for a profile other than the stored one.
+async fn step_over(
+    meta: &dyn MetadataStore,
+    fleet: &Fleet,
+    clock: &ManualClock,
+    refusing: bool,
+) -> Result<Reconciled, ReconcileError> {
+    step_in(meta, fleet, clock, refusing, &Topology::default()).await
+}
+
+/// [`step_over`], its reconstruction context carrying `topology`.
+async fn step_in(
+    meta: &dyn MetadataStore,
+    fleet: &Fleet,
+    clock: &ManualClock,
+    refusing: bool,
+    topology: &Topology,
+) -> Result<Reconciled, ReconcileError> {
+    let (zone, custodian) = elect().await;
+    let servers = fleet.servers();
+    let fleet: Vec<(DServerId, &dyn ChunkStore)> = servers
+        .iter()
+        .map(|s| (s.id, s as &dyn ChunkStore))
+        .collect();
+    let mut policy = ReaperPolicy::default();
+    if !refusing {
+        policy.profile = profile();
+    }
+    let ctx = ReconstructionContext {
+        meta,
+        fleet: &fleet,
+        topology,
+        unreachable: &[],
+        clock,
+        staged_write_window_millis: W_WRITE_MILLIS,
+        operator_fleet_size: fleet.len(),
+        tombstone: policy.tombstone(),
+    };
+    let reaper = ReaperContext {
+        meta,
+        clock,
+        clock_source: "wall",
+        policy: &policy,
+    };
+    let now = clock.now_millis();
+    reconcile_step(
+        &zone,
+        &custodian,
+        None,
+        None,
+        Some(&ctx),
+        None,
+        Some(&reaper),
+        now,
+    )
+    .await
+}
+
+/// The production overwrite of `inode` on `meta` with one chunk `id`, written to `fleet` and
+/// stamped `at` as both gateway PUT paths stamp theirs: an overwrite with no time over a version
+/// that has one — a Complete's — is refused (`metadata::overwrite_modified`).
 async fn overwrite_on(
     meta: &RedbMetadataStore,
     fleet: &Fleet,
@@ -1148,7 +1458,8 @@ async fn overwrite_on(
 ) {
     let prior: InodeRecord =
         md::decode(&meta.get(&md::inode_key(inode)).await.unwrap().unwrap()).unwrap();
-    let plan = plan_write(b"abcd", 4, RS21, || id).unwrap();
+    let mut plan = plan_write(b"abcd", 4, RS21, || id).unwrap();
+    plan.object_meta.modified = Some(at);
     intent(meta, &plan, at + GRACE).await.unwrap();
     write_fragments(fleet, &plan).await.unwrap();
     let landed = commit_overwrite(meta, inode, &prior, &plan, at)
@@ -1315,6 +1626,40 @@ async fn g3_a_valid_marker_one_grace_old_leaves_the_keyed_lookup_as_it_was() {
     );
 }
 
+/// **(G4)** A marker certified while the loop clock ran ahead does not hold the gate shut once
+/// the clock is set back. A lap certifies at a jumped clock, so its marker names an instant the
+/// corrected clock will not reach for a thousand grace windows; an object is then unlinked. The
+/// cleanup sees the marker's instant ahead of its clock by more than the skew budget, names it,
+/// and walks again; the new marker names the corrected clock, and GC reclaims the unlinked
+/// fragments one grace window from then, never earlier.
+#[tokio::test]
+async fn g4_a_marker_certified_ahead_of_the_clock_is_walked_again() {
+    let rig = Rig::new().await;
+    let doomed = positions(&rig.object("photos/g4", 530, 53_000, 1).await);
+    rig.clock.set(T0 + 1_000 * GRACE);
+    rig.certify(2).await;
+    let (_, ahead) = rig.marker().await.unwrap();
+    assert!(ahead >= T0 + 1_000 * GRACE, "certified at the jumped clock");
+
+    rig.clock.set(T0);
+    rig.audit.take();
+    rig.unlink("photos/g4", rig.now()).await;
+    rig.full_passes_until_gone(&doomed, GRACE / 2, 6, T0 + GRACE)
+        .await;
+    let (_, certified) = rig.marker().await.unwrap();
+    assert!(
+        certified < T0 + GRACE,
+        "walked again on the corrected clock: {certified}"
+    );
+    let events = rig.audit.take();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.get("action").map(String::as_str) == Some("marker-ahead-of-clock")),
+        "the marker ahead of the clock is named: {events:?}"
+    );
+}
+
 // ─────────────────────────────── (D) dispatch ───────────────────────────────
 
 /// **(D1)** A reaper refusal does not stop the cleanup. The stored `mpuctl` ledger names the rig's
@@ -1384,10 +1729,63 @@ async fn d2_the_no_fleet_step_runs_no_cleanup() {
     assert!(rig.audit.take().is_empty(), "no cleanup pass ran");
 }
 
+/// **(D2)** A **refused** no-fleet step leaves the store byte-identical, a `retire:records:`
+/// obligation present: the production Complete's, owing its published part's `part:`/`psum:`
+/// records. No records drain, no cleanup, no record of either — as the operator one-shot's refusal
+/// leaves the store on the base (`crates/server/tests/multipart_reaper.rs`,
+/// `profile_mismatch_signals_and_mutates_nothing`). The obligation was drainable all along: the
+/// same step with the reaper admitted retires those records.
+#[tokio::test]
+async fn d2_a_refused_no_fleet_step_leaves_the_store_byte_identical() {
+    let rig = Rig::new().await;
+    let id = rig.session(1, "photos/d2r").await;
+    let chunks = chunks_from(6_050, 1);
+    rig.plant_parts(&id, &[(1, chunks.clone())]).await;
+    rig.complete(&id, "photos/d2r", &[1], 55).await;
+    let owed = rig.store.under(b"retire:records:").await;
+    assert_eq!(owed.len(), 1, "the Complete's records obligation");
+    rig.plant_mark(positions(&chunks)[0], legacy(STALE)).await;
+    let before = image_of(&rig.store.inner).await;
+    rig.audit.take();
+
+    for _ in 0..2 {
+        assert_eq!(
+            no_fleet_step_as(&rig, true).await,
+            Reconciled::Blocked,
+            "the reaper refuses"
+        );
+        assert_eq!(
+            image_of(&rig.store.inner).await,
+            before,
+            "a refused no-fleet step writes nothing"
+        );
+    }
+    assert!(rig.audit.take().is_empty(), "no cleanup pass ran");
+
+    for _ in 0..3 {
+        no_fleet_step_as(&rig, false).await;
+    }
+    assert_eq!(
+        rig.store.value(&part_key(&id, part(1))).await,
+        None,
+        "admitted, the same step drains the records"
+    );
+    assert!(rig.store.under(b"retire:records:").await.is_empty());
+    assert_eq!(rig.marker().await, None);
+    assert_eq!(rig.store.value(LAP_KEY).await, None);
+}
+
 async fn no_fleet_step(rig: &Rig) -> Reconciled {
+    no_fleet_step_as(rig, false).await
+}
+
+/// The no-fleet step, its reaper sized for the stored profile or — `refusing` — for another.
+async fn no_fleet_step_as(rig: &Rig, refusing: bool) -> Reconciled {
     let (zone, custodian) = elect().await;
     let mut policy = ReaperPolicy::default();
-    policy.profile = profile();
+    if !refusing {
+        policy.profile = profile();
+    }
     let reaper = ReaperContext {
         meta: &rig.store,
         clock: &rig.clock,
@@ -1442,6 +1840,514 @@ async fn d3_a_cleanup_fault_costs_the_step_nothing_else() {
         rig.marker().await.is_some(),
         "the next step's cleanup certified"
     );
+}
+
+/// **(D3)** A store fault **inside a committed map's read** — the page read of a segmented root's
+/// `seg:` records fails — is the step's error, never a root read as naming nothing. A stale mark
+/// sits on one of that object's fragments: were the fault taken for "no such generation", nothing
+/// would name the position, the mark would be left as unnamed, and the lap would certify over a
+/// live fragment's mark. The pass instead ends there: no drop, no marker, the mark as it was. The
+/// next step reads the map whole, drops the mark and certifies, and GC never reclaims the
+/// fragment.
+#[tokio::test]
+async fn d3_a_store_fault_inside_a_committed_maps_read_is_the_steps_error() {
+    let rig = Rig::new().await;
+    let (chunks, _) = rig.publish_segmented(1, "photos/d3s", 61, 6_300).await;
+    let at = positions(&chunks);
+    rig.plant_mark(at[5], legacy(STALE)).await;
+    *rig.store.faulting_page.lock().unwrap() = Some(b"seg:".to_vec());
+
+    let fault = rig
+        .step()
+        .await
+        .expect_err("the cleanup's fault is the step's error");
+    assert!(fault.to_string().contains("injected"), "{fault}");
+    assert_eq!(
+        *rig.store.faulting_page.lock().unwrap(),
+        None,
+        "the fault was the cleanup's own read of the map"
+    );
+    let events = rig.audit.take();
+    assert!(!dropped(at[5], &events), "{events:?}");
+    assert_eq!(rig.mark(at[5]).await, Some(legacy(STALE)));
+    assert_eq!(rig.marker().await, None);
+
+    rig.step().await.expect("the next step runs");
+    let events = rig.audit.take();
+    assert!(dropped(at[5], &events), "{events:?}");
+    assert_eq!(rig.mark(at[5]).await, None);
+    assert!(
+        rig.marker().await.is_some(),
+        "the next step's cleanup certified"
+    );
+    rig.clock.advance(3 * GRACE);
+    rig.gc().await;
+    rig.assert_kept(&at);
+}
+
+/// (D4) One run. A plain object from `commit_create`, and a one-part upload staged, committed and
+/// published under a new key by the production `stage_part`, `commit_part` and `complete_upload`:
+/// that Complete installs only its `retire:records:` obligation, owing the part's `part:`/`psum:`
+/// records. No mark is planted. From there every step's reaper refuses. The plain object is
+/// unlinked, and the published one unlinked too or — `overwrite` — overwritten in place, each by
+/// its production path, which marks the fragments. Then full passes, the clock advancing one grace
+/// window after each.
+///
+/// - The first step's records drain retires the upload's `part:`/`psum:` records and their
+///   obligation, under the refusal, and its lap writes the marker.
+/// - Both objects' fragments are reclaimed in the second full pass: no earlier than their own
+///   marks' grace, nor than the marker's certification plus one grace window.
+/// - Every step answers `Blocked`, and the upload's `mpu:` session record is byte-identical after
+///   every one: the refusal still holds the session leg.
+async fn d4_run(overwrite: bool) {
+    let label = if overwrite { "overwrite" } else { "unlink" };
+    let rig = Rig::new().await;
+    let plain = positions(&rig.object("photos/d4-plain", 51, 5_100, 1).await);
+    let id = rig.session(1, "photos/d4").await;
+    let (chunk, digest) = rig.commit_staged_part(&id, 1, 5_200).await;
+    complete_with(&rig.store.inner, &id, "photos/d4", &[(1, digest)], 52).await;
+    let published = positions(&[chunk]);
+    let owed = rig.store.under(b"retire:").await;
+    assert!(
+        owed.len() == 1 && owed.keys().all(|key| key.starts_with(b"retire:records:s:")),
+        "{label}: the Complete installs its records obligation alone: {:?}",
+        owed.keys().map(|key| name(key)).collect::<Vec<_>>()
+    );
+    assert!(
+        rig.store.under(b"orphan:").await.is_empty(),
+        "{label}: no mark is planted"
+    );
+    let session_key = mpu_key(&id);
+    let session = rig
+        .store
+        .value(&session_key)
+        .await
+        .expect("the session record");
+
+    rig.hold_drain(true);
+    let moved_at = rig.now();
+    rig.unlink("photos/d4-plain", moved_at).await;
+    if overwrite {
+        overwrite_on(&rig.store.inner, &rig.fleet, 52, 5_300, moved_at).await;
+    } else {
+        rig.unlink("photos/d4", moved_at).await;
+    }
+    let watched: Vec<Position> = plain.iter().chain(&published).copied().collect();
+
+    let mut certified = None;
+    for pass in 1..=4 {
+        assert_eq!(
+            rig.step().await.unwrap(),
+            Reconciled::Blocked,
+            "{label}: the reaper refuses"
+        );
+        assert_eq!(
+            rig.store.value(&session_key).await,
+            Some(session.clone()),
+            "{label}: the refusal holds the session leg"
+        );
+        if pass == 1 {
+            for key in [part_key(&id, part(1)), psum_key(&id, part(1))] {
+                assert_eq!(
+                    rig.store.value(&key).await,
+                    None,
+                    "{label}: {} retired under the refusal",
+                    name(&key)
+                );
+            }
+            assert!(rig.store.under(b"retire:records:").await.is_empty());
+            let marker = rig.marker().await;
+            let Some((_, at)) = marker else {
+                panic!("{label}: no marker after one step: {:?}", rig.audit.take())
+            };
+            certified = Some(at);
+        }
+        let certified = certified.expect("certified in the first step");
+        let mut stamps = HashMap::new();
+        for &position in &watched {
+            if let Some(stored) = rig.mark(position).await {
+                let mark = decode_orphan_mark(&stored).expect("a production mark");
+                stamps.insert(position, mark.orphaned_at_millis());
+            }
+        }
+        let held: Vec<Position> = watched
+            .iter()
+            .copied()
+            .filter(|&position| rig.fleet.holds(position))
+            .collect();
+        rig.gc().await;
+        let now = rig.now();
+        for position in held.into_iter().filter(|&p| !rig.fleet.holds(p)) {
+            let stamp = stamps
+                .get(&position)
+                .unwrap_or_else(|| panic!("{label}: {position:?} reclaimed with no mark"));
+            assert!(
+                now >= stamp + GRACE,
+                "{label}: {position:?} reclaimed at {now}, marked {stamp}"
+            );
+            assert!(
+                now >= certified + GRACE,
+                "{label}: {position:?} reclaimed at {now}, certified {certified}"
+            );
+        }
+        if watched.iter().all(|&position| !rig.fleet.holds(position)) {
+            assert_eq!(pass, 2, "{label}: one grace window after the marker");
+            return;
+        }
+        rig.clock.advance(GRACE);
+    }
+    panic!(
+        "{label}: {watched:?} not all reclaimed: {:?}",
+        rig.audit.take()
+    );
+}
+
+/// **(D4)** A reaper refusal does not hold the marker through a published upload's leftover
+/// records: both objects unlinked.
+#[tokio::test]
+async fn d4_a_refusal_does_not_hold_the_marker_through_a_published_uploads_records() {
+    d4_run(false).await;
+}
+
+/// **(D4)** The same, the published object overwritten in place instead of unlinked.
+#[tokio::test]
+async fn d4_a_refusal_does_not_hold_the_marker_through_an_overwritten_uploads_records() {
+    d4_run(true).await;
+}
+
+/// **(D4, the drain's bounds)** A refused step's records drain walks the `retire:records:` range
+/// alone, from a position of its own, within the ledger walk's per-pass budgets (16 steps a pass,
+/// `retirement.rs`, `STEPS_PER_PASS`).
+///
+/// 41 publications' records obligations — one a production Complete's, which the other forty are
+/// spelled after — and 20 marking (`retire:bytes:`) obligations. The first 20 records obligations
+/// in key order lose their step's commit: more than one pass's steps, at the head of the range.
+///
+/// - One lap of refused steps — `⌈41 / 16⌉ = 3` of them — retires every obligation behind the
+///   held ones, with its `part:`/`psum:` records: the walk resumes after the last obligation it
+///   visited, so the held head cannot starve the rest. The first step stops at the sixteenth.
+/// - No refused step moves the whole walk's position (`custodian:retire-cursor`), steps a marking
+///   obligation, or writes a mark.
+/// - Released, the held obligations drain in `⌈20 / 16⌉ = 2` more refused steps.
+/// - Then the reaper is admitted: the whole walk runs from its own position — the head — and
+///   never moves the records drain's.
+#[tokio::test]
+async fn d4_the_refused_records_drain_keeps_its_own_position_and_steps_no_marking_obligation() {
+    const PLANTED: u64 = 40;
+    const HELD: usize = 20;
+    const MARKING: u64 = 20;
+    const WALK: &[u8] = b"custodian:retire-cursor";
+    const RECORDS_WALK: &[u8] = b"custodian:retire-records-cursor";
+    let rig = Rig::new().await;
+    let id = rig.session(1, "photos/d4-bounds").await;
+    rig.plant_parts(&id, &[(1, chunks_from(59_000, 1))]).await;
+    rig.complete(&id, "photos/d4-bounds", &[1], 56).await;
+    let (key, value) = records_obligation(&id);
+    assert_eq!(
+        rig.store.under(b"retire:records:").await,
+        BTreeMap::from([(key, value)]),
+        "the planted obligations are spelled as a Complete's"
+    );
+    // Each records obligation's key, with the `part:` and `psum:` records it owes.
+    let owes = |id: &UploadId| {
+        (
+            records_obligation(id).0,
+            [part_key(id, part(1)), psum_key(id, part(1))],
+        )
+    };
+    let mut records = BTreeMap::from([owes(&id)]);
+    for n in 0..PLANTED {
+        let id = upload(0xd4_0000 + n);
+        rig.plant_parts(&id, &[(1, chunks_from(60_000 + ChunkId::from(n), 1))])
+            .await;
+        let (key, value) = records_obligation(&id);
+        rig.store.plant(vec![(key, value)]).await;
+        records.extend([owes(&id)]);
+    }
+    for n in 0..MARKING {
+        let chunks = chunks_from(61_000 + ChunkId::from(n), 1);
+        rig.fleet.store_all(&chunks);
+        let (key, value, _) = chunks_obligation(0xd4_1000 + n, &chunks);
+        rig.store.plant(vec![(key, value)]).await;
+    }
+    let owed: Vec<Vec<u8>> = rig
+        .store
+        .under(b"retire:records:")
+        .await
+        .into_keys()
+        .collect();
+    assert_eq!(owed.len(), PLANTED as usize + 1);
+    let marking = rig.store.under(b"retire:bytes:").await;
+    assert_eq!(marking.len(), MARKING as usize);
+    rig.hold_drain(true);
+    rig.hold_records_of(owed[..HELD].iter().cloned());
+
+    for step in 1..=owed.len().div_ceil(16) {
+        assert_eq!(
+            rig.step().await.unwrap(),
+            Reconciled::Blocked,
+            "step {step}"
+        );
+        if step == 1 {
+            assert_eq!(
+                rig.store.value(RECORDS_WALK).await.as_deref(),
+                Some(owed[15].as_slice()),
+                "sixteen steps spent on the held head: the next pass resumes after it"
+            );
+        }
+        assert_eq!(
+            rig.store.under(b"retire:bytes:").await,
+            marking,
+            "step {step}: no marking obligation is stepped"
+        );
+        assert_eq!(
+            rig.store.value(WALK).await,
+            None,
+            "step {step}: the whole walk's position is not the records drain's to move"
+        );
+    }
+    let left: Vec<Vec<u8>> = rig
+        .store
+        .under(b"retire:records:")
+        .await
+        .into_keys()
+        .collect();
+    assert_eq!(left, owed[..HELD], "one lap retires all but the held ones");
+    let held: BTreeSet<Vec<u8>> = owed[..HELD]
+        .iter()
+        .flat_map(|key| records[key].iter().cloned())
+        .collect();
+    let mut kept = BTreeSet::new();
+    for prefix in [b"part:", b"psum:"] {
+        kept.extend(rig.store.under(prefix).await.into_keys());
+    }
+    assert_eq!(
+        kept, held,
+        "the records each held obligation owes, and no other"
+    );
+    assert!(
+        rig.store.under(b"orphan:").await.is_empty(),
+        "the records drain writes no mark"
+    );
+
+    rig.hold_records_of([]);
+    for _ in 0..HELD.div_ceil(16) {
+        assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked);
+    }
+    for prefix in [&b"retire:records:"[..], b"part:", b"psum:"] {
+        assert!(
+            rig.store.under(prefix).await.is_empty(),
+            "{}: drained under the refusal",
+            name(prefix)
+        );
+    }
+    assert_eq!(rig.store.under(b"retire:bytes:").await, marking);
+    assert_eq!(rig.store.value(WALK).await, None);
+
+    let records_walk = rig.store.value(RECORDS_WALK).await;
+    rig.hold_drain(false);
+    rig.step().await.expect("the admitted step runs");
+    let resumes = rig.store.value(WALK).await;
+    assert!(
+        resumes.is_some_and(|at| marking.contains_key(at.as_ref())),
+        "the whole walk began at the head and stopped inside the marking range"
+    );
+    assert_eq!(
+        rig.store.value(RECORDS_WALK).await,
+        records_walk,
+        "the whole walk never moves the records drain's position"
+    );
+}
+
+/// (D4b) One run. An `Open` upload's part, staged and committed by the production `stage_part` and
+/// `commit_part`, loses a fragment from a server that is still up, and scrub's repair obligation
+/// is queued. No mark is planted. Every step's reaper refuses from there. The first step's
+/// reconstruction rebuilds the fragment **in place** — it pre-marks the part's own position
+/// (`reconstruction/staged.rs`, `repair`), then writes the fragment — and before its adoption
+/// commits, the session ends by a production path: Abort, or — `unnamed` — a Complete that names
+/// another part and leaves this one unnamed. The adoption loses, so the pre-mark and the part
+/// record both stay, and the one obligation owing the record is the teardown's `retire:bytes:`
+/// one, whose drain the refusal pauses. A plain object is unlinked beside it; then full passes,
+/// the clock advancing one grace window after each.
+///
+/// - That same step's lap drops the pre-mark — its part record is the teardown's namer, through a
+///   trusted placement — and writes the marker.
+/// - The plain object's fragments are reclaimed in the second full pass: no earlier than their
+///   own marks' grace, nor than the marker's certification plus one grace window.
+/// - The rebuilt fragment, which the part record still names, is never reclaimed while the reaper
+///   refuses.
+/// - Once the refusal ends the teardown marks the position afresh under its own token, and GC
+///   reclaims the part's fragments no earlier than that mark's grace.
+async fn d4b_run(unnamed: bool) {
+    let label = if unnamed {
+        "left unnamed by Complete"
+    } else {
+        "Abort"
+    };
+    let rig = Rig::new().await;
+    rig.with_domains();
+    let plain = positions(&rig.object("photos/d4b-plain", 53, 5_400, 1).await);
+    let id = rig.session(1, "photos/d4b").await;
+    let mut named = Vec::new();
+    let n = if unnamed {
+        let (_, digest) = rig.commit_staged_part(&id, 1, 5_500).await;
+        named.push((1, digest));
+        2
+    } else {
+        1
+    };
+    let (chunk, _) = rig.commit_staged_part(&id, n, 5_600).await;
+    let at = positions(std::slice::from_ref(&chunk));
+    let lost = at[2];
+    assert!(
+        rig.fleet.take(lost.0, lost.1).is_some(),
+        "{label}: the fragment was there to lose"
+    );
+    enqueue_repair(&*rig.store.inner, chunk.id, "scrub")
+        .await
+        .expect("scrub's obligation is queued");
+    let record = part_key(&id, part(n));
+    let part_record = rig.store.value(&record).await.expect("the part record");
+    assert!(
+        rig.store.under(b"orphan:").await.is_empty(),
+        "{label}: no mark is planted"
+    );
+
+    rig.hold_drain(true);
+    let premark: Arc<Mutex<Option<Bytes>>> = Arc::default();
+    let (meta, fleet) = (rig.store.inner.clone(), rig.fleet.clone());
+    let (ending, seen) = (id.clone(), premark.clone());
+    rig.before_the_adoption(Box::new(move || {
+        Box::pin(async move {
+            assert!(
+                fleet.holds(lost),
+                "the fragment is written before the adoption"
+            );
+            *seen.lock().unwrap() = meta.get(&mark_key(lost)).await.unwrap();
+            if unnamed {
+                complete_with(&meta, &ending, "photos/d4b", &named, 54).await;
+            } else {
+                let ended = abort_session(&*meta, &ending)
+                    .await
+                    .expect("the Abort runs");
+                assert!(matches!(ended, AbortOutcome::Fenced), "{ended:?}");
+            }
+        })
+    }));
+    let unlinked_at = rig.now();
+    rig.unlink("photos/d4b-plain", unlinked_at).await;
+
+    let mut certified = None;
+    for pass in 1..=3 {
+        assert_eq!(
+            rig.step().await.unwrap(),
+            Reconciled::Blocked,
+            "{label}: the reaper refuses"
+        );
+        if pass == 1 {
+            let events = rig.audit.take();
+            let written = premark.lock().unwrap().take();
+            let written = written.unwrap_or_else(|| panic!("{label}: no pre-mark at the adoption"));
+            let written = decode_orphan_mark(&written).expect("the repair's pre-mark");
+            let moved = format!("replace:{}:", wyrd_traits::chunk_hex(chunk.id));
+            assert!(
+                written
+                    .event()
+                    .is_some_and(|event| event.starts_with(&moved)),
+                "{label}: the staged repair's own pre-mark: {written:?}"
+            );
+            assert_eq!(
+                rig.store.value(&record).await,
+                Some(part_record.clone()),
+                "{label}: the adoption lost, so the part record keeps its bytes"
+            );
+            let owing = rig.store.under(b"retire:bytes:").await;
+            assert_eq!(owing.len(), 1, "{label}: the teardown's obligation alone");
+            assert!(
+                rig.store.under(b"retire:records:").await.is_empty(),
+                "{label}: nothing is left for the records drain"
+            );
+            assert!(dropped(lost, &events), "{label}: {events:?}");
+            assert_eq!(
+                rig.mark(lost).await,
+                None,
+                "{label}: the pre-mark is dropped"
+            );
+            let marker = rig.marker().await;
+            let Some((_, at)) = marker else {
+                panic!("{label}: no marker after one step: {events:?}")
+            };
+            certified = Some(at);
+        }
+        let certified = certified.expect("certified in the first step");
+        let held: Vec<Position> = plain
+            .iter()
+            .copied()
+            .filter(|&position| rig.fleet.holds(position))
+            .collect();
+        rig.gc().await;
+        let now = rig.now();
+        for position in held.into_iter().filter(|&p| !rig.fleet.holds(p)) {
+            assert!(
+                now >= unlinked_at + GRACE,
+                "{label}: {position:?} reclaimed at {now}, unlinked {unlinked_at}"
+            );
+            assert!(
+                now >= certified + GRACE,
+                "{label}: {position:?} reclaimed at {now}, certified {certified}"
+            );
+        }
+        assert_eq!(
+            plain.iter().all(|&position| !rig.fleet.holds(position)),
+            pass >= 2,
+            "{label}: the plain object goes one grace window after the marker (pass {pass})"
+        );
+        rig.assert_kept(&at);
+        rig.clock.advance(GRACE);
+    }
+    assert!(
+        rig.store.value(&record).await.is_some(),
+        "{label}: the refusal held the teardown"
+    );
+
+    // The refusal ends: the teardown marks before it deletes.
+    rig.hold_drain(false);
+    let ended_at = rig.now();
+    let owing = rig.store.under(b"retire:bytes:").await;
+    let token =
+        name(&owing.keys().next().expect("the teardown's obligation")["retire:bytes:".len()..]);
+    rig.step().await.expect("the step never fails");
+    let fresh = rig.mark(lost).await;
+    let fresh = fresh.unwrap_or_else(|| panic!("{label}: the teardown marks the position"));
+    let fresh = decode_orphan_mark(&fresh).expect("the teardown's mark");
+    assert_eq!(fresh.event(), Some(token.as_str()), "{label}");
+    assert!(
+        fresh.orphaned_at_millis() >= ended_at,
+        "{label}: a fresh mark: {fresh:?}"
+    );
+    rig.gc().await;
+    rig.assert_kept(&at);
+    rig.full_passes_until_gone(&at, GRACE / 2, 12, ended_at + GRACE)
+        .await;
+    assert_eq!(
+        rig.store.value(&record).await,
+        None,
+        "{label}: the teardown retired the record"
+    );
+}
+
+/// **(D4b)** Nor does a refusal hold the marker through an ended upload's leftover records: the
+/// session ended by Abort, whose `{session, all}` obligation owes every part record.
+#[tokio::test]
+async fn d4b_a_refusal_does_not_hold_the_marker_through_an_aborted_uploads_records() {
+    d4b_run(false).await;
+}
+
+/// **(D4b)** The same, the session ended by a Complete that left the part unnamed, whose `{parts}`
+/// obligation owes that part's record.
+#[tokio::test]
+async fn d4b_a_refusal_does_not_hold_the_marker_through_an_unnamed_parts_record() {
+    d4b_run(true).await;
 }
 
 // ─────────────────────────────── (J) the per-mark rules ───────────────────────────────
@@ -1550,9 +2456,11 @@ async fn j3a_a_staged_namer_blocks_and_is_named() {
 
 /// **(J3b, J3c)** The part is published by the production Complete and its `part:`/`psum:` records
 /// await the records drain: the committed map and the staged class both name the position, and
-/// staged outranks — blocked, naming the part record, never a drop. Once the records drain retires
-/// those records, the published inode alone names the position through a trusted placement, so
-/// the stale mark is dropped and the lap writes the marker. GC never reclaims the fragment.
+/// staged outranks — blocked, naming the part record, never a drop. The records drain is held by a
+/// store that refuses its step's commit, not by the reaper: a refusing reaper does not hold it.
+/// Once the records drain retires those records — here on a refused step — the published inode
+/// alone names the position through a trusted placement, so the stale mark is dropped and the lap
+/// writes the marker. GC never reclaims the fragment.
 #[tokio::test]
 async fn j3b_j3c_a_published_part_blocks_until_its_records_drain() {
     let rig = Rig::new().await;
@@ -1563,17 +2471,23 @@ async fn j3b_j3c_a_published_part_blocks_until_its_records_drain() {
     let at = positions(&chunks);
     rig.plant_mark(at[0], legacy(STALE)).await;
 
-    rig.hold_drain(true);
-    rig.step().await.unwrap();
-    let events = rig.audit.take();
-    assert!(blocked_on(&events, &part_key(&id, part(1))), "{events:?}");
-    assert!(!dropped(at[0], &events));
-    assert_eq!(rig.mark(at[0]).await, Some(legacy(STALE)));
-    assert_eq!(rig.marker().await, None);
-    rig.gc_before_the_drain().await;
-    rig.assert_kept(&at);
+    // The records drain held by its own commit fault, never by the reaper: a refusal does not
+    // hold it. With the reaper running and with it refusing, the lap blocks the same way.
+    rig.hold_records(true);
+    for refusing in [false, true] {
+        rig.hold_drain(refusing);
+        assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked);
+        let events = rig.audit.take();
+        assert!(blocked_on(&events, &part_key(&id, part(1))), "{events:?}");
+        assert!(!dropped(at[0], &events));
+        assert_eq!(rig.mark(at[0]).await, Some(legacy(STALE)));
+        assert_eq!(rig.marker().await, None);
+        rig.gc_before_the_drain().await;
+        rig.assert_kept(&at);
+    }
 
-    rig.hold_drain(false);
+    // (J3c) The records drain runs — under the refusal still standing.
+    rig.hold_records(false);
     rig.certify(3).await;
     assert_eq!(
         rig.store.value(&part_key(&id, part(1))).await,
@@ -1587,14 +2501,265 @@ async fn j3b_j3c_a_published_part_blocks_until_its_records_drain() {
     rig.assert_kept(&at);
 }
 
+/// (J3d) One run. Upload 1's part record is left owed by a present `retire:bytes:` obligation: the
+/// production Abort's `{session, all}`, or — `unnamed` — a production Complete's `{parts}` for the
+/// part it left unnamed. The drain is held by a refusing reaper. A stale legacy mark sits on a
+/// fragment of that part.
+///
+/// - The mark is **dropped**: the record is its teardown obligation's namer, a pending namer
+///   through a trusted placement, not the staged class. The lap writes the marker.
+/// - GC reclaims nothing under the part record, however far past grace.
+/// - Once the drain runs it marks the position afresh, and GC reclaims the fragments no earlier
+///   than that mark's grace.
+async fn j3d_run(unnamed: bool) {
+    let label = if unnamed {
+        "left unnamed by Complete"
+    } else {
+        "Abort"
+    };
+    let rig = Rig::new().await;
+    let id = rig.session(1, "photos/j3d").await;
+    let chunks = chunks_from(9_300, 1);
+    let n = if unnamed {
+        let parts = [(1, chunks_from(9_350, 1)), (2, chunks.clone())];
+        rig.plant_parts(&id, &parts).await;
+        rig.complete(&id, "photos/j3d", &[1], 93).await;
+        2
+    } else {
+        rig.plant_parts(&id, &[(1, chunks.clone())]).await;
+        let ended = abort_session(&*rig.store.inner, &id).await;
+        let ended = ended.expect("the Abort runs");
+        assert!(matches!(ended, AbortOutcome::Fenced), "{ended:?}");
+        1
+    };
+    let record = part_key(&id, part(n));
+    let owing = rig.store.under(b"retire:bytes:").await;
+    assert_eq!(
+        owing.len(),
+        1,
+        "{label}: the one obligation owing the record"
+    );
+    rig.hold_drain(true);
+    let at = positions(&chunks);
+    rig.plant_mark(at[0], legacy(STALE)).await;
+
+    assert_eq!(
+        rig.step().await.unwrap(),
+        Reconciled::Blocked,
+        "{label}: the reaper refuses"
+    );
+    let events = rig.audit.take();
+    assert!(dropped(at[0], &events), "{label}: {events:?}");
+    assert!(!blocked_on(&events, &record), "{label}: {events:?}");
+    assert_eq!(rig.mark(at[0]).await, None, "{label}");
+    assert!(rig.marker().await.is_some(), "{label}: the lap certifies");
+    assert!(
+        rig.store.value(&record).await.is_some(),
+        "{label}: the drain held off"
+    );
+    assert_eq!(rig.store.under(b"retire:bytes:").await, owing, "{label}");
+
+    rig.clock.advance(3 * GRACE);
+    rig.gc_before_the_drain().await;
+    rig.assert_kept(&at);
+
+    rig.hold_drain(false);
+    let floor = rig.now() + GRACE;
+    rig.full_passes_until_gone(&at, GRACE / 2, 12, floor).await;
+    assert_eq!(
+        rig.store.value(&record).await,
+        None,
+        "{label}: the teardown retired the record"
+    );
+}
+
+/// **(J3d)** An ended upload's part record is its teardown obligation's namer: Abort's
+/// `{session, all}`.
+#[tokio::test]
+async fn j3d_an_aborted_uploads_part_record_is_its_teardowns_namer() {
+    j3d_run(false).await;
+}
+
+/// **(J3d)** The same for a part a Complete left unnamed: its `{parts}` obligation.
+#[tokio::test]
+async fn j3d_an_unnamed_parts_record_is_its_teardowns_namer() {
+    j3d_run(true).await;
+}
+
+/// (J3d, a control) Two steps over `rig`, its reaper refusing: `mark` at `position` is left as it
+/// was and the lap blocks, naming `record`; no drop, no marker, and GC — however far past grace —
+/// keeps the fragment.
+async fn j3d_still_blocked(rig: &Rig, label: &str, position: Position, mark: Bytes, record: &[u8]) {
+    rig.plant_mark(position, mark.clone()).await;
+    rig.hold_drain(true);
+    for _ in 0..2 {
+        assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked, "{label}");
+    }
+    let events = rig.audit.take();
+    assert!(blocked_on(&events, record), "{label}: {events:?}");
+    assert!(!dropped(position, &events), "{label}: {events:?}");
+    assert_eq!(rig.mark(position).await, Some(mark), "{label}: left");
+    assert_eq!(rig.marker().await, None, "{label}");
+    rig.clock.advance(3 * GRACE);
+    rig.gc_before_the_drain().await;
+    assert!(rig.fleet.holds(position), "{label}: reclaimed");
+}
+
+/// **(J3d, the controls)** The rule reaches an ended upload's teardown-owed record, a legacy mark
+/// and a trusted placement — and nothing beside. Each of these is still **blocked**, on a rig of
+/// its own:
+///
+/// - the same mark under an **`Open`** upload's part record, which no obligation owes (J3a);
+/// - under a **published** part's record, which a `retire:records:` obligation owes — the records
+///   drain held by its commit fault (J3b);
+/// - a **`reclaiming`** mark under the aborted upload's part record (J5);
+/// - the aborted upload's part record with a placement the walk **cannot trust**, one D server
+///   short: it names the chunk whole, on a position it lists and on one it does not (J4).
+#[tokio::test]
+async fn j3d_the_rule_reaches_no_other_staged_record() {
+    {
+        let rig = Rig::new().await;
+        let id = rig.session(1, "photos/j3d-open").await;
+        let chunks = chunks_from(9_400, 1);
+        rig.plant_parts(&id, &[(1, chunks.clone())]).await;
+        let record = part_key(&id, part(1));
+        let at = positions(&chunks)[0];
+        j3d_still_blocked(&rig, "an Open upload", at, legacy(STALE), &record).await;
+    }
+    {
+        let rig = Rig::new().await;
+        let id = rig.session(1, "photos/j3d-published").await;
+        let chunks = chunks_from(9_500, 1);
+        rig.plant_parts(&id, &[(1, chunks.clone())]).await;
+        rig.complete(&id, "photos/j3d-published", &[1], 95).await;
+        assert!(rig.store.under(b"retire:bytes:").await.is_empty());
+        assert_eq!(rig.store.under(b"retire:records:").await.len(), 1);
+        rig.hold_records(true);
+        let record = part_key(&id, part(1));
+        let at = positions(&chunks)[0];
+        j3d_still_blocked(&rig, "a published part", at, legacy(STALE), &record).await;
+    }
+    {
+        let rig = Rig::new().await;
+        let id = rig.session(1, "photos/j3d-reclaiming").await;
+        let chunks = chunks_from(9_600, 1);
+        rig.plant_parts(&id, &[(1, chunks.clone())]).await;
+        abort_session(&*rig.store.inner, &id).await.unwrap();
+        assert_eq!(rig.store.under(b"retire:bytes:").await.len(), 1);
+        let record = part_key(&id, part(1));
+        let at = positions(&chunks)[0];
+        j3d_still_blocked(&rig, "a reclaiming mark", at, reclaiming(STALE), &record).await;
+    }
+    for listed in [true, false] {
+        let rig = Rig::new().await;
+        let id = rig.session(1, "photos/j3d-untrusted").await;
+        let chunks = chunks_from(9_700, 1);
+        rig.fleet.store_all(&chunks);
+        rig.store
+            .plant(plant_part(&id, 1, &[chunk(9_700, vec![0, 1])]))
+            .await;
+        abort_session(&*rig.store.inner, &id).await.unwrap();
+        assert_eq!(rig.store.under(b"retire:bytes:").await.len(), 1);
+        let record = part_key(&id, part(1));
+        let at = positions(&chunks)[if listed { 0 } else { 2 }];
+        let label = format!("an untrusted placement, listed {listed}");
+        j3d_still_blocked(&rig, &label, at, legacy(STALE), &record).await;
+    }
+}
+
+/// **(J3a, by an in-tree writer)** A mark under an **`Open`** upload's part record needs no
+/// restored image and no older custodian: a staged in-place rebuild leaves one. The part's
+/// fragment is lost from a live server; a step's reconstruction pre-marks the part's own position
+/// and writes the fragment, and its adoption commit then fails — here a store fault; a custodian
+/// stopped at that point, or a write the D server could not verify, leaves the same. The session
+/// is still `Open`. The next step finds the chunk at full redundancy and drains the repair
+/// obligation as a duplicate finding (`reconstruction.rs`, `Gathered::settle`), so nothing retries
+/// the move and nothing consumes its pre-mark.
+///
+/// That mark is **blocked**, naming the part record, for as long as the upload stays `Open`: no
+/// drop, no marker, and GC reclaims nothing. With the reaper refusing, the reaper ends no upload,
+/// so the block lasts until the client ends this one, an operator aborts it, or the refusal ends.
+/// It clears once the session ends — here by Abort, the commit an operator's abort of an `Open`
+/// upload also makes, under the refusal still standing: the record is then its teardown's namer
+/// (J3d), the mark is dropped and the lap certifies.
+#[tokio::test]
+async fn j3a_a_lost_in_place_rebuilds_pre_mark_blocks_while_its_upload_is_open() {
+    let rig = Rig::new().await;
+    rig.with_domains();
+    let id = rig.session(1, "photos/j3a-rebuild").await;
+    let (chunk, _) = rig.commit_staged_part(&id, 1, 9_800).await;
+    let at = positions(std::slice::from_ref(&chunk));
+    let lost = at[2];
+    assert!(rig.fleet.take(lost.0, lost.1).is_some());
+    enqueue_repair(&*rig.store.inner, chunk.id, "scrub")
+        .await
+        .unwrap();
+    let queued = wyrd_core::repair::repair_key(chunk.id);
+    let record = part_key(&id, part(1));
+    let session = rig.store.value(&mpu_key(&id)).await;
+    rig.hold_drain(true);
+
+    rig.fail_the_adoption();
+    let fault = rig.step().await.expect_err("the adoption's fault");
+    assert!(fault.to_string().contains("injected"), "{fault}");
+    assert!(rig.fleet.holds(lost), "the fragment was written");
+    let premark = rig.mark(lost).await.expect("the pre-mark stands");
+    let moved = format!("replace:{}:", wyrd_traits::chunk_hex(chunk.id));
+    let event = decode_orphan_mark(&premark).unwrap();
+    assert!(
+        event.event().is_some_and(|event| event.starts_with(&moved)),
+        "{event:?}"
+    );
+    assert!(rig.store.value(&queued).await.is_some(), "still queued");
+    rig.audit.take();
+
+    for step in 1..=3 {
+        assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked, "{step}");
+        assert_eq!(
+            rig.store.value(&queued).await,
+            None,
+            "step {step}: at full redundancy, the obligation drained and nothing retries the move"
+        );
+        let events = rig.audit.take();
+        assert!(blocked_on(&events, &record), "step {step}: {events:?}");
+        assert!(!dropped(lost, &events), "step {step}: {events:?}");
+        assert_eq!(rig.mark(lost).await, Some(premark.clone()), "step {step}");
+        assert_eq!(rig.marker().await, None, "step {step}");
+        rig.clock.advance(GRACE);
+        rig.gc().await;
+        rig.assert_kept(&at);
+    }
+    assert_eq!(
+        rig.store.value(&mpu_key(&id)).await,
+        session,
+        "the upload is still Open: the refusal holds the reaper"
+    );
+
+    let ended = abort_session(&*rig.store.inner, &id).await.unwrap();
+    assert!(matches!(ended, AbortOutcome::Fenced), "{ended:?}");
+    assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked);
+    let events = rig.audit.take();
+    assert!(dropped(lost, &events), "{events:?}");
+    assert!(
+        rig.marker().await.is_some(),
+        "the session ended: the lap certifies under the refusal"
+    );
+    rig.assert_kept(&at);
+}
+
 /// **(J4)** A placement the walk cannot trust names the chunk whole — a committed map with a
 /// wrong-length placement, or an undecodable `sidx:` entry — and blocks, even where a trusted
-/// committed placement also names the position: never a drop.
+/// committed placement also names the position: never a drop. Each is a **namer** of its own
+/// chunk, not a record the reading could not read: the `sidx:` entry's key still spells the chunk
+/// it holds, so the pass blocks that chunk's marks alone and goes on dropping what it can — a
+/// stale mark on another committed object goes in the same pass.
 #[tokio::test]
 async fn j4_a_whole_chunk_namer_blocks_never_drops() {
     let rig = Rig::new().await;
     let trusted = rig.object("photos/j4", 100, 10_000, 2).await;
     let at = positions(&trusted);
+    let beside = positions(&rig.object("photos/j4-beside", 102, 10_050, 1).await)[0];
+    rig.plant_mark(beside, legacy(STALE)).await;
     let damaged = InodeRecord {
         size: CHUNK_LEN,
         version: 1,
@@ -1619,12 +2784,197 @@ async fn j4_a_whole_chunk_namer_blocks_never_drops() {
     assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked);
     let events = rig.audit.take();
     assert!(blocked_on(&events, &md::inode_key(101)), "{events:?}");
-    assert!(blocked_on(&events, &undecodable), "{events:?}");
+    assert!(
+        !named(&events, "staged-named", &undecodable).is_empty(),
+        "a staged namer of its chunk: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.get("action").map(String::as_str) == Some("unreadable-record")),
+        "nothing the reading could not read: {events:?}"
+    );
     for position in [at[0], at[4]] {
         assert!(!dropped(position, &events));
         assert_eq!(rig.mark(position).await, Some(legacy(STALE)));
     }
+    assert!(dropped(beside, &events), "{events:?}");
+    assert_eq!(rig.mark(beside).await, None);
     assert_eq!(rig.marker().await, None);
+}
+
+/// **(J4, J5)** The whole-chunk namer is a pending obligation. A committed flat object's map
+/// carries a wrong-length placement on one chunk — damage: no writer makes one — and a production
+/// Complete supersedes it with the drain held off. The generation obligation Complete installs
+/// copies the map as it stood, so from then on nothing names that chunk's positions but an
+/// obligation whose placement cannot be trusted. A stale mark on one of them and a `reclaiming`
+/// mark on another are **blocked**, each naming the obligation — never left as "named by nothing",
+/// which would certify the lap with the prior's unreference still pending. No marker is written;
+/// GC, far past the stale stamp's grace, reclaims nothing; and the drain, let run, marks nothing
+/// from that obligation and keeps it, so the block stands until a human repairs the record. With
+/// the placement repaired the obligation names the positions through a trusted placement: the
+/// stale mark is dropped, the lap certifies, and the prior goes only after the drain's own marks'
+/// grace and the marker's.
+#[tokio::test]
+async fn j4_j5_an_obligation_naming_a_chunk_whole_blocks() {
+    let rig = Rig::new().await;
+    let prior = rig.object("photos/j4o", 105, 10_500, 2).await;
+    let at = positions(&prior);
+    let mut damaged = rig.root(105).await;
+    let ChunkMap::Flat(map) = &mut damaged.chunk_map else {
+        panic!("a flat root");
+    };
+    assert_eq!(map[0].placement.pop(), Some(2), "one D server too few");
+    rig.store
+        .plant(vec![(md::inode_key(105), md::encode(&damaged))])
+        .await;
+    // On the damaged chunk: one position the short list still names, and the one it leaves out.
+    let (stale, resumed) = (at[0], at[2]);
+    rig.plant_mark(stale, legacy(STALE)).await;
+    rig.plant_mark(resumed, reclaiming(STALE)).await;
+
+    rig.hold_drain(true);
+    let superseded_at = rig.now();
+    let key = rig.supersede(2, "photos/j4o", 105, 10_900).await;
+    let installed = rig.store.value(&key).await.expect("the obligation");
+    let (_, _, payload) = decode_retire_obligation(&key, &installed).expect("it decodes");
+    let Some(RetiredMap::Flat(owed)) = payload.generation().map(|generation| generation.map())
+    else {
+        panic!("a flat generation: {payload:?}");
+    };
+    assert_eq!(
+        owed[0].placement,
+        vec![0, 1],
+        "Complete copied the placement as the root held it"
+    );
+
+    for _ in 0..2 {
+        assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked);
+    }
+    let events = rig.audit.take();
+    assert!(
+        !named(&events, "untrusted-placement", &key).is_empty(),
+        "the stale mark, under the obligation: {events:?}"
+    );
+    assert!(
+        !named(&events, "reclaiming-mark-named", &key).is_empty(),
+        "the reclaiming mark, under the obligation: {events:?}"
+    );
+    assert!(!dropped(stale, &events), "{events:?}");
+    assert_eq!(rig.marker().await, None);
+    rig.clock.advance(3 * GRACE);
+    rig.gc_before_the_drain().await;
+    rig.assert_kept(&at);
+
+    // The drain, let run, does not exit this state: it holds an obligation it cannot trust.
+    rig.hold_drain(false);
+    for _ in 0..3 {
+        assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked);
+        rig.gc().await;
+        rig.clock.advance(GRACE);
+    }
+    assert!(
+        rig.store.value(&key).await.is_some(),
+        "the drain keeps the obligation"
+    );
+    assert_eq!(rig.marker().await, None);
+    rig.assert_kept(&at);
+    assert_eq!(rig.mark(stale).await, Some(legacy(STALE)));
+    assert_eq!(rig.mark(resumed).await, Some(reclaiming(STALE)));
+
+    // A human repairs the record: the placement Complete copied, whole again. The drain is held
+    // off for the step after, so the verdict on the repaired record is the cleanup's own.
+    rig.hold_drain(true);
+    let held = rig.store.value(&key).await.unwrap();
+    let text = String::from_utf8(held.to_vec()).unwrap();
+    assert_eq!(text.matches("\"placement\":[0,1]}").count(), 1, "{text}");
+    let repaired = text.replace("\"placement\":[0,1]}", "\"placement\":[0,1,2]}");
+    decode_retire_obligation(&key, repaired.as_bytes()).expect("a valid obligation");
+    rig.store
+        .plant(vec![(key.clone(), Bytes::from(repaired))])
+        .await;
+    rig.audit.take();
+    rig.step().await.unwrap();
+    let events = rig.audit.take();
+    assert!(
+        dropped(stale, &events),
+        "named through a trusted placement now: {events:?}"
+    );
+    assert_eq!(
+        rig.mark(resumed).await,
+        Some(reclaiming(STALE)),
+        "left: only a pending obligation names it"
+    );
+    assert!(rig.marker().await.is_some(), "{events:?}");
+    rig.hold_drain(false);
+    rig.full_passes_until_gone(&at, GRACE / 2, 12, superseded_at + GRACE)
+        .await;
+    assert!(rig.store.value(&key).await.is_none(), "the drain completed");
+}
+
+/// **(J4)** The staged side of a placement the walk cannot trust. A `part:` record or an owned
+/// `sidx:` entry that **decodes**, but lists the wrong number of D servers for its chunk, names
+/// that chunk whole: placement length is liberal on read (ADR-0045), so damage of this shape
+/// reads as a valid record, and only the reading's own rule refuses it. A stale mark on such a
+/// chunk is **blocked**, naming the record — on a D server the short list still names and on the
+/// one it leaves out — and where a trusted committed placement names the position too, staged
+/// outranks: never a drop, and never "named by nothing", which would certify the lap over a
+/// fragment a staged record still holds. No marker is written, and GC, far past the stale
+/// stamp's grace, reclaims nothing.
+#[tokio::test]
+async fn j4_a_staged_record_with_an_untrusted_placement_blocks_never_drops() {
+    let rig = Rig::new().await;
+    let committed = rig.object("photos/j4s", 106, 10_600, 1).await;
+    let id = rig.session(1, "photos/j4s-session").await;
+    // Part 1 names the committed object's chunk and one of its own, each one D server short.
+    let in_part = chunks_from(10_700, 1);
+    rig.fleet.store_all(&in_part);
+    let short = |id: ChunkId| chunk(id, vec![0, 1]);
+    rig.store
+        .plant(plant_part(&id, 1, &[short(10_600), short(10_700)]))
+        .await;
+    let part_record = part_key(&id, part(1));
+    // An owned entry of part 2, one D server short too.
+    let residue = chunks_from(10_800, 1);
+    rig.fleet.store_all(&residue);
+    let placement = StagedPlacement::new(RS21, vec![0, 1]).expect("length is not judged here");
+    let entry = OwnedEntry::new(id.clone(), T0 + 10 * GRACE, placement).to_pending();
+    let owned_entry = sidx_key(&id, part(2), 10_800);
+    rig.store
+        .plant(vec![(owned_entry.clone(), md::encode(&entry))])
+        .await;
+
+    let blocked = [
+        (positions(&committed)[0], &part_record),
+        (positions(&in_part)[0], &part_record),
+        (positions(&in_part)[2], &part_record),
+        (positions(&residue)[2], &owned_entry),
+    ];
+    for (position, _) in blocked {
+        rig.plant_mark(position, legacy(STALE)).await;
+    }
+
+    for _ in 0..2 {
+        assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked);
+    }
+    let events = rig.audit.take();
+    for (position, record) in blocked {
+        let mark = name(&mark_key(position));
+        assert!(
+            named(&events, "staged-named", record)
+                .iter()
+                .any(|event| event.get("detail").is_some_and(|d| d.contains(&mark))),
+            "{mark} under {}: {events:?}",
+            name(record)
+        );
+        assert!(!dropped(position, &events), "{mark}: {events:?}");
+        assert_eq!(rig.mark(position).await, Some(legacy(STALE)), "{mark}");
+    }
+    assert_eq!(rig.marker().await, None);
+    rig.clock.advance(3 * GRACE);
+    rig.gc_before_the_drain().await;
+    let marked: Vec<Position> = blocked.iter().map(|&(position, _)| position).collect();
+    rig.assert_kept(&marked);
 }
 
 /// **(J5)** A `reclaiming` mark under a committed reference, a staged one, or a whole-chunk namer
@@ -1785,6 +3135,92 @@ async fn j5a_a_reclaiming_mark_committed_then_superseded_segmented() {
     j5a_reclaiming_then_superseded(&rig, &positions(&prior), "photos/j5as", 121).await;
 }
 
+/// (J5a, step 7) **The supersede lands inside the certifying step.** A committed object at
+/// `object` carries a `reclaiming` mark on one of its fragments and a lap blocks, naming it. The
+/// next step starts with `now_millis = t0`. Inside it — at the reaper's profile check, after the
+/// step's reconstruction and before its cleanup reads a class — the loop's clock moves to
+/// `t1 > t0` and a production Complete supersedes the object. That step's lap sees the mark under
+/// the generation obligation alone, and certifies.
+///
+/// The certification instant is read from the loop's clock after the lap's last class reading, so
+/// it is `t1`, never the step's `now_millis`: a GC pass at `t0 + grace` and one at
+/// `t1 + grace − 1` leave the fragment, and a pass at `t1 + grace` finishes it. Certified at `t0`,
+/// the first of those passes would finish a reclaim of a fragment whose supersede is younger than
+/// one grace window.
+async fn j5a_superseded_inside_the_certifying_step(
+    rig: &Rig,
+    prior: &[Position],
+    object: &'static str,
+    inode: InodeId,
+) {
+    rig.plant_mark(prior[0], reclaiming(STALE)).await;
+    assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked);
+    let events = rig.audit.take();
+    assert!(blocked_on(&events, &md::inode_key(inode)), "{events:?}");
+    assert_eq!(rig.marker().await, None);
+
+    // The superseding upload stands ready, so that its Complete alone runs inside the step.
+    let session = rig.session(3, object).await;
+    rig.plant_parts(&session, &[(1, chunks_from(12_900, 1))])
+        .await;
+    let t0 = rig.now();
+    let t1 = t0 + GRACE / 2;
+    let (meta, clock) = (rig.store.inner.clone(), rig.clock.clone());
+    rig.at_the_reapers_check(Box::new(move || {
+        Box::pin(async move {
+            clock.set(t1);
+            complete_on(&meta, &session, object, &[1], inode).await;
+        })
+    }));
+    rig.step().await.unwrap();
+    assert!(
+        rig.store.at_mpuctl.lock().unwrap().is_none(),
+        "the supersede ran inside the step"
+    );
+    assert_eq!(rig.now(), t1, "the clock moved once, inside the step");
+    assert_eq!(
+        rig.store.under(b"retire:bytes:g:").await.len(),
+        1,
+        "the superseded generation's obligation"
+    );
+    assert_eq!(rig.mark(prior[0]).await, Some(reclaiming(STALE)), "left");
+    assert!(
+        rig.marker().await.is_some(),
+        "that step's lap certifies: {:?}",
+        rig.audit.take()
+    );
+
+    for at in [t0 + GRACE, t1 + GRACE - 1] {
+        rig.clock.set(at);
+        rig.gc().await;
+        assert!(
+            rig.fleet.holds(prior[0]),
+            "finished at {at}: superseded at {t1}, the step began at {t0}"
+        );
+    }
+    rig.clock.set(t1 + GRACE);
+    rig.gc().await;
+    assert!(!rig.fleet.holds(prior[0]), "finished at t1 + grace");
+    let (_, certified) = rig.marker().await.expect("the marker stands");
+    assert_eq!(certified, t1, "read after the lap's last class reading");
+}
+
+/// **(J5a, step 7)** A flat object.
+#[tokio::test]
+async fn j5a_a_supersede_inside_the_certifying_step_flat() {
+    let rig = Rig::new().await;
+    let prior = positions(&rig.object("photos/j5a7", 122, 12_200, 1).await);
+    j5a_superseded_inside_the_certifying_step(&rig, &prior, "photos/j5a7", 122).await;
+}
+
+/// **(J5a, step 7)** A segmented object.
+#[tokio::test]
+async fn j5a_a_supersede_inside_the_certifying_step_segmented() {
+    let rig = Rig::new().await;
+    let (prior, _) = rig.publish_segmented(1, "photos/j5a7s", 123, 12_300).await;
+    j5a_superseded_inside_the_certifying_step(&rig, &positions(&prior), "photos/j5a7s", 123).await;
+}
+
 /// **(J5)** The iteration-2 cycle (#1014) completes within six alternating passes, counting the
 /// clock's advance past the marker's grace: a production Complete's generation obligation; a
 /// `reclaiming`, legacy-origin mark on one of its fragments; the production post-restore pass;
@@ -1899,6 +3335,150 @@ async fn j6_own_obligation_and_the_staged_class_block() {
     rig.assert_kept(&at);
 }
 
+/// **(J6)** A structured mark whose own obligation is present is **blocked** when another
+/// obligation names the position **through a staged record it owes**. Upload `U`'s part 1 names
+/// the position. The mark's own obligation, `U`'s `{parts: {1}}` at epoch 0, owes that record, so
+/// the record is exempt and the mark alone would be left. A second obligation of `U` that owes the
+/// same record — the teardown `{session, parts: all}` at epoch 2 — is another event that will
+/// unreference the position, and blocks: it is the record named, never the mark's own obligation,
+/// never the exempt part record, and never a third obligation of `U` that owes only part 2, which
+/// no record naming the position is. GC before the drain reclaims nothing. With the teardown
+/// obligation gone the same store certifies, the mark left byte-identical: it was the only block.
+#[tokio::test]
+async fn j6_own_obligation_and_another_obligation_through_a_staged_record_block() {
+    let rig = Rig::new().await;
+    rig.hold_drain(true);
+    let id = rig.session(1, "photos/j6o").await;
+    let chunks = chunks_from(14_500, 1);
+    rig.plant_parts(&id, &[(1, chunks.clone())]).await;
+    let session_obligation = |epoch: u64, value: &'static str| {
+        let token = RetireToken::Session {
+            upload_id: id.clone(),
+            epoch,
+            part: None,
+        };
+        let key = retire_key(RetireMode::Bytes, &token);
+        decode_retire_obligation(&key, value.as_bytes()).expect("a valid obligation");
+        (key, Bytes::from_static(value.as_bytes()), token.to_string())
+    };
+    let (own, own_value, event) = session_obligation(0, "{\"parts\":[[1,1]]}");
+    let (owes_part_two, part_two_value, _) = session_obligation(1, "{\"parts\":[[2,2]]}");
+    let (other, other_value, _) = session_obligation(2, "{\"session\":true,\"parts\":\"all\"}");
+    rig.store
+        .plant(vec![
+            (own.clone(), own_value),
+            (owes_part_two.clone(), part_two_value),
+            (other.clone(), other_value),
+        ])
+        .await;
+    let at = positions(&chunks);
+    rig.plant_mark(at[0], structured(STALE, &event)).await;
+
+    rig.step().await.unwrap();
+    let events = rig.audit.take();
+    assert!(
+        blocked_on(&events, &other),
+        "another obligation, through the part record it owes: {events:?}"
+    );
+    assert!(!blocked_on(&events, &own), "never its own: {events:?}");
+    assert!(
+        !blocked_on(&events, &owes_part_two),
+        "nor an obligation that owes no record naming the position: {events:?}"
+    );
+    assert!(
+        !blocked_on(&events, &part_key(&id, part(1))),
+        "the part record its own obligation owes is exempt: {events:?}"
+    );
+    assert_eq!(rig.marker().await, None);
+    rig.gc_before_the_drain().await;
+    rig.assert_kept(&at);
+    assert_eq!(rig.mark(at[0]).await, Some(structured(STALE, &event)));
+
+    rig.store.remove(vec![other]).await;
+    rig.step().await.unwrap();
+    assert!(
+        rig.marker().await.is_some(),
+        "the other obligation was the only block: {:?}",
+        rig.audit.take()
+    );
+    assert_eq!(
+        rig.mark(at[0]).await,
+        Some(structured(STALE, &event)),
+        "left byte-identical under its own obligation"
+    );
+    rig.assert_kept(&at);
+}
+
+/// **(J6)** A structured mark whose own obligation is present is **blocked** when the committed
+/// class names its chunk **whole**: a committed map with a wrong-length placement — damage; no
+/// writer makes one — names every position of that chunk, the mark's included, on a D server the
+/// short list still names and on the one it leaves out. The lap names the inode and writes no
+/// marker. A production Complete then supersedes the object, and the generation obligation it
+/// installs copies the placement as it stood: now **another obligation** names the chunk whole,
+/// and the marks stay blocked, under that obligation. GC before the drain reclaims nothing, and
+/// the marks are left byte-identical throughout.
+#[tokio::test]
+async fn j6_own_obligation_and_a_committed_whole_chunk_namer_block() {
+    let rig = Rig::new().await;
+    rig.session(1, "photos/j6w-session").await;
+    rig.hold_drain(true);
+    let object = rig.object("photos/j6w", 144, 14_600, 1).await;
+    let mut damaged = rig.root(144).await;
+    let ChunkMap::Flat(map) = &mut damaged.chunk_map else {
+        panic!("a flat root");
+    };
+    assert_eq!(map[0].placement.pop(), Some(2), "one D server too few");
+    rig.store
+        .plant(vec![(md::inode_key(144), md::encode(&damaged))])
+        .await;
+    // The marks' own obligation owes the chunk through a full placement: alone, it blocks nothing.
+    let (own, own_value, event) = chunks_obligation(11, &object);
+    rig.store.plant(vec![(own.clone(), own_value)]).await;
+    let at = positions(&object);
+    let marked = [at[0], at[2]];
+    for position in marked {
+        rig.plant_mark(position, structured(STALE, &event)).await;
+    }
+    let names_both = |events: &[HashMap<String, String>], record: &[u8]| {
+        let under = named(events, "own-obligation-shared", record);
+        marked.iter().all(|&position| {
+            let mark = name(&mark_key(position));
+            under
+                .iter()
+                .any(|event| event.get("detail").is_some_and(|d| d.contains(&mark)))
+        })
+    };
+
+    assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked);
+    let events = rig.audit.take();
+    assert!(
+        names_both(&events, &md::inode_key(144)),
+        "the committed class, naming the chunk whole: {events:?}"
+    );
+    assert!(!blocked_on(&events, &own), "never its own: {events:?}");
+    assert_eq!(rig.marker().await, None);
+
+    let generation = rig.supersede(12, "photos/j6w", 144, 14_990).await;
+    assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked);
+    let events = rig.audit.take();
+    assert!(
+        names_both(&events, &generation),
+        "another obligation, naming the chunk whole: {events:?}"
+    );
+    assert!(!blocked_on(&events, &own), "never its own: {events:?}");
+    assert_eq!(rig.marker().await, None);
+    rig.clock.advance(3 * GRACE);
+    rig.gc_before_the_drain().await;
+    rig.assert_kept(&at);
+    for position in marked {
+        assert_eq!(
+            rig.mark(position).await,
+            Some(structured(STALE, &event)),
+            "left byte-identical"
+        );
+    }
+}
+
 /// **(J6a)** The own-obligation exemption is exact. A session-scoped `{parts: {1}}` obligation's own
 /// mark sits on a position part 1's record and part 2's record — the same upload's — both name.
 /// Part 1 is owed and exempt; part 2 is not, and blocks: the lap writes no marker, the mark on a
@@ -1953,6 +3533,221 @@ async fn j6a_the_own_obligation_exemption_is_exact() {
     assert_eq!(rig.marker().await, None);
     rig.gc_before_the_drain().await;
     rig.assert_kept(&[blocked_at, exempt_at]);
+}
+
+/// What [`j6a_another_uploads_record`] leaves: the rig, the other upload and its record naming the
+/// shared position, the two marked positions and the mark both carry.
+struct AnotherUpload {
+    rig: Rig,
+    other: UploadId,
+    their_record: Vec<u8>,
+    shared_at: Position,
+    own_at: Position,
+    mark: Bytes,
+}
+
+/// Whether any of `events` is `record` named under `own-obligation-shared` for the mark at
+/// `position`.
+fn shared_with_own(events: &[HashMap<String, String>], record: &[u8], position: Position) -> bool {
+    let mark = name(&mark_key(position));
+    named(events, "own-obligation-shared", record)
+        .iter()
+        .any(|event| event.get("detail").is_some_and(|d| d.contains(&mark)))
+}
+
+/// (J6a) The exemption stops at the mark's **own upload**: "every other staged record, of the same
+/// upload or not, still blocks". Two sessions made by Create, `other` and `own`, each hold a
+/// staged record naming one chunk — damage; no writer stages one chunk under two sessions — of
+/// the same kind and, for a part, the same number, so the upload alone tells the two records
+/// apart: part 1 of each, or with `residue` an owned `sidx:` entry of each. `own`'s record (for
+/// the residue, a second entry) names a second chunk alone. One position of each chunk is marked
+/// under `own`'s session-scoped obligation `owed`, which owes `own`'s record and nothing of
+/// `other`.
+///
+/// The staged class is read session by session in key order, so `own_first` numbers `own`'s
+/// session below `other`'s: the exempt record is then the first the position keeps, and the
+/// blocking one the second.
+///
+/// One step: the lap blocks, naming `other`'s record under `own-obligation-shared` for the shared
+/// position — never `own`'s exempt record, never the mark's own obligation, never the position
+/// `own` alone names — and writes no marker. GC before the drain then reclaims nothing, and both
+/// marks are left byte-identical.
+async fn j6a_another_uploads_record(
+    owed: &'static str,
+    residue: bool,
+    own_first: bool,
+) -> AnotherUpload {
+    let case = format!("{owed}, residue {residue}, own first {own_first}");
+    let rig = Rig::new().await;
+    rig.hold_drain(true);
+    let (theirs, ours) = if own_first { (2, 1) } else { (1, 2) };
+    let other = rig.session(theirs, "photos/j6a-other").await;
+    let own = rig.session(ours, "photos/j6a-own").await;
+    let shared = chunks_from(14_700, 1);
+    let alone = chunks_from(14_800, 1);
+    let (own_records, their_record) = if residue {
+        let entry = |id: &UploadId, chunk: &ChunkRef| {
+            let placement = StagedPlacement::new(RS21, chunk.placement.clone()).unwrap();
+            let entry = OwnedEntry::new(id.clone(), T0 + 10 * GRACE, placement).to_pending();
+            (sidx_key(id, part(2), chunk.id), md::encode(&entry))
+        };
+        let puts = vec![
+            entry(&own, &shared[0]),
+            entry(&own, &alone[0]),
+            entry(&other, &shared[0]),
+        ];
+        let keys: Vec<Vec<u8>> = puts.iter().map(|(key, _)| key.clone()).collect();
+        rig.fleet.store_all(&shared);
+        rig.fleet.store_all(&alone);
+        rig.store.plant(puts).await;
+        (keys[..2].to_vec(), keys[2].clone())
+    } else {
+        let both: Vec<ChunkRef> = shared.iter().chain(&alone).cloned().collect();
+        rig.plant_parts(&own, &[(1, both)]).await;
+        rig.plant_parts(&other, &[(1, shared.clone())]).await;
+        (vec![part_key(&own, part(1))], part_key(&other, part(1)))
+    };
+    let token = RetireToken::Session {
+        upload_id: own.clone(),
+        epoch: 0,
+        part: None,
+    };
+    let obligation = retire_key(RetireMode::Bytes, &token);
+    decode_retire_obligation(&obligation, owed.as_bytes()).expect("a valid obligation");
+    rig.store
+        .plant(vec![(
+            obligation.clone(),
+            Bytes::from_static(owed.as_bytes()),
+        )])
+        .await;
+    let mark = structured(STALE, &token.to_string());
+    let (shared_at, own_at) = (positions(&shared)[0], positions(&alone)[0]);
+    for position in [shared_at, own_at] {
+        rig.plant_mark(position, mark.clone()).await;
+    }
+
+    assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked, "{case}");
+    let events = rig.audit.take();
+    assert!(
+        shared_with_own(&events, &their_record, shared_at),
+        "{case}: the other upload's record, for the shared position: {events:?}"
+    );
+    for record in own_records.iter().chain([&obligation]) {
+        assert!(
+            !blocked_on(&events, record),
+            "{case}: never its own: {events:?}"
+        );
+    }
+    let own_mark = name(&mark_key(own_at));
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.get("detail").is_some_and(|d| d.contains(&own_mark))),
+        "{case}: the position its own upload alone names does not block: {events:?}"
+    );
+    assert_eq!(rig.marker().await, None, "{case}");
+    rig.clock.advance(3 * GRACE);
+    rig.gc_before_the_drain().await;
+    rig.assert_kept(&[shared_at, own_at]);
+    for position in [shared_at, own_at] {
+        assert_eq!(
+            rig.mark(position).await,
+            Some(mark.clone()),
+            "{case}: left byte-identical"
+        );
+    }
+    AnotherUpload {
+        rig,
+        other,
+        their_record,
+        shared_at,
+        own_at,
+        mark,
+    }
+}
+
+/// **(J6a)** Another upload's part of the very number the mark's own `{parts: {1}}` obligation
+/// holds is not owed by it, and blocks ([`j6a_another_uploads_record`]). That part is then
+/// published by the production Complete and superseded by another: its `part:` record awaits the
+/// records drain, so the lap still blocks on it and writes no marker, and GC before the drain
+/// reclaims nothing.
+#[tokio::test]
+async fn j6a_another_uploads_part_of_the_owed_number_blocks() {
+    let AnotherUpload {
+        rig,
+        other,
+        their_record,
+        shared_at,
+        own_at,
+        mark,
+    } = j6a_another_uploads_record("{\"parts\":[[1,1]]}", false, false).await;
+
+    rig.complete(&other, "photos/j6a-other", &[1], 146).await;
+    rig.supersede(3, "photos/j6a-other", 146, 14_990).await;
+    // The refusal no longer holds the records drain, so it is held by its own commit fault.
+    rig.hold_records(true);
+    assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked);
+    let events = rig.audit.take();
+    assert!(
+        shared_with_own(&events, &their_record, shared_at),
+        "the published part's record, until its records drain: {events:?}"
+    );
+    assert_eq!(rig.marker().await, None);
+    rig.gc_before_the_drain().await;
+    rig.assert_kept(&[shared_at, own_at]);
+    for position in [shared_at, own_at] {
+        assert_eq!(
+            rig.mark(position).await,
+            Some(mark.clone()),
+            "left byte-identical"
+        );
+    }
+}
+
+/// **(J6a)** Whatever the mark's own obligation owes of its own upload — part 1 through
+/// `{parts: {1}}`, every part through `all`, the residue through `{session}` — it owes nothing of
+/// another upload: that upload's part 1, or its owned `sidx:` entry, blocks
+/// ([`j6a_another_uploads_record`]), whichever of the two sessions the staged class reads first.
+/// With the other upload's record gone the same store certifies, both marks left byte-identical
+/// and their fragments kept: it was the only block.
+#[tokio::test]
+async fn j6a_another_uploads_record_is_the_only_block_whatever_the_payload_owes() {
+    for (owed, residue) in [
+        ("{\"parts\":[[1,1]]}", false),
+        ("{\"session\":true,\"parts\":\"all\"}", false),
+        ("{\"session\":true,\"parts\":\"all\"}", true),
+        ("{\"session\":true}", true),
+    ] {
+        for own_first in [false, true] {
+            let AnotherUpload {
+                rig,
+                other,
+                their_record,
+                shared_at,
+                own_at,
+                mark,
+            } = j6a_another_uploads_record(owed, residue, own_first).await;
+            let mut gone = vec![their_record];
+            if !residue {
+                gone.push(psum_key(&other, part(1)));
+            }
+            rig.store.remove(gone).await;
+            rig.step().await.unwrap();
+            assert!(
+                rig.marker().await.is_some(),
+                "{owed}, own first {own_first}: the other upload's record was the only block: {:?}",
+                rig.audit.take()
+            );
+            for position in [shared_at, own_at] {
+                assert_eq!(
+                    rig.mark(position).await,
+                    Some(mark.clone()),
+                    "{owed}, own first {own_first}: left byte-identical under its own obligation"
+                );
+            }
+            rig.assert_kept(&[shared_at, own_at]);
+        }
+    }
 }
 
 /// **(J7)** An undecodable mark is left and never acted on: the lap certifies past it, and GC never
@@ -2121,6 +3916,100 @@ async fn r1_a_complete_before_the_drop_commits_wins() {
         .await;
 }
 
+/// The `seg:` record of `group` that holds chunk `id`, and the bytes a repoint of that chunk would
+/// leave under it: the same record with the chunk's fragments on other D servers.
+async fn repointed_segment(rig: &Rig, group: &SegmentGroup, id: ChunkId) -> (Vec<u8>, Bytes) {
+    for index in 0.. {
+        let key = seg_key(group, index).unwrap();
+        let stored = rig.store.value(&key).await.expect("a segment holds it");
+        let record: SegmentRecord = md::decode(&stored).unwrap();
+        if record.chunks().iter().all(|chunk| chunk.id != id) {
+            continue;
+        }
+        let offset = record.byte_offset();
+        let mut chunks = record.into_chunks();
+        for chunk in chunks.iter_mut().filter(|chunk| chunk.id == id) {
+            chunk.placement.reverse();
+        }
+        let rewritten = md::encode(&SegmentRecord::new(chunks, offset).unwrap());
+        assert_ne!(rewritten, stored);
+        return (key, rewritten);
+    }
+    unreachable!("the group's segments hold every chunk of the object")
+}
+
+/// (R3) A segmented object at `object` under `inode`, one of whose fragments carries a stale mark
+/// the cleanup judges a drop by through a `seg:` record — the committed root's, or, when
+/// `superseded`, the group of the generation obligation a production Complete installed with the
+/// drain held off. Between the cleanup's reading and its drop's commit that `seg:` record is
+/// rewritten to place the chunk elsewhere, and nothing else changes: not the root, not the
+/// obligation, not the mark. The drop must lose on the `seg:` record's bytes alone: the mark stays
+/// as read, unsettled, the lap blocks, and no marker is written.
+async fn r3_a_segment_record_moves(n: u64, object: &str, inode: InodeId, superseded: bool) {
+    let rig = Rig::new().await;
+    let (chunks, group) = rig
+        .publish_segmented(n, object, inode, 16_000 + 500 * n as ChunkId)
+        .await;
+    let at = positions(&chunks[5..6]);
+    rig.plant_mark(at[0], legacy(STALE)).await;
+    let namer = if superseded {
+        rig.hold_drain(true);
+        rig.supersede(n + 1, object, inode, 16_990 + n as ChunkId)
+            .await
+    } else {
+        md::inode_key(inode)
+    };
+    let namer_bytes = rig.store.value(&namer).await.expect("the namer");
+    let (seg, rewritten) = repointed_segment(&rig, &group, chunks[5].id).await;
+    let meta = rig.store.inner.clone();
+    let put = (seg.clone(), rewritten.clone());
+    rig.store.arm(
+        When::Drop,
+        Box::new(move || {
+            Box::pin(async move {
+                let landed = meta.commit(WriteBatch::new().put(put.0, put.1)).await;
+                assert_eq!(landed.unwrap(), CommitOutcome::Committed);
+            })
+        }),
+    );
+
+    assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked, "{object}");
+    assert!(
+        rig.store.fired(),
+        "{object}: the record moved before the drop's commit"
+    );
+    let events = rig.audit.take();
+    assert!(!dropped(at[0], &events), "{object}: {events:?}");
+    assert!(
+        blocked_on(&events, &mark_key(at[0])),
+        "{object}: unsettled: {events:?}"
+    );
+    assert_eq!(
+        rig.mark(at[0]).await,
+        Some(legacy(STALE)),
+        "{object}: the drop did not land"
+    );
+    assert_eq!(rig.marker().await, None, "{object}");
+    assert_eq!(
+        rig.store.value(&namer).await,
+        Some(namer_bytes),
+        "{object}: the namer's own record never changed"
+    );
+    assert_eq!(rig.store.value(&seg).await, Some(rewritten), "{object}");
+}
+
+/// **(R3)** The `seg:` record of a committed segmented root moves under a drop.
+#[tokio::test]
+async fn r3_a_committed_segment_record_rewritten_before_the_drop_commits_wins() {
+    r3_a_segment_record_moves(1, "photos/r3s", 165, false).await;
+}
+
+/// **(R3)** The `seg:` record of a pending segmented generation's group moves under a drop.
+#[tokio::test]
+async fn r3_an_obligations_segment_record_rewritten_before_the_drop_commits_wins() {
+    r3_a_segment_record_moves(3, "photos/r3g", 166, true).await;
+}
+
 /// (R2) One run: a stale legacy mark on a fragment of an unpublished part of session 1; before
 /// the cleanup's `nth` page under `prefix`, the production Complete publishes the part and the
 /// records drain's exact deletes retire its `part:`/`psum:` records. The mark ends dropped (seen
@@ -2242,6 +4131,275 @@ async fn r2_a_publish_at_a_page_boundary_inside_a_class() {
     ] {
         r2_run(prefix, 2, Some(2)).await;
     }
+}
+
+/// (R2) One run of a **supersede** during the reading: a committed flat object at `photos/r2v`
+/// with a stale legacy mark on one of its fragments, and a session whose one part is staged to
+/// replace it. Before the cleanup's `nth` page under `prefix`, the production Complete supersedes
+/// the object with the drain held off: the root now names other chunks, and a generation
+/// obligation names the prior. The committed maps are read **before** the pending obligations, so
+/// the position is never seen by neither. The mark ends dropped — the reading saw the supersede
+/// whole, and the obligation names the position through a trusted placement — or the lap blocks:
+/// the reading saw the prior root, and the drop it judged by that root lost to the root's move.
+/// Never a marker with the mark in place. The next step settles it — the mark dropped, the marker
+/// written — and GC before the drain reclaims nothing, on the uncapped backend only (`r2_run`).
+/// Whether the first step dropped the mark.
+async fn r2_supersede_run(prefix: &[u8], nth: usize, cap: Option<usize>) -> bool {
+    let rig = match cap {
+        Some(cap) => Rig::capped(cap).await,
+        None => Rig::new().await,
+    };
+    let prior = rig.object("photos/r2v", 180, 18_000, 1).await;
+    let id = rig.session(1, "photos/r2v").await;
+    rig.plant_parts(&id, &[(1, chunks_from(18_050, 1))]).await;
+    rig.session(2, "photos/r2v-second").await;
+    rig.session(3, "photos/r2v-third").await;
+    for (i, object) in ["photos/r2v-a", "photos/r2v-b", "photos/r2v-c"]
+        .into_iter()
+        .enumerate()
+    {
+        rig.object(object, 181 + i as InodeId, 18_200 + 10 * i as ChunkId, 1)
+            .await;
+    }
+    for n in 30..33 {
+        let chunks = chunks_from(18_300 + ChunkId::from(n), 1);
+        rig.fleet.store_all(&chunks);
+        let (key, value, _) = chunks_obligation(n, &chunks);
+        rig.store.plant(vec![(key, value)]).await;
+    }
+    rig.hold_drain(true);
+    let at = positions(&prior)[0];
+    rig.plant_mark(at, legacy(STALE)).await;
+    let meta = rig.store.inner.clone();
+    let session = id.clone();
+    rig.store.arm(
+        When::Page {
+            prefix: prefix.to_vec(),
+            nth,
+        },
+        Box::new(move || {
+            Box::pin(async move { complete_on(&meta, &session, "photos/r2v", &[1], 180).await })
+        }),
+    );
+
+    let outcome = rig.step().await.unwrap();
+    let label = format!("supersede at {} page {nth}, cap {cap:?}", name(prefix));
+    assert!(rig.store.fired(), "{label}: the interleaving ran");
+    let events = rig.audit.take();
+    let was_dropped = dropped(at, &events);
+    let mark = rig.mark(at).await;
+    if was_dropped {
+        assert_eq!(mark, None, "{label}");
+    } else {
+        assert_eq!(
+            outcome,
+            Reconciled::Blocked,
+            "{label}: judged by the prior root: {events:?}"
+        );
+        assert!(
+            blocked_on(&events, &mark_key(at)),
+            "{label}: unsettled: {events:?}"
+        );
+        assert_eq!(mark, Some(legacy(STALE)), "{label}");
+    }
+    assert!(
+        rig.marker().await.is_none() || mark.is_none(),
+        "{label}: a marker with the mark in place: {events:?}"
+    );
+
+    rig.retire_records(&id).await;
+    rig.certify(2).await;
+    assert_eq!(
+        rig.mark(at).await,
+        None,
+        "{label}: under the generation obligation"
+    );
+    if cap.is_none() {
+        rig.clock.advance(3 * GRACE);
+        rig.gc_before_the_drain().await;
+        rig.assert_kept(&positions(&prior));
+    }
+    was_dropped
+}
+
+/// **(R2)** The reading order between the committed maps and the pending obligations: a supersede
+/// moves a position's namer from the first to the second, so reading them in that order never
+/// misses it. The supersede lands at the first page read of the session listing, of `inode:` and
+/// of `retire:bytes:` in turn; every run ends dropped or blocked, and both endings occur.
+#[tokio::test]
+async fn r2_a_supersede_during_the_reading_is_seen_by_one_class_or_the_next() {
+    let mut endings = BTreeSet::new();
+    for prefix in [&b"mpu:"[..], b"inode:", b"retire:bytes:"] {
+        endings.insert(r2_supersede_run(prefix, 1, None).await);
+    }
+    assert_eq!(endings.len(), 2, "both a drop and a block occurred");
+}
+
+/// **(R2)** The same at a page boundary **inside** each class, the backend's pages two rows long.
+#[tokio::test]
+async fn r2_a_supersede_at_a_page_boundary_inside_a_class() {
+    for prefix in [&b"mpu:"[..], b"inode:", b"retire:bytes:"] {
+        r2_supersede_run(prefix, 2, Some(2)).await;
+    }
+}
+
+/// The clock a part is staged and committed on — the rig's — its chunk ids, and a timer that
+/// never fires.
+struct Staging {
+    clock: ManualClock,
+    next_chunk: ChunkId,
+}
+
+impl StageClock for Staging {
+    fn now_millis(&self) -> u64 {
+        self.clock.now_millis()
+    }
+}
+
+impl StageRuntime for Staging {
+    fn next_chunk_id(&mut self) -> ChunkId {
+        self.next_chunk += 1;
+        self.next_chunk
+    }
+
+    fn wait(&self, _millis: u64) -> impl Future<Output = ()> + Send {
+        std::future::pending()
+    }
+}
+
+/// (R2) One run of a **part commit** during the reading. Session 1's part 1, four chunks, is
+/// staged by the production `stage_part`: owned `sidx:` entries hold its chunks, and a stale
+/// legacy mark sits on a fragment of the first chunk and of the last. Before the cleanup's `nth`
+/// page of that session's `range` (`sidx` or `part`), the production `commit_part` lands: one
+/// commit deletes the owned entries and writes the `part:` record. A session's owned entries are
+/// read **before** its part records, so a chunk that moves from the first to the second during
+/// the reading is never seen by neither: the lap blocks naming a staged record of the session for
+/// each mark, both marks stay, and no marker is written. GC then keeps the fragments (on the
+/// uncapped backend only, `r2_run`).
+async fn r2_part_commit_run(range: &str, nth: usize, cap: Option<usize>) {
+    let rig = match cap {
+        Some(cap) => Rig::capped(cap).await,
+        None => Rig::new().await,
+    };
+    let label = format!("part commit at {range} page {nth}, cap {cap:?}");
+    let id = rig.session(1, "photos/r2p").await;
+    rig.hold_drain(true);
+    let mut topology = Topology::default();
+    for server in rig.fleet.ids() {
+        topology.register(server, format!("d{server}"));
+    }
+    let attempt_id = attempt(1);
+    let request = StageRequest {
+        upload_id: &id,
+        part_number: part(1),
+        attempt_id: &attempt_id,
+        max_inflight_parts: MAX_INFLIGHT_PARTS,
+        lease_ttl_millis: 10_000,
+        chunk_size: 32,
+        scheme: RS21,
+        topology: &topology,
+        write_window_millis: 3_000,
+        max_part_chunks: MAX_PART_CHUNKS,
+        body_idle_millis: 1_000_000,
+    };
+    let mut runtime = Staging {
+        clock: rig.clock.clone(),
+        next_chunk: 19_000,
+    };
+    let body: StoreResult<Bytes> = Ok(Bytes::from(vec![7_u8; 100]));
+    let staged = stage_part(
+        &*rig.store.inner,
+        &rig.fleet,
+        &mut runtime,
+        &request,
+        stream::iter(vec![body]),
+    )
+    .await;
+    let Ok(StageOutcome::Staged(staged)) = staged else {
+        panic!("{label}: the part stages: {staged:?}")
+    };
+    let chunks = staged.chunks().to_vec();
+    assert_eq!(chunks.len(), 4, "{label}");
+    let owned = rig.store.under(format!("sidx:{id}:").as_bytes()).await;
+    assert_eq!(owned.len(), 4, "{label}: an owned entry per chunk");
+    assert_eq!(rig.store.value(&part_key(&id, part(1))).await, None);
+    let at = positions(&chunks);
+    let marked = [at[0], at[at.len() - 1]];
+    for position in marked {
+        rig.plant_mark(position, legacy(STALE)).await;
+    }
+    let meta = rig.store.inner.clone();
+    rig.store.arm(
+        When::Page {
+            prefix: format!("{range}:{id}:").into_bytes(),
+            nth,
+        },
+        Box::new(move || {
+            Box::pin(async move {
+                let committed = commit_part(&*meta, &runtime, *staged).await;
+                assert!(
+                    matches!(committed, Ok(UploadPartOutcome::Committed { .. })),
+                    "{committed:?}"
+                );
+            })
+        }),
+    );
+
+    assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked, "{label}");
+    assert!(rig.store.fired(), "{label}: the part commit ran");
+    assert_eq!(
+        rig.store
+            .under(format!("sidx:{id}:").as_bytes())
+            .await
+            .len(),
+        0,
+        "{label}: the commit moved every owned entry"
+    );
+    let record = part_key(&id, part(1));
+    assert!(rig.store.value(&record).await.is_some(), "{label}");
+    let events = rig.audit.take();
+    for position in marked {
+        let mark = format!("the mark {} ", name(&mark_key(position)));
+        let blocks: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event.get("action").map(String::as_str) == Some("staged-named")
+                    && event
+                        .get("detail")
+                        .is_some_and(|detail| detail.starts_with(&mark))
+            })
+            .collect();
+        assert_eq!(blocks.len(), 1, "{label}: {position:?}: {events:?}");
+        let namer = blocks[0].get("record").expect("the staged record");
+        assert!(
+            *namer == name(&record) || owned.keys().any(|key| *namer == name(key)),
+            "{label}: {position:?} named by a staged record of the session: {namer}"
+        );
+        assert!(!dropped(position, &events), "{label}: {events:?}");
+        assert_eq!(
+            rig.mark(position).await,
+            Some(legacy(STALE)),
+            "{label}: {position:?}"
+        );
+    }
+    assert_eq!(rig.marker().await, None, "{label}");
+    if cap.is_none() {
+        rig.clock.advance(3 * GRACE);
+        rig.gc_before_the_drain().await;
+        rig.assert_kept(&marked);
+    }
+}
+
+/// **(R2)** The reading order **inside** the staged class: a part commit moves a chunk from the
+/// session's owned `sidx:` entries to its `part:` record in one commit, so the entries are read
+/// first. The production `commit_part` lands at the first page read of the session's `sidx:`
+/// range and of its `part:` range in turn, and — the backend's pages two rows long — between the
+/// two pages of its `sidx:` range, which leaves the last chunks to the `part:` reading alone.
+#[tokio::test]
+async fn r2_a_part_commit_during_the_reading_is_seen_by_one_staged_range_or_the_next() {
+    r2_part_commit_run("sidx", 1, None).await;
+    r2_part_commit_run("part", 1, None).await;
+    r2_part_commit_run("sidx", 2, Some(2)).await;
 }
 
 // ─────────────────────────────── (K) completion ───────────────────────────────
@@ -2403,6 +4561,29 @@ async fn k1_an_unparsable_staged_index_entry_blocks_until_repaired() {
     rig.certify(2).await;
 }
 
+/// **(K1)** A key under `mpu:` that spells no upload: which `sidx:` and `part:` ranges it stands
+/// for is unknown, so it is never skipped as if no session were there.
+#[tokio::test]
+async fn k1_a_session_key_that_does_not_parse_blocks_until_repaired() {
+    let rig = Rig::new().await;
+    let beside = k1_with_a_droppable_mark(&rig).await;
+    rig.session(1, "photos/k1m").await;
+    rig.hold_drain(true);
+    let key = b"mpu:not an upload id".to_vec();
+    rig.store
+        .plant(vec![(key.clone(), Bytes::from_static(b"{}"))])
+        .await;
+    k1_blocked_on(&rig, &key).await;
+    assert_eq!(rig.mark(beside).await, Some(legacy(STALE)));
+    rig.store.remove(vec![key]).await;
+    rig.certify(2).await;
+    assert_eq!(
+        rig.mark(beside).await,
+        None,
+        "dropped once the reading is whole"
+    );
+}
+
 /// **(K1)** A `retire:bytes:` obligation that does not decode.
 #[tokio::test]
 async fn k1_an_undecodable_obligation_blocks_until_repaired() {
@@ -2439,6 +4620,256 @@ async fn k1_an_obligation_whose_group_does_not_read_blocks_until_repaired() {
     k1_blocked_on(&rig, &seg).await;
     rig.store.plant(vec![(seg, kept)]).await;
     rig.certify(2).await;
+}
+
+/// **(K1)** The restore-fence record does not decode, so the lap has no generation to run under:
+/// the step reports blocked naming it and writes no marker and no lap record. It is never read as
+/// "no fence record" — a marker for that is not valid under it, and GC holds a stale-marked
+/// fragment far past its grace. After repair a lap certifies, and GC reclaims the unnamed mark's
+/// fragment one grace later.
+#[tokio::test]
+async fn k1_a_fence_record_that_does_not_decode_blocks_and_keeps_the_gate_closed() {
+    let rig = Rig::new().await;
+    let unnamed = chunks_from(20_300, 1);
+    rig.fleet.store_all(&unnamed);
+    let at = positions(&unnamed)[0];
+    rig.plant_mark(at, legacy(STALE)).await;
+    rig.store
+        .plant(vec![(
+            FENCE_KEY.to_vec(),
+            Bytes::from_static(b"not a fence"),
+        )])
+        .await;
+
+    assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked);
+    let events = rig.audit.take();
+    assert!(
+        !named(&events, "unreadable-record", FENCE_KEY).is_empty(),
+        "{events:?}"
+    );
+    assert_eq!(rig.marker().await, None);
+    assert_eq!(rig.store.value(LAP_KEY).await, None, "no lap begun");
+
+    // A marker for "no fence record", as a store that never restored holds one.
+    rig.store
+        .plant(vec![(
+            MARKER_KEY.to_vec(),
+            Bytes::from_static(b"fence=none certified_at=0"),
+        )])
+        .await;
+    assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked);
+    rig.clock.advance(3 * GRACE);
+    rig.gc().await;
+    rig.assert_kept(&[at]);
+    assert!(
+        rig.audit
+            .take_skips()
+            .iter()
+            .any(|reason| reason == UNPROVEN),
+        "held as unproven"
+    );
+
+    rig.store
+        .remove(vec![FENCE_KEY.to_vec(), MARKER_KEY.to_vec()])
+        .await;
+    rig.certify(2).await;
+    let (fence, certified) = rig.marker().await.unwrap();
+    assert_eq!(fence, "none");
+    rig.clock.set(certified + GRACE);
+    rig.gc().await;
+    rig.assert_gone(&[at]);
+}
+
+/// The cleanup's events whose action is `action`.
+fn with_action<'e>(
+    events: &'e [HashMap<String, String>],
+    action: &str,
+) -> Vec<&'e HashMap<String, String>> {
+    events
+        .iter()
+        .filter(|event| event.get("action").map(String::as_str) == Some(action))
+        .collect()
+}
+
+/// **(K4)** One pass names at most sixteen records on the audit seam and counts the rest in one
+/// `unnamed` event: sixteen unreadable records are sixteen names and no `unnamed` event, nineteen
+/// are sixteen names and one `unnamed` event counting three. And the pass that certifies says so
+/// once, carrying the fence generation and the instant the marker holds.
+#[tokio::test]
+async fn k4_a_pass_names_a_bounded_number_of_records_and_counts_the_rest() {
+    const NAMED: usize = 16;
+    let rig = Rig::new().await;
+    let keys: Vec<Vec<u8>> = (0..NAMED as u64 + 3)
+        .map(|n| md::inode_key(700 + n))
+        .collect();
+    let unreadable = |keys: &[Vec<u8>]| -> Vec<(Vec<u8>, Bytes)> {
+        keys.iter()
+            .map(|key| (key.clone(), Bytes::from_static(b"not an inode")))
+            .collect()
+    };
+
+    rig.store.plant(unreadable(&keys[..NAMED])).await;
+    assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked);
+    let events = rig.audit.take();
+    assert_eq!(
+        with_action(&events, "unreadable-record").len(),
+        NAMED,
+        "{events:?}"
+    );
+    assert!(
+        with_action(&events, "unnamed").is_empty(),
+        "sixteen records are all named: {events:?}"
+    );
+
+    rig.store.plant(unreadable(&keys[NAMED..])).await;
+    assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked);
+    let events = rig.audit.take();
+    assert_eq!(
+        with_action(&events, "unreadable-record").len(),
+        NAMED,
+        "never more than the bound: {events:?}"
+    );
+    let unnamed = with_action(&events, "unnamed");
+    assert_eq!(unnamed.len(), 1, "the rest in one event: {events:?}");
+    assert_eq!(
+        unnamed[0].get("count").map(String::as_str),
+        Some("3"),
+        "{unnamed:?}"
+    );
+    assert!(with_action(&events, "certified").is_empty(), "{events:?}");
+    assert_eq!(rig.marker().await, None);
+
+    rig.store.remove(keys).await;
+    rig.certify(2).await;
+    let events = rig.audit.take();
+    let (fence, certified_at) = rig.marker().await.expect("certified");
+    let certified = with_action(&events, "certified");
+    assert_eq!(certified.len(), 1, "{events:?}");
+    assert_eq!(certified[0].get("fence"), Some(&fence), "{certified:?}");
+    assert_eq!(
+        certified[0].get("certified_at_millis"),
+        Some(&certified_at.to_string()),
+        "{certified:?}"
+    );
+}
+
+/// Counter `name` as read off the Prometheus surface `exposed`: the sum of its samples, or of
+/// those labelled `cause="…"` when a cause is given. The exporter suffixes a counter `_total`; one
+/// never emitted has no sample and reads 0.
+fn exported_counter(exposed: &str, name: &str, cause: Option<&str>) -> u64 {
+    let label = cause.map(|cause| format!("cause=\"{cause}\""));
+    exposed
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| {
+            let (key, value) = line.rsplit_once(' ')?;
+            let metric = key.split('{').next()?;
+            let ours = metric.strip_suffix("_total").unwrap_or(metric) == name
+                && label.as_ref().is_none_or(|label| key.contains(label));
+            ours.then(|| value.parse::<f64>().expect("a sample's value") as u64)
+        })
+        .sum()
+}
+
+/// **(K4)** The counters count every record, whatever the pass names. One step meets a ledger key
+/// no writer spells, nineteen unreadable inodes and — judged last, once every class is read — a
+/// stale mark a staged record names: twenty-one diagnostics, sixteen of them named. Read back off
+/// the Prometheus surface, `orphan_identity_blocks` holds all nineteen under `unreadable-record`,
+/// not the fifteen that were named, and one under `staged-named`, a cause first met after the
+/// names ran out. Iteration 6 counted a record only when it named it. The malformed key blocks
+/// nothing and is counted apart, on `orphan_identity_malformed_keys`. Repaired, the step that
+/// certifies counts no block at all.
+#[tokio::test]
+async fn k4_the_counters_count_every_record_whatever_the_pass_names() {
+    const NAMED: usize = 16;
+    const UNREADABLE: u64 = 19;
+    let rig = Rig::new().await;
+    let inodes: Vec<Vec<u8>> = (0..UNREADABLE).map(|n| md::inode_key(720 + n)).collect();
+    rig.store
+        .plant(
+            inodes
+                .iter()
+                .map(|key| (key.clone(), Bytes::from_static(b"not an inode")))
+                .collect(),
+        )
+        .await;
+    let malformed = b"orphan:0:5:0~".to_vec();
+    rig.store
+        .plant(vec![(malformed.clone(), legacy(STALE))])
+        .await;
+    let id = rig.session(1, "photos/k4-session").await;
+    let staged = chunks_from(7_900, 1);
+    rig.plant_parts(&id, &[(1, staged.clone())]).await;
+    rig.plant_mark(positions(&staged)[0], legacy(STALE)).await;
+
+    let (outcome, exposed) = rig.step_exported().await;
+    assert_eq!(outcome.unwrap(), Reconciled::Blocked);
+    let events = rig.audit.take();
+    let names = |action: &str| with_action(&events, action).len();
+    assert_eq!(
+        (
+            names("malformed-orphan-key"),
+            names("unreadable-record"),
+            names("staged-named")
+        ),
+        (1, NAMED - 1, 0),
+        "sixteen names, in the order met: {events:?}"
+    );
+    let unnamed = with_action(&events, "unnamed");
+    assert_eq!(unnamed.len(), 1, "{events:?}");
+    assert_eq!(
+        unnamed[0].get("count").map(String::as_str),
+        Some("5"),
+        "four unreadable inodes and the staged block: {unnamed:?}"
+    );
+
+    let blocks = |cause| exported_counter(&exposed, "orphan_identity_blocks", cause);
+    assert_eq!(
+        blocks(Some("unreadable-record")),
+        UNREADABLE,
+        "every unreadable record, named or not: {exposed}"
+    );
+    assert_eq!(
+        blocks(Some("staged-named")),
+        1,
+        "a cause first met after the names ran out: {exposed}"
+    );
+    assert_eq!(
+        blocks(None),
+        UNREADABLE + 1,
+        "blocks, and nothing else: {exposed}"
+    );
+    assert_eq!(
+        exported_counter(&exposed, "orphan_identity_malformed_keys", None),
+        1,
+        "{exposed}"
+    );
+    assert_eq!(rig.marker().await, None);
+
+    // Repaired: the inodes and the part's records gone, the lap certifies past the malformed key,
+    // which is still counted, and no block is.
+    rig.store.remove(inodes).await;
+    rig.retire_records(&id).await;
+    let mut certified = String::new();
+    for _ in 0..2 {
+        let (outcome, exposed) = rig.step_exported().await;
+        outcome.unwrap();
+        if rig.marker().await.is_some() {
+            certified = exposed;
+            break;
+        }
+    }
+    assert!(rig.marker().await.is_some(), "{:?}", rig.audit.take());
+    assert_eq!(
+        exported_counter(&certified, "orphan_identity_blocks", None),
+        0,
+        "{certified}"
+    );
+    assert_eq!(
+        exported_counter(&certified, "orphan_identity_malformed_keys", None),
+        1,
+        "{certified}"
+    );
 }
 
 // ─────────────────────────────── (P) bounded reads ───────────────────────────────
@@ -2526,6 +4957,9 @@ async fn p3_one_reading_per_class_per_pass() {
     let (key, value, _) = chunks_obligation(9, &owed);
     rig.store.plant(vec![(key, value)]).await;
     rig.hold_drain(true);
+    // Session 3's published part awaits the records drain, which a refusal does not hold: held
+    // here too, so that the records counted below are the ones the cleanup reads.
+    rig.hold_records(true);
 
     let losing = [flat[0], other[1]];
     let marked = [
@@ -2702,6 +5136,234 @@ async fn t2_a_restore_before_the_marker_commit_wins() {
     assert_eq!(rig.marker().await.unwrap().0, "1");
 }
 
+/// Every record of `meta`: a metadata backup's image.
+async fn image_of(meta: &RedbMetadataStore) -> BTreeMap<Vec<u8>, Bytes> {
+    under_on(meta, b"").await
+}
+
+/// Restore `image` onto `meta` — every record replaced by the image's — and then run the
+/// production post-restore pass, as the runbook requires (`cli.rs`, `--reconcile-after-restore`).
+async fn restore_image_on(
+    meta: &RedbMetadataStore,
+    fleet: &Fleet,
+    image: &BTreeMap<Vec<u8>, Bytes>,
+    now: u64,
+) {
+    let held: Vec<Vec<u8>> = under_on(meta, b"").await.into_keys().collect();
+    for keys in held.chunks(400) {
+        let mut batch = WriteBatch::new();
+        batch.deletes.extend(keys.iter().cloned());
+        assert_eq!(meta.commit(batch).await.unwrap(), CommitOutcome::Committed);
+    }
+    let records: Vec<(Vec<u8>, Bytes)> = image.clone().into_iter().collect();
+    for records in records.chunks(400) {
+        let mut batch = WriteBatch::new();
+        batch.puts.extend(records.iter().cloned());
+        assert_eq!(meta.commit(batch).await.unwrap(), CommitOutcome::Committed);
+    }
+    restore_on(meta, fleet, now).await;
+}
+
+/// **(T2)** Restoring the **same** backup twice writes byte-identical fence records — the
+/// post-restore pass derives its generation from the image's own record — so the fence alone
+/// cannot tell the second restore from no restore. The backup holds a committed object with a
+/// stale mark, and no marker or lap record. After the first restore the cleanup's pass begins a
+/// lap, drops the stale mark, and is about to certify when the second restore of the same backup
+/// lands: the stale mark is back, and the fence, marker and lap record read as they did before the
+/// lap began — but the lap's own record is gone, and the marker commit requires it, so nothing
+/// is written. The next steps walk the restored ledger, drop the mark again and certify; then a
+/// production Complete supersedes the object, and GC before the drain reclaims nothing.
+#[tokio::test]
+async fn t2_restoring_the_same_backup_twice_lands_no_marker_in_flight() {
+    let rig = Rig::new().await;
+    let object = positions(&rig.object("photos/t2b", 515, 51_500, 1).await);
+    rig.plant_mark(object[0], legacy(STALE)).await;
+    let image = Arc::new(image_of(&rig.store.inner).await);
+    restore_image_on(&rig.store.inner, &rig.fleet, &image, rig.now()).await;
+    assert_eq!(fence_generation(&rig).await, Some(1));
+    let fence = rig.store.value(FENCE_KEY).await;
+
+    let meta = rig.store.inner.clone();
+    let fleet = rig.fleet.clone();
+    let now = rig.now();
+    let again = image.clone();
+    rig.store.arm(
+        When::Certify,
+        Box::new(move || {
+            Box::pin(async move { restore_image_on(&meta, &fleet, &again, now).await })
+        }),
+    );
+    rig.step().await.unwrap();
+    assert!(
+        rig.store.fired(),
+        "the second restore ran before the marker's commit"
+    );
+    assert_eq!(
+        rig.store.value(FENCE_KEY).await,
+        fence,
+        "the same fence bytes as after the first restore"
+    );
+    assert_eq!(rig.mark(object[0]).await, Some(legacy(STALE)), "restored");
+    assert_eq!(
+        rig.marker().await,
+        None,
+        "no marker over the backup's stale mark"
+    );
+
+    rig.certify(2).await;
+    assert_eq!(rig.marker().await.unwrap().0, "1");
+    assert_eq!(rig.mark(object[0]).await, None, "dropped by the new lap");
+    let (_, certified) = rig.marker().await.unwrap();
+    rig.clock.set(certified + GRACE);
+    rig.supersede(2, "photos/t2b", 515, 51_590).await;
+    rig.gc_before_the_drain().await;
+    rig.assert_kept(&object);
+}
+
+/// A second pass's store: the backend, until a commit through it has written the lap record — the
+/// cleanup's begin — and from then on every read of the ledger fails. A step over it begins a lap
+/// and is stopped before it reads its window.
+struct StoppedAfterBegin {
+    inner: Arc<RedbMetadataStore>,
+    begun: AtomicBool,
+}
+
+#[async_trait]
+impl MetadataStore for StoppedAfterBegin {
+    async fn get(&self, key: &[u8]) -> StoreResult<Option<Bytes>> {
+        self.inner.get(key).await
+    }
+
+    async fn scan(&self, prefix: &[u8]) -> StoreResult<Vec<(Vec<u8>, Bytes)>> {
+        self.inner.scan(prefix).await
+    }
+
+    async fn scan_page(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> StoreResult<ScanPage> {
+        if self.begun.load(Ordering::SeqCst) && prefix.starts_with(b"orphan:") {
+            return Err("injected: the pass is stopped before it reads its window".into());
+        }
+        self.inner.scan_page(prefix, after, limit).await
+    }
+
+    async fn commit(&self, batch: WriteBatch) -> StoreResult<CommitOutcome> {
+        let begins = batch.puts.iter().any(|(key, _)| key == LAP_KEY);
+        let outcome = self.inner.commit(batch).await?;
+        if begins && outcome == CommitOutcome::Committed {
+            self.begun.store(true, Ordering::SeqCst);
+        }
+        Ok(outcome)
+    }
+}
+
+/// **(T2)** A lap begun again after the same backup is restored a second time, **at the same clock
+/// reading**, takes no certification from the pass still in flight. The schedule, on one clock
+/// that never moves:
+///
+/// 1. the backup — a committed object with a stale mark, no marker, no lap record — is restored;
+/// 2. pass A begins a lap, drops the stale mark, and is about to commit the marker;
+/// 3. the same backup is restored again: the stale mark is back, and the fence record, the absent
+///    marker and the absent lap record read as they did when A began;
+/// 4. pass B begins a lap over the restored store and is stopped before it reads its window: a
+///    lap record is present again, begun under the same fence bytes in the same millisecond;
+/// 5. A's marker commit runs.
+///
+/// A's commit must write nothing: the lap record it requires is its own lap's, and B's is another
+/// lap's whatever the clock reads. So no marker stands over the restored stale mark, and one grace
+/// window later — when a marker written at step 5 would have opened the gate — a production
+/// Complete supersedes the object and GC before the drain reclaims none of its fragments. Full
+/// passes then finish B's lap, certify and drain; each fragment goes only after the grace of the
+/// mark the drain gave it.
+#[tokio::test]
+async fn t2_a_lap_begun_again_at_the_same_instant_takes_no_marker_in_flight() {
+    let rig = Rig::new().await;
+    let object = positions(&rig.object("photos/t2c", 516, 51_600, 1).await);
+    rig.plant_mark(object[0], legacy(STALE)).await;
+    let image = Arc::new(image_of(&rig.store.inner).await);
+    restore_image_on(&rig.store.inner, &rig.fleet, &image, rig.now()).await;
+    assert_eq!(fence_generation(&rig).await, Some(1));
+    let fence = rig.store.value(FENCE_KEY).await;
+
+    let meta = rig.store.inner.clone();
+    let fleet = rig.fleet.clone();
+    let clock = rig.clock.clone();
+    let again = image.clone();
+    // The lap record as A left it, as the second restore left it, and as B began it.
+    let laps: Arc<Mutex<Vec<Option<Bytes>>>> = Arc::default();
+    let seen = laps.clone();
+    rig.store.arm(
+        When::Certify,
+        Box::new(move || {
+            Box::pin(async move {
+                let first = meta.get(LAP_KEY).await.unwrap();
+                restore_image_on(&meta, &fleet, &again, clock.now_millis()).await;
+                let restored = meta.get(LAP_KEY).await.unwrap();
+                let second = StoppedAfterBegin {
+                    inner: meta.clone(),
+                    begun: AtomicBool::new(false),
+                };
+                let stopped = step_over(&second, &fleet, &clock, false).await;
+                assert!(
+                    stopped.is_err(),
+                    "pass B is stopped before its window: {stopped:?}"
+                );
+                let begun = meta.get(LAP_KEY).await.unwrap();
+                seen.lock().unwrap().extend([first, restored, begun]);
+            })
+        }),
+    );
+    let began_at = rig.now();
+    rig.step().await.unwrap();
+    assert!(
+        rig.store.fired(),
+        "the second restore and pass B's begin ran before A's marker commit"
+    );
+    assert_eq!(rig.now(), began_at, "one clock reading for both laps");
+    let laps = laps.lock().unwrap().clone();
+    assert!(laps[0].is_some(), "pass A began a lap");
+    assert_eq!(laps[1], None, "the backup holds no lap record");
+    assert!(
+        laps[2].is_some(),
+        "pass B began one over the restored store"
+    );
+    assert_eq!(
+        rig.store.value(FENCE_KEY).await,
+        fence,
+        "the same fence bytes as when pass A began"
+    );
+    assert_eq!(
+        rig.mark(object[0]).await,
+        Some(legacy(STALE)),
+        "restored, and judged by no lap since"
+    );
+
+    // One grace window on: a marker certified at step 5 would open the gate here.
+    rig.clock.advance(GRACE);
+    let key = rig.supersede(2, "photos/t2c", 516, 51_690).await;
+    let superseded_at = rig.now();
+    rig.gc_before_the_drain().await;
+    rig.assert_kept(&object);
+    assert_eq!(
+        rig.marker().await,
+        None,
+        "pass A certified nothing over the restored stale mark"
+    );
+    assert_eq!(
+        rig.store.value(LAP_KEY).await,
+        laps[2],
+        "pass B's lap, as B left it"
+    );
+
+    rig.full_passes_until_gone(&object, GRACE / 2, 12, superseded_at + GRACE)
+        .await;
+    assert_eq!(rig.marker().await.unwrap().0, "1");
+    assert!(rig.store.value(&key).await.is_none(), "the drain completed");
+}
+
 // ─────────────────────────────── (W) the walk's position ───────────────────────────────
 
 /// **(W1)** A stored lap record the walk could not have written — a position that is not a
@@ -2711,18 +5373,26 @@ async fn t2_a_restore_before_the_marker_commit_wins() {
 /// publish and supersede and GC before the drain: nothing is reclaimed.
 #[tokio::test]
 async fn w1_a_lap_record_the_walk_could_not_have_written_restarts_the_lap() {
-    let cases: [&[u8]; 11] = [
+    // Each value but the first two is the lap record's own spelling with one fault, so it is
+    // refused for that fault: `fence=none lap=0000000000000001 clean=yes after=0:51200:0` would
+    // decode.
+    let cases: [&[u8]; 16] = [
         b"{\"after\":\"ff\"}",
-        b"fence=none clean=yes after=orphan:~",
-        b"fence=none clean=yes after=6f727068616e3a7e",
-        b"fence=none clean=yes after=orphan:\xff",
-        b"fence=none clean=yes after=0:51200",
-        b"fence=none clean=yes after=0:51200:0:0",
-        b"fence=none clean=yes after=0:051200:0",
-        b"fence=none clean=yes",
-        b"fence=none clean=maybe after=0:51200:0",
-        b"fence=none clean=yes after=0:51200:0 more",
-        b"fence=0 clean=yes after=9:99999:9",
+        b"fence=none clean=yes after=0:51200:0",
+        b"fence=none lap=0000000000000001 clean=yes after=orphan:~",
+        b"fence=none lap=0000000000000001 clean=yes after=6f727068616e3a7e",
+        b"fence=none lap=0000000000000001 clean=yes after=orphan:\xff",
+        b"fence=none lap=0000000000000001 clean=yes after=0:51200",
+        b"fence=none lap=0000000000000001 clean=yes after=0:51200:0:0",
+        b"fence=none lap=0000000000000001 clean=yes after=0:051200:0",
+        b"fence=none lap=0000000000000001 clean=yes",
+        b"fence=none lap=0000000000000001 clean=maybe after=0:51200:0",
+        b"fence=none lap=0000000000000001 clean=yes after=0:51200:0 more",
+        b"fence=0 lap=0000000000000001 clean=yes after=9:99999:9",
+        b"fence=none lap=1 clean=yes after=0:51200:0",
+        b"fence=none lap=000000000000000A clean=yes after=0:51200:0",
+        b"fence=none started=1 clean=yes after=0:51200:0",
+        b"fence=none lap=0000000000000001 clean=no after=head",
     ];
     for (i, case) in cases.into_iter().enumerate() {
         let rig = Rig::new().await;

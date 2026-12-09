@@ -1,0 +1,43 @@
+Review #1175: prevent interrupted staged in-place rebuilds from leaving orphan marks that let GC reclaim published fragments inside a later reader's grace.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The C-1 violation has an executable discriminator and explicit fence, fault, crash, stale-mark, mixed-move and deadline controls; the scope excludes the separately tracked late-unreference race (`brief.md:59`, `brief.md:185`). |
+| C2 Reproduction (red pre-fix) | PASS | With only the production fix stashed, the new suite compiled and produced 10 failures, including premature GC after supersede; five controls stayed green (`reviewer-red.log:213`, `reviewer-red.log:245`). |
+| C3 Change | PASS | A named position cannot retain this move's reclamation evidence, while exact-value, session, part and drain-key pins still protect the pre-write commit and new destinations retain adoption protection (`crates/custodian/src/reconstruction/staged.rs:565`, `crates/custodian/src/reconstruction/staged.rs:666`). |
+| C4 Verification (red→green) | PASS | Restoring the patch passed all 15 new tests and all 30 existing staged-repair tests; frozen full CI and coverage also passed, subject to the independent full-CI caveats below (`reviewer-green.log:22`, `reviewer-green.log:58`, `gate-logs/C4-ci.log:5424`, `gate-logs/C4-diff-cov.log:277`). |
+| C5 Causal adequacy | PASS | The dangerous mark is prevented at its writer and stale evidence is conditionally removed; end-to-end GC tests distinguish that cause from a symptom guard, and swapped fragment indices retain their marks (`crates/custodian/tests/staged_in_place_marks.rs:1170`, `crates/custodian/tests/staged_in_place_marks.rs:1297`, `crates/custodian/src/reconstruction/staged.rs:211`). |
+| T1 Structure | PASS | The fix stays within the staged mover's existing trait and batch boundaries and matches the committed mover's established invariant, without a new dependency or public seam (`crates/custodian/src/reconstruction/staged.rs:560`, `crates/custodian/src/premark.rs:478`). |
+| T2 Shape | PASS | The fragment-index comparison is explicit, existing assertions retain their strength, and the living architecture explains the staged rule; fixture size supports the requested lifecycle cases (`crates/custodian/src/reconstruction/staged.rs:210`, `crates/custodian/tests/staged_repair.rs:2404`, `docs/design/architecture/06-runtime-view.md:40`). |
+| T3 Runtime | PASS | The pre-write batch remains mandatory even when it writes no marks, deadlines remain anchored to its context-clock stamp, and no new task, scan or clock source enters production (`crates/custodian/src/reconstruction/staged.rs:558`, `crates/custodian/src/reconstruction/staged.rs:579`, `crates/custodian/src/reconstruction/staged.rs:610`). |
+| T4 Contribution | N/A | Publication artifacts are intentionally absent at Check; their substantive contribution audit must run at publish, as the frozen deferred row states (`gate-logs/T4-contribution.log:10`). |
+| T5 Judgment | NEEDS-HUMAN | Confirm the affected-path prior-art disposition against full merged and closed/rejected work — the brief records that search, but this target contains one synthetic commit and no remotes, so it cannot independently establish that disposition (`brief.md:244`, `reviewer-history.log:1`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether the demonstrated reader-grace protection is sufficient to accept this #1083 prerequisite, including reliance on frozen full-CI evidence for the snapshot limitation below; deployment fitness remains a human decision (`brief.md:54`, `crates/custodian/tests/staged_in_place_marks.rs:1166`, `AGENTS.md:79`). |
+
+No builder-fixable defect was found. The implementation removes the cause, the regression reproduces the actual premature reclamation, and the added Tier-0 campaign reaches the formerly missing in-place branch. The prior-art disposition and fitness decision above remain advisory human items.
+
+The independent red leg used `git stash push -- crates/custodian/src/reconstruction/staged.rs`, retaining the new test, then `cargo test --offline --locked -p wyrd-custodian --test staged_in_place_marks`. After `git stash pop`, the same command with `--test staged_repair` added passed both suites. Builds used a cache inside this review sandbox. All five affected source blobs match the supplied patch (`reviewer-target-integrity.log:1`); source citations refer to the supplied `$PDCA_TARGET`, not another checkout.
+
+The earlier implementation concerns are addressed:
+
+- The swapped-server case observes both new positions' pre-marks when the writes land, preserves them after failed adoption, and verifies eventual GC (`crates/custodian/tests/staged_in_place_marks.rs:1297`).
+- The simulation uses the simulated-TiKV adapter and simulated wall clock, varies stale marks and a concurrent production Complete, includes adoption failure, and follows publication through supersede and GC. Its coverage assertions require all four fence timings and an observed write whose adoption lost (`crates/dst/tests/custodian.rs:5894`, `crates/dst/tests/custodian.rs:5913`). Both new properties passed in the independent CI run, whose custodian simulation suite finished with 58 passed and one ignored under the gate's 50-seed configuration (`reviewer-ci.log:3193`, `reviewer-ci.log:3216`, `reviewer-ci.log:3221`, `xtask/src/main.rs:1816`).
+- The in-place assertion message now describes the no-mark rule without weakening the assertion (`crates/custodian/tests/staged_repair.rs:2404`). The tracked #1100 and #825 deferrals remain settled; no finding is raised against them (`crates/custodian/src/reconstruction/staged.rs:572`, `crates/custodian/src/reconstruction/staged.rs:584`).
+
+The independent `cargo xtask ci` run was **not wholly green**: it exited 1 for two reasons, neither grounded as a defect in this patch (`reviewer-ci.log:3301`).
+
+- The unchanged gateway logging test `a_bodyless_response_is_recorded_complete_not_aborted` failed with an empty capture (`reviewer-ci.log:2618`). Running that same test executable alone passed, then running its entire 97-test suite also passed (`reviewer-gateway-recheck.log:3`, `reviewer-gateway-suite-recheck.log:101`). This is evidence of an intermittent failure, not proof of its root cause. The gateway crate does not depend on custodian, and its source is untouched.
+- Advisory checking could not start because this synthetic target has no `.github/advisory-db` gitlink (`reviewer-ci.log:3303`; the independent `git ls-files -s -- .github/advisory-db` query returned no entry). This is a target-state limitation. The frozen original-worktree log shows the pinned advisory checks ran and passed (`gate-logs/C4-ci.log:4718`, `gate-logs/C4-ci.log:4739`, `gate-logs/C4-ci.log:4758`); the local run does not independently reproduce them.
+
+The local run did execute typos, docs lint, the actual 100-page render and link audit, formatting, workspace Clippy/build, conformance, statics and the DST suite. The workspace test command stopped at the gateway failure, so this report does not call the rest of that local workspace test sweep complete. Separately, both feature-enabled TiKV Clippy commands from `host-tikv` passed locally (`reviewer-tikv.log:102`, `reviewer-tikv.log:201`). Thus the brief's named tool dependencies were exercised, with no tool alias, shim, or substitute offered as evidence (`brief.md:201`, `reviewer-ci.log:1`, `gate-logs/host-tikv.log:2`).
+
+The remaining frozen evidence supports these narrower conclusions:
+
+- `C4-diff-cov` reports all 12 instrumentable changed production lines executed; 70 other changed lines are unscored. This is line coverage, not exhaustive interleaving proof (`gate-logs/C4-diff-cov.log:265`, `gate-logs/C4-diff-cov.log:277`). The instance-scoped wrapper was adjudicated from its captured log.
+- The three-pass batch review reports no findings (`gate-logs/T4-batch-review.log:10`). This independent review also examined the patch; it does not treat the batch result as a substitute for that examination.
+- The mutation row is pending for the settled round, not a successful mutation audit. No mutation result is claimed from the withheld builder notes (`check-gates.json:66`).
+- The deferred contribution audit is N/A now and remains due at publish (`gate-logs/T4-contribution.log:10`).
+
+A Tier-1 disk-fault follow-up and observation of the Tier-2 kill/reconstruct campaign are warranted for this custodian durability change; the standing rubric makes those complementary, non-gating checks (`AGENTS.md:78`, `AGENTS.md:81`).
+
+<!-- pdca:leaf-complete -->
