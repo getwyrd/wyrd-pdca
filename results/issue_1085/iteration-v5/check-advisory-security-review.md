@@ -1,0 +1,10 @@
+Assets: stored fragments, metadata/namespace, the commit point, leases and fencing state; boundaries: gateway-to-metadata operations and the custodian's delete authority over D servers (§14.1–§14.2).
+
+No security findings: this diff preserves or strengthens the affected defences.
+
+- Atomic retirement retains the namespace/inode preconditions and installs its obligation in the same commit (`crates/core/src/metadata/ops.rs:168`). Routed batches pin the cleanup marker and restore fence, require an absent obligation, and reject an oversized final batch (`crates/core/src/metadata/retirement.rs:224`, `crates/core/src/metadata/retirement.rs:515`). Missing segment rows and malformed placements refuse retirement, including Complete's superseded target (`crates/core/src/metadata/retirement.rs:352`, `crates/core/src/multipart/complete.rs:1979`). These preserve §14.5 **Torn write / half-commit observable** and **Premature GC** mitigations.
+- GC reads retirement presence after references and before orphan marks, propagates lookup failures, and holds unmarked expired-lease fragments while retirement is owed (`crates/custodian/src/gc.rs:527`, `crates/custodian/src/gc.rs:799`). Regression assertions cover reader grace, restore invalidation, and both read-order races (`crates/custodian/tests/retirement_routing.rs:1115`, `crates/custodian/tests/retirement_routing.rs:1231`, `crates/custodian/tests/retirement_routing.rs:2098`, `crates/custodian/tests/retirement_routing.rs:2131`). The adjusted corruption fixtures retain their blocked-reclamation assertions (`crates/custodian/tests/orphan_identity_cleanup.rs:3084`). These support §14.5 **Premature GC** and §14.6–§14.7's corresponding abuse cases.
+
+Read-only review; no builds or tests run. Frozen evidence reports full CI passing and all 24 retirement-routing tests passing. Diff coverage was not measured because that gate could not apply the patch to origin/main. The explicit #660 seeded-DST deferral is not re-raised.
+
+<!-- pdca:leaf-complete -->
