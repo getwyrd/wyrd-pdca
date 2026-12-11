@@ -1,0 +1,7 @@
+- NEEDS-HUMAN [impl] — `crates/gateway-s3/src/multipart.rs:269`: The new Create/Abort body read has a byte cap but no deadline. `buffer_capped` awaits incoming frames indefinitely, and the router supplies no enclosing read timeout, so a stalled body retains the request handler and connection without bound. Apply a deadline to this pre-mutation validation step and check that expiry leaves metadata unchanged; keep the subsequent core commit calls outside that timeout, as required by their cancellation contract.
+
+- NEEDS-HUMAN [impl] — `crates/server/src/multipart.rs:98`: The new detached Create task, and the corresponding Abort task at `crates/server/src/multipart.rs:156`, lack the seeded Tier-0 coverage required for a new concurrent path. The cancellation regressions at `crates/server/tests/s3_multipart_sessions.rs:1670` and `crates/server/tests/s3_multipart_sessions.rs:1725` exercise Tokio/redb only; existing multipart DST tests invoke core directly and bypass this ownership boundary. Add seeded adapter-level coverage that drops the caller during a held commit and verifies settlement after release.
+
+No additional reuse, simplification, or efficiency findings. These two issues also appear in the frozen batch-review evidence; they are consolidated here rather than counted per review pass. Review used the supplied gate logs and read-only target source; no gates were rerun.
+
+<!-- pdca:leaf-complete -->

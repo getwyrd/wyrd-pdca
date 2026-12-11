@@ -1,0 +1,9 @@
+- NEEDS-HUMAN [impl] — `crates/gateway-s3/src/dispatch.rs:181`: The newly served Create/Abort route passes only headers, discarding the request body and SigV4 payload-verification context. It can commit a session or abort fence before detecting an incomplete declared body, broken chunk framing, or a signed-payload digest mismatch. Validate the bounded body and its authentication/framing before calling the multipart seam; add negative wire tests asserting no metadata mutation.
+
+- NEEDS-HUMAN [impl] — `crates/gateway-s3/src/multipart.rs:273`: `xml10_text` accepts carriage returns, but `xml_escape` emits them literally. XML parsing normalizes these to line feeds, so Create's returned `<Key>` differs from the admitted object key. Preserve carriage returns with character references and add a parsed-response round-trip assertion for such a key.
+
+- NEEDS-HUMAN [impl] — `crates/server/src/multipart.rs:156`: The inline drain's `JoinHandle` is discarded, leaving no owner to cancel the helper when the serving role ends. A pending drain retains the metadata store and can continue its scans and commits after `serve_s3` is dropped. Give background teardown a role-owned shutdown lifecycle while preserving the required request-independent settlement of Create/Abort commits; test shutdown with a drain held pending.
+
+- NEEDS-HUMAN [impl] — `crates/server/tests/s3_multipart_durability_gate.rs:725`: The negative alarm test snapshots both destinations after `Served::start` has started the gateway and awaited a probe response. An erroneous one-shot undeclared-reaper alarm during declared startup would already be included in `quiet`, so the test would pass. Capture the baseline before starting the declared gateway, then compare after the existing observation interval.
+
+<!-- pdca:leaf-complete -->

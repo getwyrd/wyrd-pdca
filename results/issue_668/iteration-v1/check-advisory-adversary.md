@@ -1,0 +1,31 @@
+# Adversarial review — #668 (multipart Create/Abort + reaper gate)
+
+Verdict: the red→green evidence holds, and the tests catch the specific mistakes I planted. I found one real gap in the fix: the inline drain Abort starts skips the profile check that every reaper-wired custodian path runs first. I reproduced it.
+
+- NEEDS-HUMAN [impl] — **The inline drain after Abort runs under a skewed `mpuctl` profile.** `crates/server/src/multipart.rs:157` and `:317` call `drain_inline` (`crates/custodian/src/retirement.rs:735-746`), which runs the session leg and the `retire:bytes:` steps with no profile check. Every custodian path that has a reaper wired runs those steps only after `reap()` passes the profile check (`crates/custodian/src/reconciliation.rs:209-214`, `:250-261`; `crates/custodian/src/reaper.rs:16-29`). 0016 makes that check mandatory before building the reference set (`docs/design/proposals/draft/0016-multipart-commit-protocol.md:348`, `:2063-2072`). The new doc claims it "is `reconcile_record_only`'s pass … everything else is the leg as the operator one-shot runs it" (`retirement.rs:722`, `:729`). That claim is wrong: the one-shot only runs after `reap()` returns `Ran` (`reconciliation.rs:250`). **Concrete case, run in scratch against the patched tree:** create upload U on `b/k`, then plant `mpuctl` with `w_ref + 1` (leg P's own setup). Create of `b/k2` answers `Refused(ProfileSkew)`, but Abort of U answers `Fenced`, and within milliseconds the inline drain terminal-deleted `mpu:U` and released a slot on the skewed ledger (count went to 0). So on the same gateway, Create refuses the skew while Abort's teardown acts on it. Fix: in `drain_after_abort`, call `wyrd_custodian::check_admission_profile(&*meta, &Budget::shipped())` and drain only on `Matches`. Otherwise leave the work to the custodian, since the 204 has already been sent. Also add an Abort-under-skew row to leg P. (The custodian with *no* reaper wired also runs the leg unchecked, `reconciliation.rs:318-320`, but that composition cannot coexist with the reaper declaration the gate requires.)
+
+- NEEDS-HUMAN [impl] — **Every Abort, including an idempotent retry, starts another store-wide drain, with no limit.** `crates/server/src/multipart.rs:148-160` spawns a fresh `drain_after_abort` for both `Fenced` and `AlreadyAborting`, with no single-flight (one drain at a time, with later requests joining it) and no cap. Each drain is up to `INLINE_DRAIN_PASSES = 4` (`:69`) full passes. Each pass lists all of `mpu:`, makes up to 16 session-leg commits (`retirement/sessions.rs:181`), and visits up to 64 ledger entries with up to 17 commits (`retirement.rs:259-272`, `:330`). **Concrete case:** an `Aborting` session that the record-only pass cannot finish stays `Aborting` (an untrusted `sidx:` entry is held as `PartialFleet`, `retirement.rs:546-562`). Every retry of `DELETE /b/k?uploadId=U` writes nothing on the request path, answers 204, and leaves one more detached task running 4 passes. N retries means N concurrent drains racing each other's preconditions on the shared metadata store. This is separate from T4's discarded-handle finding at the same line (no abort on drop); that one is about lifetime, this one is about count. Fix: one inline drain per gateway at a time, with later requests joining it, or no spawn on `AlreadyAborting`.
+
+- NEEDS-HUMAN [human] — **Scope: a new public drain entry point in `wyrd-custodian`.** `pub async fn drain_inline` (`crates/custodian/src/retirement.rs:735`) adds a gateway-run drain with its own settings (`Tombstone::Retain`, `clock_source: None`, no fleet, and no profile check, per the first finding). The brief's Scope does not list `crates/custodian`. Its out-of-scope list names "the protocol, records, admission and drain themselves (#894, #895, #659)", and it asks for the drain to be spawned "with the functions #1012 and #1013 land". Someone should decide whether this variant belongs in this PR or in #659's line, where its DST coverage (#660) lives.
+
+- **Evidence: the red leg was incomplete, but the result holds.** `gate-logs/C4-verify.log` reports "1 test(s) ran red". Only the durability-gate binary ran: cargo stopped at the first failing binary, so `s3_multipart_sessions` never ran on the red leg. I re-ran it on the reverted base with `--no-fail-fast`: **all 10 fail**. But 7 of the 10 fail at their first Create (`crates/server/tests/s3_multipart_sessions.rs:472`), before their own check runs. So I mutated the fix (changed it on purpose) and re-ran:
+  - M1: await the drain before answering. Only (C) fails (`:1173`, the timeout).
+  - M2: run Create in the request future instead of a task. Only (H) `a_dropped_create_still_settles_its_admission_commit` fails.
+  - M2b: the same for Abort. Only `a_dropped_abort_still_settles_its_fence` fails (`:1318`).
+  - M3: drop the target check. Only (E) `an_upload_id_acts_only_on_its_own_target` fails (`:568`).
+  - Restored: 10/10 pass.
+
+  The tests go through the production path (`serve_s3` over a real `Gateway` plus core), and each of those checks catches its specific wrong implementation. I could not refute the evidence. The harness's verify step should pass `--no-fail-fast` so a second binary's red is recorded.
+
+- **Attempted to refute and could not:**
+  - Ill-formed forms keep their 400 whatever the declaration, because they are answered before `multipart_response` (`crates/gateway-s3/src/dispatch.rs:405-409`), and a bucket-route Create classifies as ill-formed (`crates/gateway-s3/src/routing.rs:222-236`).
+  - Env parsing refuses `""`, `yes`, `1` and non-UTF-8 (`crates/server/src/cli/s3_role.rs:356`).
+  - The E1 destinations are really split: the counter goes through the carried dispatch and the audit event through the global subscriber (`s3_role.rs:382`).
+  - The E3 negative check is not vacuous: it covers two intervals plus 1 s at both destinations.
+  - The target check compares `bucket/key` with `parent == ROOT`.
+  - `InDoubt` becomes `Err`, which answers 500.
+  - The 1,024/1,025-byte key boundary is checked on the decoded key, as the PUT arm does it.
+
+- **T4's open findings still stand and are not repeated here:** a raw `\r` passes `xml10_text` (`crates/gateway-s3/src/multipart.rs:271`), and served Create/Abort never read or verify the request body (`dispatch.rs:181`).
+
+<!-- pdca:leaf-complete -->
