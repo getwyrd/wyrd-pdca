@@ -1,0 +1,8 @@
+Assets: metadata/namespace (upload keys, IDs and creation times), external access credentials, diagnostic logs. Boundaries: Internet → S3 gateway (L1) → zonal metadata (L4), including bucket isolation in the single-owner Alpha namespace.
+
+- No security findings in this diff. The new read-only listing retains SigV4 authentication (`crates/gateway-s3/src/dispatch.rs:51`) and reaper/body checks before entering the metadata seam (`crates/gateway-s3/src/multipart.rs:217`), preserving §14.5 External-principal impersonation and admission protections. Session keys and records are decoded before use, and root-parent plus bucket-prefix filtering prevents another bucket's uploads from appearing (`crates/server/src/multipart.rs:219`; §14.2, §14.5 Cross-tenant read / traversal, interpreted with ADR-0046's Alpha scope). Parameter cardinality, page-size bounds and XML projection remain explicit (`crates/gateway-s3/src/multipart_listing.rs:90`, `:108`, `:260`; §14.4 Gateway tampering / denial of service). No dependency, CI, GC, fencing or lease mitigation is weakened.
+
+The §14.6–§14.7 abuse-case review found regression assertions for bucket separation, malformed records, foreign clocks, XML controls and the reaper gate in `crates/server/tests/s3_multipart_uploads_listing.rs:811`, `:896`, `:990`, `:1278` and `:1397`. No threat-model update is required by this diff.
+
+Reading review only; no builds or tests run. Frozen C4 evidence reports CI passing and all nine listing tests green, with nine assertion failures before the fix. Diff coverage was not measured because the patch did not apply to origin/main. This advisory does not override the recorded gate results.
+<!-- pdca:leaf-complete -->

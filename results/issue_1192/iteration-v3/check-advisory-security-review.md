@@ -1,0 +1,9 @@
+Assets: stored object bytes, metadata/namespace and commit-point integrity, gateway availability; boundaries: Internet → S3 gateway (L1) → storage/commit seam (§14.1–§14.2).
+
+No security findings. This diff strengthens request-body validation and resource ownership; no weakened defence or missing abuse-case test was identified.
+
+- `crates/gateway-s3/src/streaming.rs:249` makes the decoded stream own its source, releasing it on drop without a detached reader. `crates/gateway-s3/src/streaming.rs:475` requires transport completion after the terminator and rejects surplus bytes; signature verification and allocation bounds remain intact. These strengthen §14.5 “Write-path DoS / resource exhaustion” and “Torn write / half-commit observable.” `crates/gateway-s3/src/error.rs:263` returns a generic `IncompleteBody` response while preserving diagnostic causes server-side (§14.4 Gateway information disclosure).
+- `crates/server/tests/s3_aws_chunked_body_end.rs:340` and `crates/server/tests/s3_aws_chunked_body_end.rs:372` assert refusal and preservation of absent/existing objects. The seeded campaign at `crates/server/tests/s3_aws_chunked_body_end.rs:789` covers transport completion, extra bytes, faults and consumer drop (§14.6–§14.7). Frozen C4 evidence records all seven new tests passing, six assertion failures without the fix, and passing existing signature, trailer and size-limit regressions. No builds or tests were run for this review.
+- `crates/gateway-s3/Cargo.toml:39` and the lockfile remove the gateway's `tokio-stream` dependency without adding dependencies or features (§14.5 “Supply-chain compromise”). `docs/design/architecture/06-runtime-view.md:24` documents the strengthened completion and ownership rules; the existing threat-model boundaries remain accurate (§14.2, §14.5).
+
+<!-- pdca:leaf-complete -->

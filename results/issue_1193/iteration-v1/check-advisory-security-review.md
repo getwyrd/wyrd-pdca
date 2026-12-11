@@ -1,0 +1,10 @@
+Assets: multipart-session metadata/namespace and external-access authentication; boundaries: Internet → S3 gateway (L1) → zonal metadata (L4), including bucket namespace scoping.
+
+No security findings in this diff. The new authenticated listing has no identified adverse security effect under the target's threat model.
+
+- Authentication and fail-closed routing remain intact: `crates/gateway-s3/src/dispatch.rs:51` verifies SigV4 before dispatch; `crates/gateway-s3/src/dispatch.rs:418` rejects bucket aliases; `crates/gateway-s3/src/multipart.rs:217` retains the reaper gate and body-integrity check before the new listing call. Relevant rubric: §14.2 gateway boundary; §14.5 External-principal impersonation and Cross-tenant read / traversal.
+- The listing validates session keys and records, filters by root parent and the exact bucket prefix, and performs no writes (`crates/server/src/multipart.rs:193`). Admission bounds the shipped population to 46 sessions (`crates/core/src/multipart/knobs.rs:320`); scan errors propagate, and client errors omit backend detail (`crates/gateway-s3/src/error.rs:108`). Relevant rubric: §14.4 Information disclosure / Denial of service; §14.5 Cross-tenant read / traversal and Write-path DoS / resource exhaustion.
+- Abuse-case assertions preserve bucket separation (`crates/server/tests/s3_multipart_uploads_listing.rs:658`), reject unrepresentable XML keys (`crates/server/tests/s3_multipart_uploads_listing.rs:822`), and refuse undeclared deployments (`crates/server/tests/s3_multipart_uploads_listing.rs:896`). Existing alias and encoded-subresource refusals remain (`crates/server/tests/s3_multipart_routing.rs:811`, `crates/server/tests/s3_multipart_routing.rs:845`). Relevant rubric: §14.6–§14.7 abuse-case verification and isolation.
+
+Reading review only. Frozen CI and red/green evidence report all six new integration tests passing. Diff coverage was not measured because the patch did not apply to origin/main. No builds or tests were run for this advisory.
+<!-- pdca:leaf-complete -->

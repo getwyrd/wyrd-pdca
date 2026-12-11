@@ -1,0 +1,3290 @@
+diff --git a/crates/gateway-s3/src/dispatch.rs b/crates/gateway-s3/src/dispatch.rs
+index 6d391ae..b1a23dd 100644
+--- a/crates/gateway-s3/src/dispatch.rs
++++ b/crates/gateway-s3/src/dispatch.rs
+@@ -89,8 +89,10 @@ where
+     // The query, percent-decoded ONCE, as SigV4 just canonicalised it. Route CHOICE reads it: bulk
+     // delete, the bucket listing and the object verbs all classify these keys, so every spelling
+     // of the bulk-delete marker, a denylisted key or a multipart key routes as its plain spelling
+-    // does (issue #667). A listing's own parameters do not read it: `list_objects` still matches
+-    // them raw ([`query_param`]), so `?list%2Dtype=3` is ignored where `?list-type=3` is refused.
++    // does (issue #667). ListMultipartUploads reads its parameters from it too (#1193), so
++    // `?uploads&d%65limiter=/` is refused like `?uploads&delimiter=/`. ListObjects' own parameters
++    // do not: `list_objects` still matches them raw ([`query_param`]), so `?list%2Dtype=3` is
++    // ignored where `?list-type=3` is refused.
+     let decoded = DecodedQuery::decode(&query);
+ 
+     // Bucket-scoped dispatch, split off BEFORE the object-path guard (issue #507, ADR-0046
+@@ -139,6 +141,7 @@ where
+             };
+             let request = RoutedRequest {
+                 headers: &parts.headers,
++                query: &decoded,
+                 payload,
+                 body,
+             };
+@@ -186,6 +189,7 @@ where
+         };
+         let request = RoutedRequest {
+             headers: &parts.headers,
++            query: &decoded,
+             payload,
+             body,
+         };
+@@ -418,22 +422,19 @@ where
+             error_response(request_id, StatusCode::BAD_REQUEST, "InvalidArgument", &why)
+         }
+         QueryRoute::Multipart(op) => {
+-            let RoutedRequest {
+-                headers,
+-                payload,
+-                body,
+-            } = request;
+-            multipart_response(state, request_id, target, headers, op, payload, body).await
++            multipart_response(state, request_id, target, request, op).await
+         }
+     }
+ }
+ 
+-/// What a classified query route may need of its request beyond the target: the head, the
+-/// payload mode SigV4 verified, and the body, still unread.
+-struct RoutedRequest<'a> {
+-    headers: &'a HeaderMap,
+-    payload: sigv4::PayloadHash,
+-    body: Body,
++/// What a classified query route may need of its request beyond the target: the head, the query
++/// decoded once (a listing's parameters), the payload mode SigV4 verified, and the body, still
++/// unread.
++pub(crate) struct RoutedRequest<'a> {
++    pub(crate) headers: &'a HeaderMap,
++    pub(crate) query: &'a DecodedQuery,
++    pub(crate) payload: sigv4::PayloadHash,
++    pub(crate) body: Body,
+ }
+ 
+ /// `400 InvalidBucketName` for a bucket name that decoded to contain `/`, which no S3 bucket
+diff --git a/crates/gateway-s3/src/lib.rs b/crates/gateway-s3/src/lib.rs
+index 2f54ec7..7b1788c 100644
+--- a/crates/gateway-s3/src/lib.rs
++++ b/crates/gateway-s3/src/lib.rs
+@@ -71,6 +71,7 @@ mod dispatch;
+ mod error;
+ mod listing;
+ mod multipart;
++mod multipart_listing;
+ mod object;
+ mod routing;
+ 
+diff --git a/crates/gateway-s3/src/listing.rs b/crates/gateway-s3/src/listing.rs
+index 7878a67..ea542e4 100644
+--- a/crates/gateway-s3/src/listing.rs
++++ b/crates/gateway-s3/src/listing.rs
+@@ -413,8 +413,9 @@ fn url_encode_value(s: &str) -> String {
+ /// Project a listing value onto the wire: under `encoding-type=url` percent-encode it
+ /// ([`url_encode_value`], Delta 1) THEN XML-escape; otherwise XML-escape only. URL-encoding
+ /// leaves no XML-special byte in practice, but the XML escape stays as the outer invariant
+-/// (ADR-0046 XML decision) so the output is well-formed either way.
+-fn project_value(s: &str, encode: bool) -> String {
++/// (ADR-0046 XML decision) so the output is well-formed either way. ListMultipartUploads projects
++/// its keys through it too (`multipart_listing`).
++pub(crate) fn project_value(s: &str, encode: bool) -> String {
+     if encode {
+         xml_escape(&url_encode_value(s))
+     } else {
+diff --git a/crates/gateway-s3/src/multipart.rs b/crates/gateway-s3/src/multipart.rs
+index a90c0e8..df4f2fc 100644
+--- a/crates/gateway-s3/src/multipart.rs
++++ b/crates/gateway-s3/src/multipart.rs
+@@ -1,19 +1,21 @@
+ use axum::body::Body;
+-use axum::http::{HeaderMap, StatusCode};
++use axum::http::StatusCode;
+ use axum::response::Response;
+ use bytes::Bytes;
+ use futures_util::StreamExt;
+ use wyrd_gateway_core::{
+     GatewayError, MultipartAbortAnswer, MultipartBackpressure, MultipartCreateAnswer,
+-    MultipartGateway, MultipartInvalidPart, MultipartRefusal,
++    MultipartGateway, MultipartInvalidPart, MultipartListUploadsAnswer, MultipartRefusal,
+ };
+ use wyrd_traits::BoxError;
+ 
+ use crate::bulk_delete::{buffer_capped, BufferError};
+-use crate::dispatch::MAX_KEY_BYTES;
++use crate::dispatch::{RoutedRequest, MAX_KEY_BYTES};
+ use crate::error::{error_response, gateway_error_response, xml_escape};
++use crate::multipart_listing::{list_uploads_response, ParameterRefusal, UploadsQuery};
+ use crate::object::empty_response;
+ use crate::request_id::RequestId;
++use crate::routing::DecodedQuery;
+ use crate::{crypto, sigv4, streaming};
+ use crate::{AppState, MULTIPART_REAPER_ENV};
+ 
+@@ -99,6 +101,12 @@ enum Served<'a> {
+         key: &'a str,
+         upload_id: String,
+     },
++    /// ListMultipartUploads, with the listing parameters it was sent, already read
++    /// ([`UploadsQuery::parse`]).
++    ListUploads {
++        bucket: &'a str,
++        asked: UploadsQuery,
++    },
+ }
+ 
+ impl Served<'_> {
+@@ -107,13 +115,25 @@ impl Served<'_> {
+         match self {
+             Self::Create { .. } => "CreateMultipartUpload",
+             Self::Abort { .. } => "AbortMultipartUpload",
++            Self::ListUploads { .. } => "ListMultipartUploads",
+         }
+     }
+ }
+ 
+-/// The verb `op` on `target` names, if this front door serves it; else `op` back, which is
+-/// answered `501`.
+-fn served(op: MultipartOp, target: MultipartTarget<'_>) -> Result<Served<'_>, MultipartOp> {
++/// Why a well-formed multipart request is not served: a verb this front door does not serve
++/// yet (`501`), or a served verb's parameters refused before the gate.
++enum Unserved {
++    NotImplemented(MultipartOp),
++    Refused(ParameterRefusal),
++}
++
++/// The verb `op` on `target` names, if this front door serves it, with the parameters it reads
++/// from `query`; else why not.
++fn served<'a>(
++    op: MultipartOp,
++    target: MultipartTarget<'a>,
++    query: &DecodedQuery,
++) -> Result<Served<'a>, Unserved> {
+     match (op, target) {
+         (MultipartOp::Create, MultipartTarget::Object { bucket, key }) => {
+             Ok(Served::Create { bucket, key })
+@@ -125,28 +145,37 @@ fn served(op: MultipartOp, target: MultipartTarget<'_>) -> Result<Served<'_>, Mu
+                 upload_id,
+             })
+         }
+-        // The classifier routes Create and Abort only on an object path (`routing.rs`,
+-        // `classify_query`), so neither reaches here on the bucket route.
++        (MultipartOp::ListUploads, MultipartTarget::Bucket { bucket }) => {
++            match UploadsQuery::parse(query) {
++                Ok(asked) => Ok(Served::ListUploads { bucket, asked }),
++                Err(refused) => Err(Unserved::Refused(refused)),
++            }
++        }
++        // The classifier routes Create and Abort only on an object path, and ListUploads only
++        // on a bucket path (`routing.rs`, `classify_query`), so none reaches here on the other.
+         (
+             op @ (MultipartOp::Create | MultipartOp::Abort { .. }),
+             MultipartTarget::Bucket { .. },
+-        ) => Err(op),
+-        // #669's and #670's verbs: classified and still answered `501`. Each slice moves its
+-        // verb into `Served`, and so behind the reaper gate below.
++        )
++        | (op @ MultipartOp::ListUploads, MultipartTarget::Object { .. }) => {
++            Err(Unserved::NotImplemented(op))
++        }
++        // #669's and #670's other verbs: classified and still answered `501`. Each slice moves
++        // its verb into `Served`, and so behind the reaper gate below.
+         (
+             op @ (MultipartOp::UploadPart { .. }
+             | MultipartOp::Complete { .. }
+-            | MultipartOp::ListParts { .. }
+-            | MultipartOp::ListUploads),
++            | MultipartOp::ListParts { .. }),
+             _,
+-        ) => Err(op),
++        ) => Err(Unserved::NotImplemented(op)),
+     }
+ }
+ 
+ /// Answer a well-formed multipart request: the one point every multipart verb passes after
+ /// classification. A verb this front door does not serve yet answers `501`. A served one is
+-/// checked for what its arguments may not be (Create's key length), then passes **the reaper
+-/// gate** (#668): unless the deployment declared the multipart reaper
++/// checked for what its arguments may not be (Create's key length, the listing parameters of
++/// ListMultipartUploads), then passes **the reaper gate** (#668): unless the deployment declared
++/// the multipart reaper
+ /// ([`S3Config::multipart_reaper_deployed`](crate::S3Config::multipart_reaper_deployed)) it is
+ /// refused `503 ServiceUnavailable` here, before any seam call. Its body is then read and checked
+ /// ([`intact_body`]), and only a request that arrived whole and as signed reaches the seam.
+@@ -156,17 +185,22 @@ pub(crate) async fn multipart_response<G>(
+     state: &AppState<G>,
+     request_id: RequestId,
+     target: MultipartTarget<'_>,
+-    headers: &HeaderMap,
++    request: RoutedRequest<'_>,
+     op: MultipartOp,
+-    payload: sigv4::PayloadHash,
+-    body: Body,
+ ) -> Response
+ where
+     G: MultipartGateway,
+ {
+-    let verb = match served(op, target) {
++    let RoutedRequest {
++        headers,
++        query,
++        payload,
++        body,
++    } = request;
++    let verb = match served(op, target, query) {
+         Ok(verb) => verb,
+-        Err(op) => return multipart_not_implemented(request_id, &op),
++        Err(Unserved::NotImplemented(op)) => return multipart_not_implemented(request_id, &op),
++        Err(Unserved::Refused(refused)) => return refused.response(request_id),
+     };
+     // A Create opens the upload that will publish its key, so it is held to the key limit the
+     // object PUT arm applies (`MAX_KEY_BYTES`), before admission.
+@@ -226,6 +260,22 @@ where
+             Ok(MultipartAbortAnswer::Refused(refusal)) => refusal_response(request_id, &refusal),
+             Err(err) => gateway_error_response(request_id, &err),
+         },
++        // The seam answers the bucket's whole set of listed uploads, and the page is cut here
++        // (`multipart_listing`). It only reads, so a dropped request leaves nothing behind.
++        Served::ListUploads { bucket, asked } => {
++            match state.gateway.list_multipart_uploads(bucket).await {
++                Ok(MultipartListUploadsAnswer::Listed(uploads)) => {
++                    match list_uploads_response(bucket, &asked, &uploads) {
++                        Ok(listed) => listed,
++                        Err(refused) => refused.response(request_id),
++                    }
++                }
++                Ok(MultipartListUploadsAnswer::Refused(refusal)) => {
++                    refusal_response(request_id, &refusal)
++                }
++                Err(err) => gateway_error_response(request_id, &err),
++            }
++        }
+     }
+ }
+ 
+@@ -353,7 +403,7 @@ pub(crate) fn initiate_response(bucket: &str, key: &str, upload_id: &str) -> Res
+ 
+ /// `s` escaped as XML 1.0 character data, or `None` if it holds a character XML 1.0 has no
+ /// place for (a C0 control other than tab, newline and carriage return, or U+FFFE / U+FFFF).
+-fn xml10_text(s: &str) -> Option<String> {
++pub(crate) fn xml10_text(s: &str) -> Option<String> {
+     let legal = |c: char| {
+         matches!(c, '\t' | '\n' | '\r') || (c >= ' ' && c != '\u{FFFE}' && c != '\u{FFFF}')
+     };
+diff --git a/crates/gateway-s3/src/multipart_listing.rs b/crates/gateway-s3/src/multipart_listing.rs
+new file mode 100644
+index 0000000..87ad354
+--- /dev/null
++++ b/crates/gateway-s3/src/multipart_listing.rs
+@@ -0,0 +1,577 @@
++//! The wire side of the multipart listings: their parameters, the page a request asks for, and
++//! the XML that names it. `ListMultipartUploads` (`GET /{bucket}?uploads`) is served here
++//! (#1193); the parameter and paging rules are written for both listings, so `ListParts` joins
++//! it here.
++//!
++//! The seam answers a listing **whole** and sorted (`MultipartGateway`: "Listings are
++//! complete"), and the page is computed here over that one sorted view, as
++//! [`list_objects`](crate::listing::list_objects) pages the answer of
++//! [`ContainerGateway::list_container`](wyrd_gateway_core::ContainerGateway::list_container). A
++//! page is the first entries the request's filter keeps past its resume point, at most its page
++//! size, and `IsTruncated` says whether a kept entry is left after them ([`page`]). So a
++//! truncated page always names where the next one resumes, and the next page starts strictly
++//! after the last entry this one returned: nothing is lost and nothing repeats. `prefix` is part
++//! of that filter, so it selects before the page is cut, as ListObjects' does.
++//!
++//! Every parameter is read as SigV4 signed it, its key and value decoded once
++//! ([`DecodedQuery`]), and read strictly. A parameter sent twice is `400 InvalidArgument`,
++//! never first-wins. A page size that is not canonical decimal digits from 1 to S3's 32-bit
++//! signed bound is `400 InvalidArgument`, never parsed leniently (`+5`, `05`) and never
++//! ignored. A parameter this front door does not implement (`delimiter`) is refused `501`,
++//! never ignored: a listing that ignored it would answer as if the client had not asked.
++//!
++//! # Keys XML cannot carry
++//!
++//! A ListMultipartUploads page names every upload it returns by key, and its last as the
++//! `NextKeyMarker` the next page resumes after. A key can hold a character XML 1.0 cannot carry
++//! (a C0 control other than tab, line feed and carriage return, or U+FFFE / U+FFFF), which no
++//! escape makes legal. Under `encoding-type=url` such a key is percent-encoded, as on
++//! ListObjects; without it, a page that would have to name one is refused `400
++//! InvalidArgument`, asking for `encoding-type=url`, rather than sent malformed or with the key,
++//! or the marker past it, left out. The values the answer echoes (`key-marker`,
++//! `upload-id-marker`, `prefix`) are held to the same rule when they are read.
++//!
++//! # The empty key
++//!
++//! S3 has no empty key, and this front door routes no request to one (`/{bucket}/` is the
++//! bucket's path), so an empty `key-marker` is read as no marker, and an `upload-id-marker`
++//! beside it is ignored, as S3 reads them. That reading holds only while no upload a page names
++//! is on an empty key: a truncated page that ended on one would name an empty `NextKeyMarker`,
++//! and the request resuming from it would be answered that page again, without end. So this
++//! listing is never handed an upload on the empty key: the gateway that lists uploads, the
++//! composition root's, answers an error for a bucket that holds one (`500 InternalError` here),
++//! naming the upload for an operator to abort, and no page names one.
++
++use std::num::NonZeroUsize;
++
++use axum::http::StatusCode;
++use axum::response::Response;
++use wyrd_gateway_core::ListedUpload;
++
++use crate::error::{error_response, xml_escape};
++use crate::listing::{iso8601, list_response, project_value};
++use crate::multipart::xml10_text;
++use crate::request_id::RequestId;
++use crate::routing::{parse_part_number, DecodedQuery};
++
++/// The most entries one page carries, and the page size of a request that names none: S3's
++/// 1,000.
++const MAX_PAGE: NonZeroUsize = match NonZeroUsize::new(1000) {
++    Some(max) => max,
++    None => panic!("1000 is not zero"),
++};
++
++/// The largest page size S3 reads, its 32-bit signed bound. A larger one is refused; one past
++/// [`MAX_PAGE`] and within this bound is clamped to [`MAX_PAGE`], as S3 clamps it.
++const MAX_PARAMETER: u32 = i32::MAX.unsigned_abs();
++
++/// The namespace of every S3 listing document.
++const S3_XMLNS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
++
++/// A listing request refused before the seam is called, or a page refused before it is sent:
++/// the status, S3 code and message it answers. It stays this small value until the handler
++/// turns it into the response ([`ParameterRefusal::response`]).
++#[derive(Debug)]
++pub(crate) struct ParameterRefusal {
++    status: StatusCode,
++    code: &'static str,
++    message: String,
++}
++
++impl ParameterRefusal {
++    /// `400 InvalidArgument` saying `message`.
++    fn invalid(message: String) -> Self {
++        Self {
++            status: StatusCode::BAD_REQUEST,
++            code: "InvalidArgument",
++            message,
++        }
++    }
++
++    /// The error response the request answers.
++    pub(crate) fn response(&self, request_id: RequestId) -> Response {
++        error_response(request_id, self.status, self.code, &self.message)
++    }
++}
++
++/// The one value of parameter `name`, if it is sent; `400 InvalidArgument` if it is sent more
++/// than once. A listing that took the first or the last of two would answer a request the
++/// client may not have meant, the reason `classify_query` refuses a repeated multipart key.
++fn single<'q>(query: &'q DecodedQuery, name: &'q str) -> Result<Option<&'q str>, ParameterRefusal> {
++    let mut values = query.values(name);
++    let first = values.next();
++    if values.next().is_some() {
++        return Err(ParameterRefusal::invalid(format!(
++            "the `{name}` parameter appears more than once; it may appear at most once"
++        )));
++    }
++    Ok(first)
++}
++
++/// The page size parameter `name`: [`MAX_PAGE`] when it is not sent, else its value, clamped to
++/// [`MAX_PAGE`]. The value must be canonical decimal digits, the grammar a part number is read
++/// by ([`parse_part_number`]: no sign, no leading zero, no whitespace), from 1 to
++/// [`MAX_PARAMETER`]; anything else, `0` and an empty value among them, is `400
++/// InvalidArgument`. A page of no entries is refused rather than answered: with entries to list
++/// it could only claim to be the last page, losing them all, or be truncated with no marker to
++/// resume from.
++fn page_size(query: &DecodedQuery, name: &str) -> Result<NonZeroUsize, ParameterRefusal> {
++    let Some(value) = single(query, name)? else {
++        return Ok(MAX_PAGE);
++    };
++    parse_part_number(value)
++        .filter(|size| *size <= MAX_PARAMETER)
++        .and_then(|size| NonZeroUsize::new(usize::try_from(size).ok()?))
++        .map(|size| size.min(MAX_PAGE))
++        .ok_or_else(|| {
++            ParameterRefusal::invalid(format!(
++                "the `{name}` parameter must be a whole number from 1 to {MAX_PARAMETER}, in \
++                 decimal digits with no sign, no leading zero and no whitespace"
++            ))
++        })
++}
++
++/// One computed page over a sorted listing: the entries it returns, and whether an entry the
++/// request asked for is left after them.
++struct Page<'a, T> {
++    entries: Vec<&'a T>,
++    is_truncated: bool,
++}
++
++/// The page of `sorted` that `wanted` keeps: its first `max` kept entries, in order.
++/// `IsTruncated` is whether a kept entry is left after them, never inferred from the page's
++/// length, so a page that ends exactly on the last kept entry is not truncated. `max` is never
++/// zero, so a truncated page always has a last entry to name as its resume point.
++fn page<'a, T>(sorted: &'a [T], wanted: impl Fn(&T) -> bool, max: NonZeroUsize) -> Page<'a, T> {
++    let mut kept = sorted.iter().filter(|entry| wanted(entry));
++    let entries: Vec<&T> = kept.by_ref().take(max.get()).collect();
++    let is_truncated = kept.next().is_some();
++    Page {
++        entries,
++        is_truncated,
++    }
++}
++
++/// The request's `ListMultipartUploads` parameters, read before the reaper gate and the seam:
++/// `max-uploads`, the `key-marker` / `upload-id-marker` resume point, `prefix` and
++/// `encoding-type`, with the text the answer echoes each as. `delimiter` is refused.
++pub(crate) struct UploadsQuery {
++    max_uploads: NonZeroUsize,
++    key_marker: Option<String>,
++    upload_id_marker: Option<String>,
++    prefix: String,
++    encode: bool,
++    /// The `KeyMarker`, `UploadIdMarker` and `Prefix` the answer echoes, rendered as it names
++    /// them; each was representable, or the request was refused.
++    echoed: Echoed,
++}
++
++/// The parameter values a ListMultipartUploads answer echoes, rendered.
++struct Echoed {
++    key_marker: String,
++    upload_id_marker: String,
++    prefix: String,
++}
++
++impl UploadsQuery {
++    /// Read the parameters of `query`, or the answer a malformed or unimplemented one gets.
++    pub(crate) fn parse(query: &DecodedQuery) -> Result<Self, ParameterRefusal> {
++        // `delimiter` groups keys into common prefixes; this front door does not, and a listing
++        // that ignored it would answer as if it had not been sent. An empty one groups nothing.
++        // It is read like every other parameter, so one sent twice is refused even when both
++        // values are empty.
++        if single(query, "delimiter")?.is_some_and(|delimiter| !delimiter.is_empty()) {
++            return Err(ParameterRefusal {
++                status: StatusCode::NOT_IMPLEMENTED,
++                code: "NotImplemented",
++                message: "the `delimiter` parameter of ListMultipartUploads is not implemented; \
++                          send the request without it"
++                    .to_string(),
++            });
++        }
++        // `url` percent-encodes the keys the answer names, as on ListObjects; any other value is
++        // a client error, never a silent plain answer.
++        let encode = match single(query, "encoding-type")? {
++            None => false,
++            Some("url") => true,
++            Some(_) => {
++                return Err(ParameterRefusal::invalid(
++                    "the `encoding-type` parameter must be `url`".to_string(),
++                ))
++            }
++        };
++        let max_uploads = page_size(query, "max-uploads")?;
++        // An empty `key-marker` is no marker, as on S3, where no key is empty. No page this
++        // listing answers names an empty `NextKeyMarker` to resume from (module doc, *The empty
++        // key*), so no request resuming a page is read as one starting over.
++        let key_marker = single(query, "key-marker")?.filter(|marker| !marker.is_empty());
++        // S3 reads `upload-id-marker` only beside a `key-marker`, and ignores it otherwise.
++        let upload_id_marker = single(query, "upload-id-marker")?
++            .filter(|marker| !marker.is_empty() && key_marker.is_some());
++        let prefix = single(query, "prefix")?.unwrap_or("");
++        let unrepresentable = |name: &str| {
++            ParameterRefusal::invalid(format!(
++                "the `{name}` parameter holds a character XML 1.0 cannot carry; send \
++                 `encoding-type=url` to list keys that hold one"
++            ))
++        };
++        let shown = |value: &str| {
++            if encode {
++                Some(project_value(value, true))
++            } else {
++                xml10_text(value)
++            }
++        };
++        let echoed = Echoed {
++            key_marker: shown(key_marker.unwrap_or(""))
++                .ok_or_else(|| unrepresentable("key-marker"))?,
++            // An upload id is named as it is, never percent-encoded, so `encoding-type=url`
++            // cannot carry one that holds such a character; and no upload id does.
++            upload_id_marker: xml10_text(upload_id_marker.unwrap_or("")).ok_or_else(|| {
++                ParameterRefusal::invalid(
++                    "the `upload-id-marker` parameter holds a character XML 1.0 cannot carry, \
++                     which no upload id does"
++                        .to_string(),
++                )
++            })?,
++            prefix: shown(prefix).ok_or_else(|| unrepresentable("prefix"))?,
++        };
++        Ok(Self {
++            max_uploads,
++            key_marker: key_marker.map(str::to_string),
++            upload_id_marker: upload_id_marker.map(str::to_string),
++            prefix: prefix.to_string(),
++            encode,
++            echoed,
++        })
++    }
++
++    /// Whether the request asks for `upload`: its key starts with `prefix`, and it comes after
++    /// the resume point. A `key-marker` alone resumes after **every** upload of that key; with an
++    /// `upload-id-marker` too, after that key's uploads whose ids are not past it (S3's rule for
++    /// the pair). Both compare as the seam sorts: by key, then by upload id.
++    fn wants(&self, upload: &ListedUpload) -> bool {
++        if !upload.key.starts_with(&self.prefix) {
++            return false;
++        }
++        let Some(key_marker) = &self.key_marker else {
++            return true;
++        };
++        match upload.key.as_str().cmp(key_marker.as_str()) {
++            std::cmp::Ordering::Greater => true,
++            std::cmp::Ordering::Less => false,
++            std::cmp::Ordering::Equal => self
++                .upload_id_marker
++                .as_deref()
++                .is_some_and(|id_marker| upload.upload_id.as_str() > id_marker),
++        }
++    }
++
++    /// `key` as the answer names it: percent-encoded under `encoding-type=url`, then XML-escaped;
++    /// else XML-escaped, or the `400 InvalidArgument` the request answers when the key holds a
++    /// character XML 1.0 cannot carry (module doc).
++    fn key_text(&self, key: &str) -> Result<String, ParameterRefusal> {
++        if self.encode {
++            return Ok(project_value(key, true));
++        }
++        xml10_text(key).ok_or_else(|| {
++            ParameterRefusal::invalid(
++                "an upload this page would name has a key holding a character XML 1.0 cannot \
++                 carry; send `encoding-type=url` to list it"
++                    .to_string(),
++            )
++        })
++    }
++}
++
++/// `200` and the `ListMultipartUploadsResult` page of `uploads`, the bucket's whole set of
++/// listed uploads sorted by key, then upload id (the seam's contract), that `asked` selects: the
++/// uploads under its `prefix` past its resume point, at most `max-uploads` of them. A truncated
++/// page names its last upload as the `NextKeyMarker` / `NextUploadIdMarker` pair the next
++/// request resumes after. `Err` is the `400` a page answers when it would have to name a key it
++/// cannot carry (module doc): every key is rendered before any of the document is.
++///
++/// `<Initiated>` is the upload's creation time **as the seam gives it**
++/// ([`ListedUpload::initiated`], epoch milliseconds), cut to whole seconds ([`iso8601`]) and
++/// changed in no other way. It is a fact about the upload, fixed when the upload was created, so
++/// every listing shows the same value for it, whichever gateway answers and whatever that
++/// gateway's clock reads: a time ahead of the answering gateway's clock (the creating gateway's
++/// clock ran ahead, or this one's was set back) is shown as stored. It is deliberately **not**
++/// capped at the response's clock as a modification time is
++/// ([`shown_modified`](crate::dates::shown_modified), #768). That cap is RFC 9110 §8.8.2.1's
++/// rule for `Last-Modified` against `Date`, and it shows a future stored time as a "now" that
++/// moves with each request; applied here it would report an unchanged upload as created at a
++/// different time on each listing, which a client that compares upload ages (to abort old
++/// ones) cannot use. So this function reads no clock, and the response's `Date` is the
++/// server's own (hyper's). A time past year 9999 has no ISO-8601 rendering ([`iso8601`]); such
++/// an upload is still listed, with its `<Initiated>` left out rather than made up.
++///
++/// The creation time is a wall-clock reading: a gateway holding an upload stamped by any other
++/// clock answers the listing with an error, never with that stamp (the composition root's
++/// does), so no date shown here is a reading of another clock.
++pub(crate) fn list_uploads_response(
++    bucket: &str,
++    asked: &UploadsQuery,
++    uploads: &[ListedUpload],
++) -> Result<Response, ParameterRefusal> {
++    let page = page(uploads, |upload| asked.wants(upload), asked.max_uploads);
++    let named = page
++        .entries
++        .iter()
++        .map(|upload| Ok((asked.key_text(&upload.key)?, *upload)))
++        .collect::<Result<Vec<_>, ParameterRefusal>>()?;
++    let mut xml = format!(
++        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
++         <ListMultipartUploadsResult xmlns=\"{S3_XMLNS}\">"
++    );
++    // A bucket name XML cannot carry is left out, as the Initiate answer leaves it out
++    // (`multipart::initiate_response`): the client named it.
++    if let Some(bucket) = xml10_text(bucket) {
++        xml.push_str(&format!("<Bucket>{bucket}</Bucket>"));
++    }
++    xml.push_str(&format!(
++        "<KeyMarker>{}</KeyMarker><UploadIdMarker>{}</UploadIdMarker>",
++        asked.echoed.key_marker, asked.echoed.upload_id_marker
++    ));
++    if page.is_truncated {
++        // `page` returns at least one entry whenever it is truncated (`max` is never zero).
++        if let Some((next, last)) = named.last() {
++            xml.push_str(&format!(
++                "<NextKeyMarker>{next}</NextKeyMarker>\
++                 <NextUploadIdMarker>{}</NextUploadIdMarker>",
++                xml_escape(&last.upload_id)
++            ));
++        }
++    }
++    xml.push_str(&format!("<Prefix>{}</Prefix>", asked.echoed.prefix));
++    xml.push_str(&format!("<MaxUploads>{}</MaxUploads>", asked.max_uploads));
++    if asked.encode {
++        xml.push_str("<EncodingType>url</EncodingType>");
++    }
++    xml.push_str(&format!("<IsTruncated>{}</IsTruncated>", page.is_truncated));
++    for (key, upload) in &named {
++        xml.push_str(&format!(
++            "<Upload><Key>{key}</Key><UploadId>{}</UploadId>",
++            xml_escape(&upload.upload_id)
++        ));
++        // The stored creation time, never capped at a clock read here (doc above).
++        if let Some(initiated) = iso8601(upload.initiated) {
++            xml.push_str(&format!("<Initiated>{initiated}</Initiated>"));
++        }
++        xml.push_str("<StorageClass>STANDARD</StorageClass></Upload>");
++    }
++    xml.push_str("</ListMultipartUploadsResult>");
++    Ok(list_response(xml))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn upload(key: &str, upload_id: &str) -> ListedUpload {
++        ListedUpload {
++            key: key.to_string(),
++            upload_id: upload_id.to_string(),
++            initiated: 0,
++        }
++    }
++
++    fn parsed(query: &str) -> Result<UploadsQuery, ParameterRefusal> {
++        UploadsQuery::parse(&DecodedQuery::decode(query))
++    }
++
++    fn asked(query: &str) -> UploadsQuery {
++        parsed(query).unwrap_or_else(|refused| panic!("{query}: {}", refused.message))
++    }
++
++    /// The `(status, code)` a request refused at parse answers.
++    fn refusal(query: &str) -> (u16, &'static str) {
++        match parsed(query) {
++            Ok(_) => panic!("{query} was not refused"),
++            Err(refused) => (refused.status.as_u16(), refused.code),
++        }
++    }
++
++    fn keys<'a>(page: &Page<'a, ListedUpload>) -> Vec<(&'a str, &'a str)> {
++        page.entries
++            .iter()
++            .map(|upload| (upload.key.as_str(), upload.upload_id.as_str()))
++            .collect()
++    }
++
++    fn size(n: usize) -> NonZeroUsize {
++        NonZeroUsize::new(n).expect("not zero")
++    }
++
++    #[test]
++    fn a_page_is_truncated_only_while_a_wanted_entry_is_left_after_it() {
++        let sorted = [1, 2, 3, 4, 5, 6];
++        let first = page(&sorted, |_| true, size(2));
++        assert_eq!(first.entries, [&1, &2]);
++        assert!(first.is_truncated);
++        let exact = page(&sorted, |n| *n > 4, size(2));
++        assert_eq!(exact.entries, [&5, &6]);
++        assert!(!exact.is_truncated, "a page ending on the last entry");
++        // Entries the filter drops after the page do not make it truncated.
++        let even = page(&sorted, |n| n % 2 == 0 && *n < 5, size(2));
++        assert_eq!(even.entries, [&2, &4]);
++        assert!(!even.is_truncated, "only unwanted entries are left");
++    }
++
++    #[test]
++    fn a_page_size_is_read_strictly_and_clamped() {
++        assert_eq!(asked("uploads").max_uploads, MAX_PAGE);
++        assert_eq!(asked("uploads&max-uploads=1").max_uploads, size(1));
++        assert_eq!(asked("uploads&max-uploads=5000").max_uploads, MAX_PAGE);
++        assert_eq!(
++            asked("uploads&max-uploads=2147483647").max_uploads,
++            MAX_PAGE
++        );
++        // An encoded key reads as its decoded spelling, as SigV4 signs it.
++        assert_eq!(asked("uploads&max%2Duploads=2").max_uploads, size(2));
++        for bad in [
++            "0",
++            "",
++            "+1",
++            "01",
++            "-1",
++            " 1",
++            "1.0",
++            "x",
++            "2147483648",
++            "99999999999",
++        ] {
++            let query = format!("uploads&max-uploads={bad}");
++            assert_eq!(refusal(&query), (400, "InvalidArgument"), "{query}");
++        }
++        assert_eq!(refusal("uploads&max-uploads"), (400, "InvalidArgument"));
++    }
++
++    #[test]
++    fn a_parameter_sent_twice_or_a_delimiter_is_refused() {
++        for query in [
++            "uploads&max-uploads=1&max-uploads=1",
++            "uploads&key-marker=a&key-m%61rker=b",
++            "uploads&prefix=a&prefix=a",
++            "uploads&upload-id-marker=a&upload-id-marker=b",
++            "uploads&encoding-type=url&encoding-type=url",
++            "uploads&encoding-type=URL",
++            "uploads&encoding-type=",
++            // A repeated delimiter is refused as a repeat, whatever its values: empty ones too,
++            // in every spelling of the key.
++            "uploads&delimiter=&delimiter=",
++            "uploads&delimiter=&d%65limiter=",
++            "uploads&delimiter&delimiter",
++            "uploads&delimiter=&delimiter=x",
++            "uploads&delimiter=/&delimiter=/",
++        ] {
++            assert_eq!(refusal(query), (400, "InvalidArgument"), "{query}");
++        }
++        for query in ["uploads&delimiter=/", "uploads&d%65limiter=/"] {
++            assert_eq!(refusal(query), (501, "NotImplemented"), "{query}");
++        }
++        // One empty delimiter groups nothing, so it is no request for grouping.
++        assert!(parsed("uploads&delimiter=").is_ok());
++        assert!(parsed("uploads&delimiter").is_ok());
++    }
++
++    #[test]
++    fn a_refusal_answers_the_status_it_holds() {
++        let ids = crate::request_id::RequestIds::new();
++        for (query, status) in [("uploads&max-uploads=0", 400), ("uploads&delimiter=/", 501)] {
++            let Err(refused) = parsed(query) else {
++                panic!("{query} was not refused");
++            };
++            let response = refused.response(ids.mint());
++            assert_eq!(response.status().as_u16(), status, "{query}");
++        }
++    }
++
++    #[test]
++    fn a_key_marker_alone_resumes_after_every_upload_of_its_key() {
++        let uploads = [
++            upload("j", "00"),
++            upload("k", "00"),
++            upload("k", "ff"),
++            upload("k0", "00"),
++        ];
++        let marker = asked("uploads&key-marker=k");
++        let after = page(&uploads, |u| marker.wants(u), MAX_PAGE);
++        assert_eq!(keys(&after), [("k0", "00")]);
++        // An upload id marker with no key marker is ignored, as S3 ignores it.
++        let ignored = asked("uploads&upload-id-marker=zz");
++        let all = page(&uploads, |u| ignored.wants(u), MAX_PAGE);
++        assert_eq!(all.entries.len(), uploads.len());
++        assert_eq!(ignored.echoed.upload_id_marker, "");
++    }
++
++    #[test]
++    fn a_marker_pair_resumes_after_the_upload_it_names() {
++        let uploads = [
++            upload("k", "aa"),
++            upload("k", "bb"),
++            upload("k", "cc"),
++            upload("l", "00"),
++        ];
++        let pair = asked("uploads&key-marker=k&upload-id-marker=bb");
++        let after = page(&uploads, |u| pair.wants(u), MAX_PAGE);
++        assert_eq!(keys(&after), [("k", "cc"), ("l", "00")]);
++    }
++
++    #[test]
++    fn a_prefix_selects_before_the_page_is_cut() {
++        let uploads = [
++            upload("data/c", "01"),
++            upload("logs/a", "02"),
++            upload("logs/b", "03"),
++            upload("logs/b", "04"),
++            upload("zz", "05"),
++        ];
++        let logs = asked("uploads&prefix=logs/&max-uploads=2");
++        let first = page(&uploads, |u| logs.wants(u), logs.max_uploads);
++        assert_eq!(keys(&first), [("logs/a", "02"), ("logs/b", "03")]);
++        assert!(first.is_truncated);
++        let rest =
++            asked("uploads&prefix=logs/&max-uploads=2&key-marker=logs/b&upload-id-marker=03");
++        let second = page(&uploads, |u| rest.wants(u), rest.max_uploads);
++        assert_eq!(keys(&second), [("logs/b", "04")]);
++        assert!(!second.is_truncated, "`zz` is not under the prefix");
++    }
++
++    #[test]
++    fn a_page_that_must_name_a_key_xml_cannot_carry_is_refused_unless_url_encoded() {
++        let uploads = [upload("a", "01"), upload("k\u{1}", "02"), upload("z", "03")];
++        let status = |query: &str, uploads: &[ListedUpload]| -> Result<u16, (u16, &str)> {
++            list_uploads_response("b", &asked(query), uploads)
++                .map(|response| response.status().as_u16())
++                .map_err(|refused| (refused.status.as_u16(), refused.code))
++        };
++        assert_eq!(status("uploads&max-uploads=1", &uploads), Ok(200));
++        assert_eq!(
++            status("uploads&key-marker=a&max-uploads=1", &uploads),
++            Err((400, "InvalidArgument"))
++        );
++        assert_eq!(status("uploads", &uploads), Err((400, "InvalidArgument")));
++        let encoded = asked("uploads&encoding-type=url&key-marker=a&max-uploads=1");
++        assert_eq!(encoded.key_text("k\u{1}").ok().as_deref(), Some("k%01"));
++        assert_eq!(
++            status(
++                "uploads&encoding-type=url&key-marker=a&max-uploads=1",
++                &uploads
++            ),
++            Ok(200)
++        );
++        // An echoed value is held to the same rule when it is read.
++        for query in [
++            "uploads&key-marker=k%01",
++            "uploads&prefix=k%01",
++            "uploads&key-marker=k&upload-id-marker=%01",
++            "uploads&encoding-type=url&key-marker=k&upload-id-marker=%01",
++        ] {
++            assert_eq!(refusal(query), (400, "InvalidArgument"), "{query}");
++        }
++        let echoed = asked("uploads&encoding-type=url&key-marker=k%01&prefix=k%01");
++        assert_eq!(echoed.echoed.key_marker, "k%01");
++        assert_eq!(echoed.echoed.prefix, "k%01");
++    }
++}
+diff --git a/crates/gateway-s3/src/routing.rs b/crates/gateway-s3/src/routing.rs
+index 9074605..86161b4 100644
+--- a/crates/gateway-s3/src/routing.rs
++++ b/crates/gateway-s3/src/routing.rs
+@@ -60,8 +60,9 @@ const UNSUPPORTED_SUBRESOURCES: &[&str] = &[
+ const MULTIPART_KEYS: [&str; 3] = ["uploads", "uploadId", "partNumber"];
+ 
+ /// A request's query string with every parameter's key and value percent-decoded **exactly
+-/// once**: `dispatch` builds it after SigV4, and every route chooses by it (issue #667); a
+-/// listing's own parameters are still matched raw ([`query_param`]).
++/// once**: `dispatch` builds it after SigV4, and every route chooses by it (issue #667). The
++/// multipart listings read their parameters from it too ([`DecodedQuery::values`]); ListObjects'
++/// own parameters are still matched raw ([`query_param`]).
+ ///
+ /// Once, because that is what SigV4 does: [`sigv4::canonical_query`](crate::sigv4::canonical_query) decodes each key and value
+ /// once and re-encodes it, so the parameter the client signed is the once-decoded one. Routing
+@@ -91,6 +92,16 @@ impl DecodedQuery {
+         self.params.iter().map(|(key, _)| key.as_str())
+     }
+ 
++    /// The value of every occurrence of key `name`, in query order: none when it is not sent,
++    /// and the empty value for a key sent with no `=`. The multipart listings read their
++    /// parameters here, as SigV4 signed them (`multipart_listing`).
++    pub(crate) fn values<'q>(&'q self, name: &'q str) -> impl Iterator<Item = &'q str> + 'q {
++        self.params
++            .iter()
++            .filter(move |(key, _)| key == name)
++            .map(|(_, value)| value.as_str())
++    }
++
+     /// The first [`UNSUPPORTED_SUBRESOURCES`] key present, if any.
+     fn unsupported_subresource(&self) -> Option<&str> {
+         self.keys()
+diff --git a/crates/gateway-s3/src/tests/routing.rs b/crates/gateway-s3/src/tests/routing.rs
+index 11060be..c06942c 100644
+--- a/crates/gateway-s3/src/tests/routing.rs
++++ b/crates/gateway-s3/src/tests/routing.rs
+@@ -719,14 +719,17 @@ async fn the_router_answers_each_query_route_and_reaches_no_write() {
+     #[rustfmt::skip]
+     const TABLE: &[(&str, &str, &str, u16, &str, &str)] = &[
+         // An operation's `501` names its selector and the operation.
+-        ("GET", "/b", "uploads", 501, NOT_IMPL, "`uploads`"),
+-        ("GET", "/b", "uploads", 501, NOT_IMPL, "ListMultipartUploads"),
+-        // Create and Abort are served only where the deployment declares the multipart reaper
+-        // (#668). This front door declares none, so the gate refuses both `503` before the seam,
+-        // naming the operation and the variable that declares it.
++        ("POST", "/b/k", "uploadId=U", 501, NOT_IMPL, "`uploadId`"),
++        ("POST", "/b/k", "uploadId=U", 501, NOT_IMPL, "CompleteMultipartUpload"),
++        // Create and Abort (#668) and ListMultipartUploads (#1193) are served only where the
++        // deployment declares the multipart reaper. This front door declares none, so the gate
++        // refuses each `503` before the seam, naming the operation and the variable that
++        // declares it.
+         ("POST", "/b/k", "uploads", 503, UNAVAILABLE, "CreateMultipartUpload"),
+         ("POST", "/b/k", "uploads", 503, UNAVAILABLE, "WYRD_S3_MULTIPART_REAPER_DEPLOYED"),
+         ("DELETE", "/b/k", "upload%49d=U", 503, UNAVAILABLE, "AbortMultipartUpload"),
++        ("GET", "/b", "uploads", 503, UNAVAILABLE, "ListMultipartUploads"),
++        ("GET", "/b", "upload%73", 503, UNAVAILABLE, "WYRD_S3_MULTIPART_REAPER_DEPLOYED"),
+         // A part-ranged read, a denylisted key beside a multipart shape, an ill-formed shape.
+         ("GET", "/b/k", "partNumber=1", 501, NOT_IMPL, "by part number"),
+         ("PUT", "/b/k", "partNumber=1&uploadId=U&t%61gging=1", 501, NOT_IMPL, "`tagging`"),
+diff --git a/crates/server/src/lib.rs b/crates/server/src/lib.rs
+index 577b3c3..c93a30f 100644
+--- a/crates/server/src/lib.rs
++++ b/crates/server/src/lib.rs
+@@ -837,9 +837,11 @@ where
+ /// `Gateway` is also the composition root's [`MultipartGateway`] — ADR-0046 decision 6, as for
+ /// [`ContainerGateway`]: multipart crosses the seam as a narrow companion trait so
+ /// [`ObjectGateway`] stays object-only. Create and Abort run core's session verbs, each on a task
+-/// of its own that a dropped request never cancels ([`multipart`], #668); the other verbs answer
+-/// [`MultipartRefusal::NotImplemented`] for now. Each is written out (not left to the trait's
+-/// default) so the slice that wires it to `wyrd_core::multipart` replaces only its body.
++/// of its own that a dropped request never cancels ([`multipart`], #668), and
++/// ListMultipartUploads lists the bucket's sessions that core's table lists (#1193); the other
++/// verbs answer [`MultipartRefusal::NotImplemented`] for now. Each is written out (not left to
++/// the trait's default) so the slice that wires it to `wyrd_core::multipart` replaces only its
++/// body.
+ impl<M, C, Co> MultipartGateway for Gateway<M, C, Co>
+ where
+     M: MetadataStore + Send + Sync + 'static,
+@@ -912,11 +914,7 @@ where
+     }
+ 
+     async fn list_multipart_uploads(&self, container: &str) -> Result<MultipartListUploadsAnswer> {
+-        // #669 replaces this body.
+-        let _ = container;
+-        Ok(MultipartListUploadsAnswer::Refused(
+-            MultipartRefusal::NotImplemented,
+-        ))
++        multipart::list_uploads(&*self.meta, container).await
+     }
+ }
+ 
+diff --git a/crates/server/src/multipart.rs b/crates/server/src/multipart.rs
+index bcd88b9..c6a4b57 100644
+--- a/crates/server/src/multipart.rs
++++ b/crates/server/src/multipart.rs
+@@ -1,7 +1,8 @@
+ //! The composition root's multipart **session verbs** (#668): `CreateMultipartUpload` over core's
+ //! Create ([`create_session`], #894) and `AbortMultipartUpload` over core's Abort
+-//! ([`abort_session`], #895). [`crate::Gateway`]'s
+-//! [`MultipartGateway`](wyrd_gateway_core::MultipartGateway) impl calls [`create`] and [`abort`].
++//! ([`abort_session`], #895); and `ListMultipartUploads` over the session records (#1193).
++//! [`crate::Gateway`]'s [`MultipartGateway`](wyrd_gateway_core::MultipartGateway) impl calls
++//! [`create`], [`abort`] and [`list_uploads`].
+ //!
+ //! # A commit once sent is never abandoned
+ //!
+@@ -50,6 +51,49 @@
+ //! driver of the `Aborting` exit (`0016:575`). That is why the S3 front door serves these verbs only where the deployment
+ //! declares the reaper (`wyrd_gateway_s3::MULTIPART_REAPER_ENV`).
+ //!
++//! # ListMultipartUploads
++//!
++//! The listing only reads, so it needs no task of its own: a request dropped mid-read leaves
++//! nothing behind, and each read is bounded by the store's own deadline, as above. It reads the
++//! bucket's marker first, as a container listing does (`Gateway::list_container`), so an absent
++//! bucket answers [`MultipartRefusal::NoSuchContainer`], never an empty list. Then it reads every
++//! session in one scan of `mpu:` (`0016:350`). Session records are global, keyed by upload id
++//! alone ([`mpu_key`]), and the target lives in the record, so the bucket is a filter applied to
++//! each record, never a key range: a session is the bucket's when its parent is the root and its
++//! name is `<bucket>/<key>`, the target Create writes. Of those, it keeps the ones core's table
++//! lists ([`list_uploads_answer`]: `Open` and `Completing`, `0016:979`), sorted by key, then upload
++//! id, the order the seam promises and the wire pages by. A key or record that does not decode is
++//! an error, never skipped (ADR-0045): a listing that skipped it would name less than the bucket
++//! holds. The scan is bounded: admission holds the live sessions to the ledger's `max_sessions`,
++//! at most half of [`SCAN_CAP`](wyrd_traits::SCAN_CAP) by derivation (`knobs.rs`, `MAX_SESSIONS`),
++//! and a scan past the cap fails loud rather than truncating.
++//!
++//! An upload's `initiated` time is its session's `created_at_millis`, and the seam promises it in
++//! epoch milliseconds ([`ListedUpload::initiated`]). Only a stamp under [`WALL_CLOCK_SOURCE`] is
++//! that. [`create`] stamps every session so, but a record that decodes may name any clock (one a
++//! restore, a hand edit or a differently clocked gateway left; `0016:1957-1964`), and its stamp
++//! is then a reading of that clock: shown as a date it would be a made-up one, a logical
++//! millisecond 1,000 reading as one second into 1970. So a session this listing would name whose
++//! clock is any other fails the listing, with an error naming the upload and its clock
++//! ([`foreign_clock`]): it is never shown with that stamp and never left out. The reaper alarms
++//! on such a session every pass and never judges it, and its exit is an abort, its client's
++//! while it is `Open` or an operator's (`wyrd mpu abort`, `0016:1986-2000`), after which it is
++//! `Aborting` and no listing names it. A foreign-clocked session the listing does not name,
++//! another bucket's or one `Aborting` or `Completed`, shows no time and so fails nothing.
++//!
++//! An upload the listing names has a key, or the listing fails. The front door opens no upload on
++//! an empty key: a path that names none is the bucket's own. But [`create`] opens the upload the
++//! seam is asked for and does not refuse an empty key, and a record that decodes may target
++//! `<bucket>/` however it came to be (a restore, a hand edit). The front door pages the listing
++//! by a key and upload id marker pair, and it reads an empty key marker as no marker, as S3 does,
++//! where no key is empty. So a page that ended on such an upload would name a resume point that
++//! the next request reads as "from the start", and that request would be answered the same page
++//! again, without end. No request on the front door can abort such an upload either. So a session
++//! this listing would name whose key is empty fails the listing as a foreign clock does, with an
++//! error naming the upload and its exit, the operator's abort ([`empty_key`]): it is never listed
++//! and never left out. One the listing does not name, `Aborting` or `Completed`, is on no page
++//! and so fails nothing.
++//!
+ //! # One clock (ADR-0009)
+ //!
+ //! A session's `created_at_millis` is the one clock reading this module makes, from the access
+@@ -57,20 +101,26 @@
+ //! [`WALL_CLOCK_SOURCE`]. The session's lifecycle is the reaper's to judge, and the deployed
+ //! reaper reads the wall clock under that same name (`crates/server/src/custodian.rs`,
+ //! `reaper_pass`); a session stamped under any other name would be foreign to it and never judged.
++//! The listing makes no clock reading of its own: it hands a session's stamp on as a wall-clock
++//! time only when the session names that same clock (*ListMultipartUploads*), and the S3 front
++//! door shows that stamp as stored, compared with no clock of its own either. So an upload's
++//! shown creation time is one reading of one clock, the same in every listing.
+ 
+ use std::sync::Arc;
+ 
+ use tracing::Instrument;
++use wyrd_core::metadata;
+ use wyrd_core::metadata::SegmentNonce;
+ use wyrd_core::multipart::abort::{abort_session, AbortError};
+ use wyrd_core::multipart::create::{create_session, CreateError, CreateRequest, CreateRuntime};
+ use wyrd_core::multipart::{
+-    decode_session_record, mpu_key, AbortOutcome, Backpressure, Budget, CreateOutcome, InvalidPart,
+-    Refusal, UploadId, WALL_CLOCK_SOURCE,
++    decode_session_record, list_uploads_answer, mpu_key, parse_mpu_key, AbortOutcome, Backpressure,
++    Budget, CreateOutcome, InvalidPart, ListUploadsAnswer, Refusal, UploadId, MPU_PREFIX,
++    WALL_CLOCK_SOURCE,
+ };
+ use wyrd_gateway_core::{
+-    MultipartAbortAnswer, MultipartBackpressure, MultipartCreateAnswer, MultipartInvalidPart,
+-    MultipartRefusal,
++    ListedUpload, MultipartAbortAnswer, MultipartBackpressure, MultipartCreateAnswer,
++    MultipartInvalidPart, MultipartListUploadsAnswer, MultipartRefusal,
+ };
+ use wyrd_traits::{BoxError, MetadataStore, Result};
+ 
+@@ -160,6 +210,102 @@ where
+     joined(task.await)
+ }
+ 
++/// `ListMultipartUploads` of `container`: every session on it that core's table lists, sorted by
++/// key, then upload id (module doc, *ListMultipartUploads*). It writes nothing.
++pub(crate) async fn list_uploads<M>(meta: &M, container: &str) -> Result<MultipartListUploadsAnswer>
++where
++    M: MetadataStore,
++{
++    if meta.get(&metadata::bucket_key(container)).await?.is_none() {
++        return Ok(MultipartListUploadsAnswer::Refused(
++            MultipartRefusal::NoSuchContainer,
++        ));
++    }
++    let in_bucket = format!("{container}/");
++    let mut uploads = Vec::new();
++    for (key, value) in meta.scan(MPU_PREFIX).await? {
++        let torn = |reason: &dyn std::fmt::Display| -> BoxError {
++            format!(
++                "multipart list uploads: the session record at {} is invalid: {reason}",
++                String::from_utf8_lossy(&key)
++            )
++            .into()
++        };
++        let upload_id = parse_mpu_key(&key).map_err(|err| torn(&err))?;
++        let session = decode_session_record(&value).map_err(|err| torn(&err))?;
++        // Another bucket's session is not this listing's: a filter, never a skip of a record
++        // this listing owns.
++        if session.parent() != ROOT {
++            continue;
++        }
++        let Some(object_key) = session.object().strip_prefix(&in_bucket) else {
++            continue;
++        };
++        match list_uploads_answer(Some(session.state())) {
++            ListUploadsAnswer::Listed => {
++                // An upload on the bucket's empty key is one no page can be resumed after (module
++                // doc). Checked here, for a session this listing names: one it does not name is
++                // on no page.
++                if object_key.is_empty() {
++                    return Err(empty_key(&upload_id, session.object()));
++                }
++                // The stamp is epoch milliseconds only under the wall clock's name (module doc).
++                // Checked here, for a session this listing names, and no earlier: one it does
++                // not name shows no time.
++                if session.clock_source() != WALL_CLOCK_SOURCE {
++                    return Err(foreign_clock(
++                        &upload_id,
++                        session.object(),
++                        session.clock_source(),
++                    ));
++                }
++                uploads.push(ListedUpload {
++                    key: object_key.to_string(),
++                    upload_id: upload_id.as_str().to_string(),
++                    initiated: session.created_at_millis(),
++                });
++            }
++            ListUploadsAnswer::NotListed => {}
++        }
++    }
++    // `scan` order is the store's to choose (trait contract); the seam promises this one.
++    uploads.sort_by(|a, b| {
++        a.key
++            .cmp(&b.key)
++            .then_with(|| a.upload_id.cmp(&b.upload_id))
++    });
++    Ok(MultipartListUploadsAnswer::Listed(uploads))
++}
++
++/// Why a listing that would name upload `upload_id`, on `object`, fails: its session's creation
++/// stamp is a reading of the clock `clock_source` names, not of the wall clock, so it is no epoch
++/// time the listing can show (module doc, *ListMultipartUploads*). It names the upload, its
++/// clock and the operator's exit, for the log; the wire answers it `500 InternalError`.
++fn foreign_clock(upload_id: &UploadId, object: &str, clock_source: &str) -> BoxError {
++    format!(
++        "multipart list uploads: upload {upload_id} on {object:?} is stamped under clock source \
++         {clock_source:?}, not the wall clock ({WALL_CLOCK_SOURCE:?}), so its creation stamp is no \
++         wall-clock time and the listing that would show it is refused; an operator abort of the \
++         upload (`wyrd mpu abort --upload-id {upload_id}`) lets its bucket list again"
++    )
++    .into()
++}
++
++/// Why a listing that would name upload `upload_id` fails: its session's target `object` is the
++/// bucket's name and its `/` with no key after them, the bucket's empty key, which no page of the
++/// listing can be resumed after and no request on the front door can name (module doc,
++/// *ListMultipartUploads*). It names the upload, its target and the operator's exit, for the log;
++/// the wire answers it `500 InternalError`.
++fn empty_key(upload_id: &UploadId, object: &str) -> BoxError {
++    format!(
++        "multipart list uploads: upload {upload_id} targets {object:?}, the empty key of its \
++         bucket, which no listing page can be resumed after and no S3 request can name, so the \
++         listing that would show it is refused; an operator abort of the upload (`wyrd mpu abort \
++         --upload-id {upload_id}`) lets its bucket list again"
++    )
++    .into()
++}
++
+ /// The answer of a spawned core call, or the task's own failure (a panic) as an `Err`.
+ fn joined<T>(joined: std::result::Result<Result<T>, tokio::task::JoinError>) -> Result<T> {
+     joined.map_err(|failed| -> BoxError { Box::new(failed) })?
+diff --git a/crates/server/tests/multipart_gateway_seam.rs b/crates/server/tests/multipart_gateway_seam.rs
+index 059e7ae..ce3d502 100644
+--- a/crates/server/tests/multipart_gateway_seam.rs
++++ b/crates/server/tests/multipart_gateway_seam.rs
+@@ -4,14 +4,16 @@
+ //! the gateway seam in neutral container/object vocabulary (ADR-0046 decision 6, ADR-0010).
+ //! This slice added the seam only: the composition root answered every verb "not implemented",
+ //! the S3 crate requires the trait of its gateway type, and the wire did not change. Since #668
+-//! the composition root serves Create and Abort, and the S3 front door refuses both `503` unless
+-//! its deployment declares the multipart reaper. What is asserted, each separately:
++//! the composition root serves Create and Abort, and since #1193 ListMultipartUploads; the S3
++//! front door refuses all three `503` unless its deployment declares the multipart reaper. What
++//! is asserted, each separately:
+ //!
+ //! 1. [`the_composition_root_answers_every_multipart_verb_typed`] — each of the six methods,
+ //!    called on a real `wyrd_server::Gateway`, returns `Ok` carrying a typed seam answer: a value
+ //!    the caller matches on, not a panic and not an untyped boxed error. Create on a bucket with
+ //!    no marker answers `MultipartRefusal::NoSuchContainer` and Abort of an id that does not
+-//!    parse `MultipartRefusal::NoSuchUpload` (#668); the other four `NotImplemented`.
++//!    parse `MultipartRefusal::NoSuchUpload` (#668), ListMultipartUploads of that bucket
++//!    `MultipartRefusal::NoSuchContainer` (#1193); the other three `NotImplemented`.
+ //!    [`the_trait_defaults_answer_every_multipart_verb_not_implemented`] checks the six
+ //!    methods of an empty `impl MultipartGateway` answer `NotImplemented`, so the trait's default
+ //!    bodies (what the S3 crate's object-only test doubles rely on) answer that typed value.
+@@ -20,11 +22,13 @@
+ //! 2. [`the_real_gateway_meets_the_s3_crates_gateway_bound`] — a helper bounded on
+ //!    `ObjectGateway + ContainerGateway + MultipartGateway` accepts the real `Gateway` and
+ //!    composes `S3Gateway::new` over it; the served router, given no reaper declaration,
+-//!    answers Create and Abort `503` and the other well-formed multipart forms `501`.
++//!    answers Create, Abort and ListMultipartUploads `503` and the other well-formed multipart
++//!    forms `501`.
+ //! 3. [`every_multipart_form_still_answers_501_without_entering_the_seam`] — over the
+ //!    in-process listener, a sentinel gateway counts every call into its seams. Each multipart
+-//!    form answers its refusal (`501 NotImplemented` naming its subresource, or for Create and
+-//!    Abort the reaper gate's `503`), and afterwards the multipart counter is **zero**. The
++//!    form answers its refusal (`501 NotImplemented` naming its subresource, or for Create, Abort
++//!    and ListMultipartUploads the reaper gate's `503`), and afterwards the multipart counter is
++//!    **zero**. The
+ //!    status alone cannot tell "refused before the seam" from "entered the seam, got
+ //!    `NotImplemented`, mapped it to `501`"; the counter can.
+ //!
+@@ -115,7 +119,12 @@ const MULTIPART_FORMS: [(&str, &str, &str, Refused); 6] = [
+         Refused::NotImplemented("uploadId"),
+     ),
+     // ListMultipartUploads (bucket-scoped)
+-    ("GET", "/b", "uploads", Refused::NotImplemented("uploads")),
++    (
++        "GET",
++        "/b",
++        "uploads",
++        Refused::Gated("ListMultipartUploads"),
++    ),
+ ];
+ 
+ /// How a multipart form is refused by a front door whose deployment declared no reaper.
+@@ -145,8 +154,9 @@ fn real_gateway(dir: &std::path::Path) -> Backend {
+ 
+ /// The real adapter, called directly (no front door, so no reaper gate): Create on `b`, a bucket
+ /// with no marker, and Abort of `u`, an id that does not parse, answer their typed refusals
+-/// (#668); the four verbs #669 and #670 serve still answer `NotImplemented`. Each call is fully
+-/// qualified, as in [`assert_every_verb_not_implemented`].
++/// (#668), and so does ListMultipartUploads of `b` (#1193); the three verbs left to #669 and
++/// #670 still answer `NotImplemented`. Each call is fully qualified, as in
++/// [`assert_every_verb_not_implemented`].
+ #[tokio::test]
+ async fn the_composition_root_answers_every_multipart_verb_typed() {
+     let dir = tempfile::tempdir().expect("temp dir");
+@@ -212,7 +222,7 @@ async fn the_composition_root_answers_every_multipart_verb_typed() {
+         .expect("list_multipart_uploads answers a value, not Err");
+     assert_eq!(
+         uploads,
+-        MultipartListUploadsAnswer::Refused(MultipartRefusal::NotImplemented),
++        MultipartListUploadsAnswer::Refused(MultipartRefusal::NoSuchContainer),
+         "list_multipart_uploads",
+     );
+ }
+diff --git a/crates/server/tests/s3_multipart_durability_gate.rs b/crates/server/tests/s3_multipart_durability_gate.rs
+index 4bbca8a..232e862 100644
+--- a/crates/server/tests/s3_multipart_durability_gate.rs
++++ b/crates/server/tests/s3_multipart_durability_gate.rs
+@@ -18,12 +18,11 @@
+ //! gateway in the same process with no capturing subscriber could cache this test's callsites as
+ //! disabled (the #214 race, `crates/custodian/tests/gc_telemetry.rs:6-13`).
+ //!
+-//! * **(E0)** With the variable absent, and with `false`, Create and Abort answer `503
+-//!   ServiceUnavailable` with no `Retry-After`, naming the variable; PUT, GET and DELETE are
+-//!   unaffected. `yes`, `1` and an empty value are refused at load: `serve_s3` returns an error
+-//!   and answers nothing. With `true` the verbs serve. Absent, `false` and `true` alike, a
+-//!   ListMultipartUploads still answers `501 NotImplemented` naming the operation: the gate
+-//!   passes no verb the front door does not serve.
++//! * **(E0)** With the variable absent, and with `false`, Create, Abort and ListMultipartUploads
++//!   (#1193) answer `503 ServiceUnavailable` with no `Retry-After`, naming the variable; PUT, GET
++//!   and DELETE are unaffected. `yes`, `1` and an empty value are refused at load: `serve_s3`
++//!   returns an error and answers nothing. With `true` the verbs serve: the listing names the
++//!   upload Create opened.
+ //! * **(E1)** While undeclared, a counter and an audit event are raised, each at its destination.
+ //! * **(E2)** A second pair follows at both destinations without a restart.
+ //! * **(E3)** A declared gateway, run for more than two of the alarm's intervals, raises neither.
+@@ -571,8 +570,8 @@ fn decode_chunked(mut rest: &[u8]) -> std::result::Result<Vec<u8>, String> {
+ 
+ // ---- the legs -----------------------------------------------------------------------------------
+ 
+-/// **(E0)** On an undeclared gateway, Create and Abort are refused `503` naming the variable, and
+-/// the ordinary object verbs serve as before.
++/// **(E0)** On an undeclared gateway, Create, Abort and ListMultipartUploads are refused `503`
++/// naming the variable, and the ordinary object verbs serve as before.
+ async fn refused_unless_declared(served: &Served, context: &str) {
+     send(served.addr, "POST", "/b/k", "uploads", b"")
+         .await
+@@ -592,6 +591,12 @@ async fn refused_unless_declared(served: &Served, context: &str) {
+         &["AbortMultipartUpload", REAPER_DECLARATION],
+         &format!("Abort with {context}"),
+     );
++    send(served.addr, "GET", "/b", "uploads", b"")
++        .await
++        .expect_unavailable(
++            &["ListMultipartUploads", REAPER_DECLARATION],
++            &format!("ListMultipartUploads with {context}"),
++        );
+     assert!(
+         served.store.sessions().await.is_empty() && served.store.ledger().await.is_none(),
+         "{context}: a refused verb writes nothing"
+@@ -613,19 +618,21 @@ async fn refused_unless_declared(served: &Served, context: &str) {
+     );
+ }
+ 
+-/// **(E0)** A ListMultipartUploads answers `501 NotImplemented` naming the operation, whatever the
+-/// deployment declares: the gate stands only before a verb the front door serves.
+-async fn list_uploads_not_implemented(served: &Served, context: &str) {
++/// **(E0)** On a declared gateway, ListMultipartUploads serves: `200`, naming `upload_id`, the
++/// upload Create opened, and no other.
++async fn list_uploads_served(served: &Served, upload_id: &str) {
+     let reply = send(served.addr, "GET", "/b", "uploads", b"").await;
+-    reply.expect(
+-        501,
+-        Some("NotImplemented"),
+-        &format!("ListMultipartUploads with {context}"),
++    reply.expect(200, None, "ListMultipartUploads with the reaper declared");
++    let listing = reply.text();
++    assert_eq!(
++        listing.matches("<Upload>").count(),
++        1,
++        "one upload listed: {listing}"
+     );
+-    let message = reply.element("Message").unwrap_or_default();
+-    assert!(
+-        message.contains("ListMultipartUploads"),
+-        "{context}: the 501 names the operation: {message:?}"
++    assert_eq!(
++        reply.element("UploadId").as_deref(),
++        Some(upload_id),
++        "the upload Create opened: {listing}"
+     );
+ }
+ 
+@@ -680,7 +687,6 @@ async fn the_reaper_gate_refuses_alarms_and_falls_silent_once_declared() {
+     std::env::remove_var(REAPER_DECLARATION);
+     let mut absent = Served::start(&telemetry).await;
+     refused_unless_declared(&absent, "the variable absent").await;
+-    list_uploads_not_implemented(&absent, "the variable absent").await;
+     eventually(
+         "the undeclared gateway's first alarm, at both destinations",
+         PROMPT,
+@@ -713,7 +719,6 @@ async fn the_reaper_gate_refuses_alarms_and_falls_silent_once_declared() {
+     std::env::set_var(REAPER_DECLARATION, "false");
+     let mut off = Served::start(&telemetry).await;
+     refused_unless_declared(&off, "the variable `false`").await;
+-    list_uploads_not_implemented(&off, "the variable `false`").await;
+     let first =
+         eventually("the `false` gateway's first alarm", PROMPT, || {
+             let now = undeclared();
+@@ -747,10 +752,10 @@ async fn the_reaper_gate_refuses_alarms_and_falls_silent_once_declared() {
+     let quiet = undeclared();
+     std::env::set_var(REAPER_DECLARATION, "true");
+     let declared = Served::start(&telemetry).await;
+-    list_uploads_not_implemented(&declared, "the variable `true`").await;
+     let created = send(declared.addr, "POST", "/b/k", "uploads", b"").await;
+     created.expect(200, None, "Create with the reaper declared");
+     let upload_id = created.element("UploadId").expect("an upload id");
++    list_uploads_served(&declared, &upload_id).await;
+     send(
+         declared.addr,
+         "DELETE",
+diff --git a/crates/server/tests/s3_multipart_routing.rs b/crates/server/tests/s3_multipart_routing.rs
+index 102bf0f..6f1afd9 100644
+--- a/crates/server/tests/s3_multipart_routing.rs
++++ b/crates/server/tests/s3_multipart_routing.rs
+@@ -701,10 +701,10 @@ async fn ill_formed_multipart_shapes_answer_400_invalid_argument() {
+ // ---- 3. well-formed multipart shapes ---------------------------------------------------------
+ 
+ /// Each of the six operations, well-formed, answers naming it: `501 NotImplemented` for the
+-/// four that #669 and #670 serve, and `503 ServiceUnavailable` for Create and Abort, which #668
+-/// serves only where the deployment declares the multipart reaper, as this fixture does not. The
+-/// DELETE rows are the point: a DELETE carrying an upload id, in any spelling and whatever the
+-/// id, never reaches the object DELETE.
++/// three that #669 and #670 serve, and `503 ServiceUnavailable` for Create and Abort (#668) and
++/// ListMultipartUploads (#1193), served only where the deployment declares the multipart reaper,
++/// as this fixture does not. The DELETE rows are the point: a DELETE carrying an upload id, in
++/// any spelling and whatever the id, never reaches the object DELETE.
+ #[tokio::test]
+ async fn well_formed_multipart_shapes_answer_501_naming_the_operation() {
+     let served = start().await;
+@@ -713,7 +713,7 @@ async fn well_formed_multipart_shapes_answer_501_naming_the_operation() {
+         case("PUT", K, "partNumber=1&uploadId=U", 501, NOT_IMPLEMENTED).naming("UploadPart"),
+         case("POST", K, "uploadId=U", 501, NOT_IMPLEMENTED).naming("CompleteMultipartUpload"),
+         case("GET", K, "uploadId=U", 501, NOT_IMPLEMENTED).naming("ListParts"),
+-        case("GET", "/b", "uploads", 501, NOT_IMPLEMENTED).naming("ListMultipartUploads"),
++        case("GET", "/b", "uploads", 503, SERVICE_UNAVAILABLE).naming("ListMultipartUploads"),
+     ];
+     for id in [WELL_FORMED_ID, UNKNOWN_ID, MALFORMED_ID] {
+         for key in ["uploadId", "%75ploadId"] {
+diff --git a/crates/server/tests/s3_multipart_uploads_listing.rs b/crates/server/tests/s3_multipart_uploads_listing.rs
+new file mode 100644
+index 0000000..1a9ab60
+--- /dev/null
++++ b/crates/server/tests/s3_multipart_uploads_listing.rs
+@@ -0,0 +1,1769 @@
++//! **ListMultipartUploads** (issue #1193, the second child of #669): `GET /{bucket}?uploads` lists
++//! exactly the sessions proposal 0016's verb × state table lists (`Open` and `Completing`,
++//! `0016:979`) for the bucket it names and under the `prefix` it gives, and every page a client
++//! receives either lets it resume without loss or repetition or is refused. The listing writes
++//! nothing.
++//!
++//! Every gateway here is served in-process by the production entry point
++//! `wyrd_server::cli::serve_s3`, over a real `Gateway` on a redb store in memory
++//! (`RedbMetadataStore::in_memory`) and chunks on a temp dir, and every start goes through one
++//! helper, [`serve`]. The test keeps a handle on the store ([`Shared`]), which forwards every call,
++//! counts commits and answers every scan in descending key order, an order the trait allows. The
++//! router, the SigV4 verifier, the reaper gate, the listing's paging and the composition root's
++//! adapter all run as in production. Sessions are opened with #668's CreateMultipartUpload and
++//! moved to `Aborting` with its AbortMultipartUpload; `Completing` and `Completed`, which no
++//! served verb reaches yet, are planted as canonical session-record bytes.
++//! Every answer is checked as an exact status and an exact S3 error code, every listing answer as
++//! XML 1.0 text, and a listed upload's `<Initiated>` against its session's stored creation time,
++//! which must be a wall-clock reading and is shown as stored, a time ahead of the gateway's own
++//! clock included. The test keeps a handle on the served gateway too ([`Served`]), to read the
++//! error behind a `500`, which the front door keeps from the client.
++//!
++//! * **(A) Which sessions**: [`the_listing_shows_open_and_completing_sessions_of_its_bucket_only`],
++//!   [`a_session_record_the_listing_cannot_read_fails_it`],
++//!   [`an_upload_stamped_by_another_clock_is_never_listed_with_a_made_up_time`],
++//!   [`an_upload_stamped_ahead_of_the_clock_shows_its_stored_time_in_every_listing`].
++//! * **(B) Computed pagination**: [`the_listing_is_paged_and_resumes_without_loss`],
++//!   [`a_prefix_selects_before_the_page_is_cut`],
++//!   [`a_page_echoes_the_markers_prefix_and_page_size_it_answers`],
++//!   [`an_upload_on_the_empty_key_fails_the_listing_and_never_repeats_a_page`].
++//! * **(C) Keys XML cannot carry**: [`a_key_xml_cannot_carry_is_listed_only_percent_encoded`].
++//! * **(D) Unsupported and absent**: [`a_delimiter_and_an_absent_bucket_are_refused`].
++//! * **(E) Behind the gate**: [`the_listing_serves_only_once_the_reaper_is_declared`].
++//!
++//! On a base without #1193 (with #668) every test fails by assertion, never by a build error:
++//! this file uses only API that base has, and it answers every `?uploads` request `501
++//! NotImplemented`.
++
++#![forbid(unsafe_code)]
++
++use std::collections::BTreeSet;
++use std::net::SocketAddr;
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::Arc;
++use std::time::{Duration, SystemTime};
++
++use async_trait::async_trait;
++use bytes::Bytes;
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
++use tokio::net::{TcpListener, TcpStream};
++use tokio::task::JoinHandle;
++use wyrd_chunkstore_fs::FsChunkStore;
++use wyrd_coordination_mem::MemCoordination;
++use wyrd_core::multipart::abort::{operator_abort, OperatorAbortOutcome};
++use wyrd_core::multipart::{
++    decode_session_record, mpu_key, SessionRecord, UploadId, WALL_CLOCK_SOURCE,
++};
++use wyrd_gateway_core::{MultipartCreateAnswer, MultipartGateway};
++use wyrd_gateway_s3::sigv4::{format_amz_date, sign, Credentials};
++use wyrd_metadata_redb::RedbMetadataStore;
++use wyrd_server::cli::serve_s3;
++use wyrd_server::Gateway;
++use wyrd_traits::{CommitOutcome, MetadataStore, Result, ScanPage, WriteBatch};
++
++const ACCESS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
++const SECRET_KEY: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
++const REGION: &str = "us-east-1";
++
++/// The variable a deployment declares its multipart reaper with.
++const REAPER_DECLARATION: &str = "WYRD_S3_MULTIPART_REAPER_DEPLOYED";
++
++/// The bucket every test lists, and the second bucket (A) opens sessions in too.
++const BUCKET: &str = "b";
++const OTHER_BUCKET: &str = "b2";
++
++/// The name of a clock that is not the deployment wall clock, as core's own tests spell one: a
++/// session stamped under it holds a logical time, not a date.
++const FOREIGN_CLOCK: &str = "logical";
++
++/// The last millisecond an ISO-8601 timestamp of a four-digit year can name,
++/// 9999-12-31T23:59:59.999Z. A creation time past it has no `<Initiated>` to be shown as.
++const LAST_ISO8601_MILLIS: u64 = 253_402_300_799_999;
++
++/// How long one request/response exchange may take before the test fails instead of hanging.
++const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
++
++type Backend = Gateway<Shared, FsChunkStore, MemCoordination>;
++
++// ---- the store the test keeps a handle on ---------------------------------------------------
++
++/// The gateway's redb store, shared with the test: every call is forwarded, and commits are
++/// counted, so a listing that wrote would show. A `scan` answers in **descending** key order:
++/// the trait leaves scan order to the store (`MetadataStore::scan`), and redb's ascending order
++/// is the one a listing that sorted nothing would get right by chance.
++#[derive(Clone)]
++struct Shared {
++    inner: Arc<RedbMetadataStore>,
++    commits: Arc<AtomicUsize>,
++}
++
++#[async_trait]
++impl MetadataStore for Shared {
++    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
++        self.inner.get(key).await
++    }
++
++    async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
++        let mut pairs = self.inner.scan(prefix).await?;
++        pairs.sort_by(|(a, _), (b, _)| b.cmp(a));
++        Ok(pairs)
++    }
++
++    async fn scan_page(
++        &self,
++        prefix: &[u8],
++        after: Option<&[u8]>,
++        limit: usize,
++    ) -> Result<ScanPage> {
++        self.inner.scan_page(prefix, after, limit).await
++    }
++
++    async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
++        self.commits.fetch_add(1, Ordering::SeqCst);
++        self.inner.commit(batch).await
++    }
++}
++
++impl Shared {
++    fn new() -> Self {
++        Self {
++            inner: Arc::new(RedbMetadataStore::in_memory().expect("redb")),
++            commits: Arc::default(),
++        }
++    }
++
++    /// How many commits the store has been sent.
++    fn commits(&self) -> usize {
++        self.commits.load(Ordering::SeqCst)
++    }
++
++    /// Commit `batch` straight to the redb store, which must take it.
++    async fn plant(&self, batch: WriteBatch, what: &str) {
++        let outcome = self.inner.commit(batch).await.expect(what);
++        assert_eq!(outcome, CommitOutcome::Committed, "{what}");
++    }
++
++    async fn seed_bucket(&self, name: &str) {
++        let key = format!("bucket:{name}").into_bytes();
++        let value = format!("{{\"name\":\"{name}\",\"created_millis\":0}}").into_bytes();
++        self.plant(WriteBatch::new().put(key, value), "commit bucket marker")
++            .await;
++    }
++
++    /// Upload `upload_id`'s session record as stored.
++    async fn session(&self, upload_id: &str) -> Bytes {
++        self.inner
++            .get(&session_key(upload_id))
++            .await
++            .expect("read the session")
++            .unwrap_or_else(|| panic!("upload {upload_id} has no session"))
++    }
++
++    /// Upload `upload_id`'s session record, decoded.
++    async fn record(&self, upload_id: &str) -> SessionRecord {
++        decode_session_record(&self.session(upload_id).await).expect("a canonical session record")
++    }
++
++    /// Replace upload `upload_id`'s session with the same session stamped created at `millis` by
++    /// the clock `clock_source` names, as the canonical bytes core decodes.
++    async fn restamp(&self, upload_id: &str, millis: u64, clock_source: &str) {
++        let stored = self.session(upload_id).await;
++        let record = self.record(upload_id).await;
++        let text = std::str::from_utf8(&stored).expect("a session record is JSON text");
++        let stamp = |at: u64, clock: &str| {
++            let clock = serde_json::to_string(clock).expect("a clock name is a JSON string");
++            format!("\"created_at_millis\":{at},\"clock_source\":{clock},")
++        };
++        let was = stamp(record.created_at_millis(), record.clock_source());
++        assert_eq!(text.matches(&was).count(), 1, "one creation stamp: {text}");
++        let planted = Bytes::from(text.replace(&was, &stamp(millis, clock_source)));
++        let decoded = decode_session_record(&planted).expect("the restamped record is canonical");
++        assert_eq!(
++            (decoded.created_at_millis(), decoded.clock_source()),
++            (millis, clock_source)
++        );
++        let batch = WriteBatch::new()
++            .require(session_key(upload_id), stored)
++            .put(session_key(upload_id), planted);
++        self.plant(batch, &format!("restamp upload {upload_id}"))
++            .await;
++    }
++
++    /// Replace upload `upload_id`'s session with the same session created at `millis` of the
++    /// wall clock, the clock Create stamped it by.
++    async fn backdate(&self, upload_id: &str, millis: u64) {
++        self.restamp(upload_id, millis, WALL_CLOCK_SOURCE).await;
++    }
++
++    /// Replace upload `upload_id`'s session, `Open@0` as Create wrote it, with the same session at
++    /// `epoch` with `attempts` in the state `state` spells, as the canonical bytes core decodes.
++    async fn restate(
++        &self,
++        upload_id: &str,
++        epoch: u64,
++        attempts: u32,
++        state: impl FnOnce(&SessionRecord) -> String,
++    ) {
++        let open = self.session(upload_id).await;
++        let record = self.record(upload_id).await;
++        let text = std::str::from_utf8(&open).expect("a session record is JSON text");
++        let tail = "\"epoch\":0,\"attempts\":0,\"state\":{\"kind\":\"Open\"}}";
++        let head = text
++            .strip_suffix(tail)
++            .unwrap_or_else(|| panic!("not the Open@0 record Create writes: {text}"));
++        let planted = Bytes::from(format!(
++            "{head}\"epoch\":{epoch},\"attempts\":{attempts},\"state\":{}}}",
++            state(&record)
++        ));
++        let decoded = decode_session_record(&planted).expect("the planted record is canonical");
++        assert_eq!(decoded.epoch(), epoch);
++        let batch = WriteBatch::new()
++            .require(session_key(upload_id), open)
++            .put(session_key(upload_id), planted);
++        self.plant(batch, &format!("plant upload {upload_id}"))
++            .await;
++    }
++}
++
++fn session_key(upload_id: &str) -> Vec<u8> {
++    mpu_key(&UploadId::new(upload_id).expect("a well-formed upload id"))
++}
++
++/// The operator's abort of upload `upload_id` over `store`: the call `wyrd mpu abort --upload-id`
++/// runs over a deployment's store (`crates/server/src/cli/mpu.rs`). It must fence the session,
++/// which is then `Aborting`.
++async fn operator_fences(store: &Shared, upload_id: &str) {
++    let id = UploadId::new(upload_id).expect("a well-formed upload id");
++    let outcome = operator_abort(store, &id)
++        .await
++        .unwrap_or_else(|failed| panic!("the operator's abort of upload {upload_id}: {failed}"));
++    assert!(
++        matches!(outcome, OperatorAbortOutcome::Fenced { .. }),
++        "the operator's abort of upload {upload_id} fences it: {outcome:?}"
++    );
++}
++
++/// The `Completing` state of a fence at `epoch`, publishing to the session's own target.
++fn completing(record: &SessionRecord, epoch: u64) -> String {
++    let name = serde_json::to_string(record.object()).expect("a name is a JSON string");
++    format!(
++        "{{\"kind\":\"Completing\",\"fenced_at_millis\":{},\"segments_written\":0,\
++         \"publish_target\":{{\"parent\":{},\"name\":{name},\"epoch\":{epoch}}}}}",
++        record.created_at_millis() + 1,
++        record.parent()
++    )
++}
++
++/// A `Completed` state, published as some generation of some inode.
++fn completed(record: &SessionRecord) -> String {
++    format!(
++        "{{\"kind\":\"Completed\",\"completion\":{{\"inode\":7,\"version\":1,\"etag\":\"{}-1\",\
++         \"completed_at_millis\":{},\"complete_fingerprint\":\"{}\"}}}}",
++        "ab".repeat(32),
++        record.created_at_millis() + 2,
++        "cd".repeat(32)
++    )
++}
++
++// ---- the served gateway -----------------------------------------------------------------------
++
++/// Whether the deployment a gateway is served in declares the multipart reaper.
++#[derive(Debug, Clone, Copy)]
++enum Reaper {
++    Declared,
++    Undeclared,
++}
++
++fn credentials() -> Credentials {
++    Credentials {
++        access_key_id: ACCESS_KEY.to_string(),
++        secret_access_key: SECRET_KEY.to_string(),
++    }
++}
++
++/// A gateway serving on loopback, and the test's handles on its store and on the gateway itself.
++struct Served {
++    addr: SocketAddr,
++    store: Shared,
++    /// The gateway `serve_s3` serves, the same one: what it answers the front door, an error's
++    /// text included, can be read here.
++    gateway: Arc<Backend>,
++    /// The serving task, cancelled when this is dropped.
++    server: JoinHandle<()>,
++    /// The chunk store's directory, which must outlive the gateway over it.
++    _dir: tempfile::TempDir,
++}
++
++impl Drop for Served {
++    fn drop(&mut self) {
++        self.server.abort();
++    }
++}
++
++/// A fresh store with buckets `b` and `b2`, served as `reaper` says.
++async fn start(reaper: Reaper) -> Served {
++    let store = Shared::new();
++    store.seed_bucket(BUCKET).await;
++    store.seed_bucket(OTHER_BUCKET).await;
++    serve(store, reaper).await
++}
++
++/// **The one way this file starts a gateway**: over `store`, served through `serve_s3` in a
++/// deployment that declares the reaper or not, and answering by the time this returns.
++///
++/// `serve_s3` reads `WYRD_S3_MULTIPART_REAPER_DEPLOYED` once, first, before it serves anything
++/// (`crates/server/src/cli/s3_role.rs`, `serve_s3`), and the tests of this file run at once. So
++/// this holds a file-local lock from setting or removing the variable until the gateway has
++/// answered a request, after that read: no start changes the variable while another start is
++/// between its own setting and that read.
++async fn serve(store: Shared, reaper: Reaper) -> Served {
++    static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
++    let starting = STARTING.lock().await;
++    match reaper {
++        Reaper::Declared => std::env::set_var(REAPER_DECLARATION, "true"),
++        Reaper::Undeclared => std::env::remove_var(REAPER_DECLARATION),
++    }
++    let dir = tempfile::tempdir().expect("temp dir");
++    let gateway: Arc<Backend> = Arc::new(Gateway::new(
++        store.clone(),
++        FsChunkStore::open(dir.path()).expect("fs store"),
++        MemCoordination::new(),
++    ));
++    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
++    let addr = listener.local_addr().expect("addr");
++    let served_gateway = Arc::clone(&gateway);
++    let server = tokio::spawn(async move {
++        serve_s3(
++            served_gateway,
++            vec![credentials()],
++            REGION.to_string(),
++            listener,
++            None,
++        )
++        .await
++        .expect("serve_s3");
++    });
++    let served = Served {
++        addr,
++        store,
++        gateway,
++        server,
++        _dir: dir,
++    };
++    // `serve_s3` reads the declaration before it serves, so once a request is answered the read
++    // is done.
++    let probe = send(addr, "GET", "/b/no-such-key", "").await;
++    assert_eq!(probe.status, 404, "the probe GET: {}", probe.text());
++    drop(starting);
++    served
++}
++
++impl Served {
++    /// `CreateMultipartUpload` of the object at `path`, which must succeed: its upload id.
++    async fn create(&self, path: &str) -> String {
++        let reply = send(self.addr, "POST", path, "uploads").await;
++        reply.expect(200, None, &format!("CreateMultipartUpload {path}"));
++        reply
++            .element("UploadId")
++            .unwrap_or_else(|| panic!("no <UploadId> in {}", reply.text()))
++    }
++
++    /// `CreateMultipartUpload` on the empty key of `bucket`, which must succeed: its upload id.
++    /// It is asked of the gateway's own seam, the one `serve_s3` serves from, because no request
++    /// on the front door names an empty key (`/{bucket}/` is the bucket's own path); the seam
++    /// takes one, and writes the session a restore or a hand edit could leave as well, on the
++    /// target `<bucket>/`.
++    async fn create_on_empty_key(&self, bucket: &str) -> String {
++        let upload_id = match self.gateway.create_multipart_upload(bucket, "", None).await {
++            Ok(MultipartCreateAnswer::Created { upload_id }) => upload_id,
++            other => panic!("CreateMultipartUpload on the empty key of {bucket}: {other:?}"),
++        };
++        assert_eq!(
++            self.store.record(&upload_id).await.object(),
++            format!("{bucket}/"),
++            "upload {upload_id} is on the empty key of {bucket}"
++        );
++        upload_id
++    }
++
++    /// `ListMultipartUploads` of `bucket`, with the parameters `extra`. Whatever it answers is
++    /// XML 1.0 text ([`Reply::expect_xml10`]).
++    async fn uploads(&self, bucket: &str, extra: &str) -> Reply {
++        let query = if extra.is_empty() {
++            "uploads".to_string()
++        } else {
++            format!("uploads&{extra}")
++        };
++        let reply = send(self.addr, "GET", &format!("/{bucket}"), &query).await;
++        reply.expect_xml10(&format!("GET /{bucket}?{query}"));
++        reply
++    }
++
++    /// The whole listing of `bucket`, which must be one page, each upload shown created when its
++    /// session was ([`Served::expect_initiated_as_created`]).
++    async fn listed(&self, bucket: &str) -> Vec<(String, String)> {
++        let reply = self.uploads(bucket, "").await;
++        reply.expect(200, None, &format!("ListMultipartUploads of {bucket}"));
++        assert_eq!(
++            reply.element("IsTruncated").as_deref(),
++            Some("false"),
++            "the whole listing of {bucket} on one page: {}",
++            reply.text()
++        );
++        self.expect_initiated_as_created(&reply).await;
++        uploads_of(&reply)
++    }
++
++    /// Fail unless every `<Upload>` of `reply` shows as its `<Initiated>` the `created_at_millis`
++    /// its session record holds, read back from the store by its upload id, cut to whole seconds
++    /// in the ISO-8601 form S3 listings show ([`shown_created`]): never a time the listing made
++    /// up, and never one it moved toward its own clock. A stored time that form cannot carry
++    /// must show no `<Initiated>` at all. That stamp must be a wall-clock reading
++    /// ([`WALL_CLOCK_SOURCE`]): a reading of any other clock is no date, so an upload stamped by
++    /// one is never listed with it.
++    async fn expect_initiated_as_created(&self, reply: &Reply) {
++        for (upload_id, initiated) in initiated_of(reply) {
++            let record = self.store.record(&upload_id).await;
++            assert_eq!(
++                record.clock_source(),
++                WALL_CLOCK_SOURCE,
++                "upload {upload_id} is listed with a time its clock does not give: {}",
++                reply.text()
++            );
++            let created = record.created_at_millis();
++            assert_eq!(
++                initiated,
++                shown_created(created),
++                "upload {upload_id}, created at {created} ms: {}",
++                reply.text()
++            );
++        }
++    }
++}
++
++// ---- the wire -----------------------------------------------------------------------------------
++
++/// One HTTP response: its status, its headers, and its de-framed body.
++struct Reply {
++    status: u16,
++    headers: Vec<(String, String)>,
++    body: Vec<u8>,
++}
++
++impl Reply {
++    fn text(&self) -> String {
++        String::from_utf8_lossy(&self.body).into_owned()
++    }
++
++    /// The value of the first header named `name`, if any.
++    fn header(&self, name: &str) -> Option<String> {
++        self.headers
++            .iter()
++            .find(|(found, _)| found.eq_ignore_ascii_case(name))
++            .map(|(_, value)| value.clone())
++    }
++
++    /// The text of the body's first `<name>` element, if any.
++    fn element(&self, name: &str) -> Option<String> {
++        element_in(&self.text(), name)
++    }
++
++    /// Fail unless this is `status` with S3 error code `code` (`None`: no error body).
++    fn expect(&self, status: u16, code: Option<&str>, context: &str) {
++        assert_eq!(
++            (self.status, self.element("Code").as_deref()),
++            (status, code),
++            "{context}: {}",
++            self.text()
++        );
++    }
++
++    /// Fail unless this is the `<Message>` of an error that names `what`.
++    fn expect_message_naming(&self, what: &str, context: &str) {
++        let message = self
++            .element("Message")
++            .unwrap_or_else(|| panic!("{context}: no <Message> in {}", self.text()));
++        assert!(
++            message.contains(what),
++            "{context}: the message names {what}: {message:?}"
++        );
++    }
++
++    /// Fail unless the body is UTF-8 holding only characters XML 1.0 can carry: an answer that
++    /// sent a key, a marker or a prefix raw where it must be percent-encoded or refused would be
++    /// a document no XML parser reads.
++    fn expect_xml10(&self, context: &str) {
++        let text = std::str::from_utf8(&self.body)
++            .unwrap_or_else(|e| panic!("{context}: the body is not UTF-8: {e}"));
++        let carried = |c: char| {
++            matches!(c, '\t' | '\n' | '\r') || (c >= ' ' && !matches!(c, '\u{FFFE}' | '\u{FFFF}'))
++        };
++        assert_eq!(
++            text.chars().find(|c| !carried(*c)),
++            None,
++            "{context}: a character XML 1.0 cannot carry in {text:?}"
++        );
++    }
++
++    /// The `IsTruncated` of a listing page, which must be `true` or `false`.
++    fn is_truncated(&self) -> bool {
++        match self.element("IsTruncated").as_deref() {
++            Some("true") => true,
++            Some("false") => false,
++            other => panic!("IsTruncated {other:?}: {}", self.text()),
++        }
++    }
++}
++
++/// The text of the first `<name>` element of `text`, if any.
++fn element_in(text: &str, name: &str) -> Option<String> {
++    let open = format!("<{name}>");
++    let close = format!("</{name}>");
++    let start = text.find(&open)? + open.len();
++    let end = start + text[start..].find(&close)?;
++    Some(text[start..end].to_string())
++}
++
++/// The text inside each `<Upload>` of a `ListMultipartUploadsResult`, in document order.
++fn upload_entries(reply: &Reply) -> Vec<String> {
++    let text = reply.text();
++    text.split("<Upload>")
++        .skip(1)
++        .map(|entry| entry[..entry.find("</Upload>").expect("a closed <Upload>")].to_string())
++        .collect()
++}
++
++/// The `<name>` of the `<Upload>` whose inner text is `entry`, which must have one.
++fn upload_field(entry: &str, name: &str) -> String {
++    element_in(entry, name).unwrap_or_else(|| panic!("an <Upload> with no <{name}>: {entry}"))
++}
++
++/// The `(Key, UploadId)` of each `<Upload>` of a `ListMultipartUploadsResult`, in document order;
++/// every `<Upload>` must have both.
++fn uploads_of(reply: &Reply) -> Vec<(String, String)> {
++    upload_entries(reply)
++        .iter()
++        .map(|entry| (upload_field(entry, "Key"), upload_field(entry, "UploadId")))
++        .collect()
++}
++
++/// The `UploadId` of each `<Upload>` of a `ListMultipartUploadsResult`, which must have one, with
++/// its `<Initiated>`, `None` when it shows none, in document order.
++fn initiated_of(reply: &Reply) -> Vec<(String, Option<String>)> {
++    upload_entries(reply)
++        .iter()
++        .map(|entry| {
++            (
++                upload_field(entry, "UploadId"),
++                element_in(entry, "Initiated"),
++            )
++        })
++        .collect()
++}
++
++/// The `<Initiated>` a listing shows for an upload created at `millis` of the wall clock: that
++/// time and no other, cut to whole seconds ([`iso8601_seconds`]); none for a time past year 9999,
++/// which the format cannot carry ([`LAST_ISO8601_MILLIS`]).
++fn shown_created(millis: u64) -> Option<String> {
++    (millis <= LAST_ISO8601_MILLIS).then(|| iso8601_seconds(millis))
++}
++
++/// The test's own reading of the wall clock, in epoch milliseconds: what "ahead of now" is
++/// measured against when a test plants a creation time in the future.
++fn wall_millis_now() -> u64 {
++    // wall-clock exempt (test crate): the gateway under test stamps sessions and signs nothing
++    // by this reading; the test only checks that a time it plants is ahead of the real clock.
++    #[allow(clippy::disallowed_methods)]
++    let now = SystemTime::now();
++    let since_epoch = now
++        .duration_since(SystemTime::UNIX_EPOCH)
++        .expect("a clock after 1970");
++    u64::try_from(since_epoch.as_millis()).expect("a time that fits epoch milliseconds")
++}
++
++/// `millis` since the Unix epoch, cut to whole seconds, in the ISO-8601 form S3 listings show
++/// (`YYYY-MM-DDThh:mm:ss.000Z`): SigV4's `YYYYMMDDThhmmssZ` rendering of the same second, with
++/// its separators put in.
++fn iso8601_seconds(millis: u64) -> String {
++    let basic = format_amz_date(SystemTime::UNIX_EPOCH + Duration::from_millis(millis));
++    let at = |range: std::ops::Range<usize>| &basic[range];
++    format!(
++        "{}-{}-{}T{}:{}:{}.000Z",
++        at(0..4),
++        at(4..6),
++        at(6..8),
++        at(9..11),
++        at(11..13),
++        at(13..15)
++    )
++}
++
++/// `(key, upload id)` pairs in the order the listing pages them: by key, then by upload id.
++fn sorted(mut uploads: Vec<(String, String)>) -> Vec<(String, String)> {
++    uploads.sort();
++    uploads
++}
++
++/// Send one SigV4-signed request with an empty body, `path` and `query` on the wire exactly as
++/// given and signed as given, and read the whole response.
++async fn send(addr: SocketAddr, method: &str, path: &str, query: &str) -> Reply {
++    let host = addr.to_string();
++    // wall-clock exempt (test crate): a SigV4 request date must be the real clock the gateway
++    // checks a signature's freshness against; no lifecycle under test reads it.
++    #[allow(clippy::disallowed_methods)]
++    let amz_date = format_amz_date(SystemTime::now());
++    let signed = sign(
++        method,
++        path,
++        query,
++        &host,
++        &amz_date,
++        b"",
++        &credentials(),
++        REGION,
++        "s3",
++    );
++    let target = if query.is_empty() {
++        path.to_string()
++    } else {
++        format!("{path}?{query}")
++    };
++    let request = format!(
++        "{method} {target} HTTP/1.1\r\nhost: {host}\r\nauthorization: {}\r\nx-amz-date: {}\r\n\
++         x-amz-content-sha256: {}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
++        signed.authorization, signed.amz_date, signed.content_sha256,
++    );
++    let exchange = async {
++        let mut stream = TcpStream::connect(addr).await.expect("connect");
++        stream
++            .write_all(request.as_bytes())
++            .await
++            .expect("write request");
++        let mut raw = Vec::new();
++        stream.read_to_end(&mut raw).await.expect("read response");
++        raw
++    };
++    let raw = tokio::time::timeout(HTTP_TIMEOUT, exchange)
++        .await
++        .unwrap_or_else(|_| panic!("{method} {target}: no response within {HTTP_TIMEOUT:?}"));
++    parse_response(&raw).unwrap_or_else(|e| {
++        panic!(
++            "{method} {target}: {e}\nraw response: {}",
++            String::from_utf8_lossy(&raw)
++        )
++    })
++}
++
++fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
++    haystack.windows(needle.len()).position(|w| w == needle)
++}
++
++/// Parse one HTTP/1.1 response whose framing must prove the body whole: a `content-length`
++/// equal to the bytes received, or a chunked body that ends exactly at its final CRLF. A `204`
++/// has no body at all. The rules of `s3_multipart_sessions.rs`'s parser; a test crate has no
++/// shared module to put it in.
++fn parse_response(raw: &[u8]) -> std::result::Result<Reply, String> {
++    let head_end = find(raw, b"\r\n\r\n").ok_or("no end of the header section")?;
++    let head = std::str::from_utf8(&raw[..head_end]).map_err(|e| format!("head: {e}"))?;
++    let mut lines = head.split("\r\n");
++    let status_line = lines.next().ok_or("empty response")?;
++    let mut parts = status_line.splitn(3, ' ');
++    if !matches!(parts.next(), Some("HTTP/1.1" | "HTTP/1.0")) {
++        return Err(format!("status line `{status_line}`: bad version"));
++    }
++    let status = parts
++        .next()
++        .filter(|code| code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()))
++        .and_then(|code| code.parse::<u16>().ok())
++        .ok_or_else(|| format!("status line `{status_line}`: bad status code"))?;
++    let mut headers = Vec::new();
++    let mut content_length = None;
++    let mut chunked = false;
++    for line in lines {
++        let (name, value) = line
++            .split_once(':')
++            .ok_or_else(|| format!("header line `{line}` has no colon"))?;
++        let value = value.trim();
++        if name.eq_ignore_ascii_case("content-length") {
++            if content_length.is_some()
++                || value.is_empty()
++                || !value.bytes().all(|b| b.is_ascii_digit())
++            {
++                return Err(format!("bad or repeated content-length `{value}`"));
++            }
++            content_length = Some(
++                value
++                    .parse::<usize>()
++                    .map_err(|e| format!("content-length `{value}`: {e}"))?,
++            );
++        } else if name.eq_ignore_ascii_case("transfer-encoding") {
++            if chunked || !value.eq_ignore_ascii_case("chunked") {
++                return Err(format!(
++                    "unsupported or repeated transfer-encoding `{value}`"
++                ));
++            }
++            chunked = true;
++        }
++        headers.push((name.to_string(), value.to_string()));
++    }
++    let rest = &raw[head_end + 4..];
++    let body = if status == 204 {
++        if !rest.is_empty() {
++            return Err(format!("{} bytes after a bodyless response", rest.len()));
++        }
++        Vec::new()
++    } else {
++        match (chunked, content_length) {
++            (true, Some(_)) => return Err("both chunked and content-length".to_string()),
++            (true, None) => decode_chunked(rest)?,
++            (false, Some(declared)) => {
++                if rest.len() != declared {
++                    return Err(format!(
++                        "content-length declared {declared} bytes, received {}",
++                        rest.len()
++                    ));
++                }
++                rest.to_vec()
++            }
++            (false, None) => {
++                return Err("neither content-length nor chunked: body length unprovable".into())
++            }
++        }
++    };
++    Ok(Reply {
++        status,
++        headers,
++        body,
++    })
++}
++
++/// Decode a chunked body that must end exactly at the final CRLF.
++fn decode_chunked(mut rest: &[u8]) -> std::result::Result<Vec<u8>, String> {
++    let mut body = Vec::new();
++    loop {
++        let line_end = find(rest, b"\r\n").ok_or("chunk-size line without CRLF (truncated)")?;
++        let line =
++            std::str::from_utf8(&rest[..line_end]).map_err(|e| format!("chunk size: {e}"))?;
++        let size_hex = line.split(';').next().unwrap_or_default();
++        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
++            return Err(format!("bad chunk-size line `{line}`"));
++        }
++        let size = usize::from_str_radix(size_hex, 16)
++            .map_err(|e| format!("chunk-size line `{line}`: {e}"))?;
++        rest = &rest[line_end + 2..];
++        if size == 0 {
++            break;
++        }
++        let framed = size
++            .checked_add(2)
++            .filter(|&framed| rest.len() >= framed)
++            .ok_or_else(|| format!("chunk of {size} bytes truncated"))?;
++        if &rest[size..framed] != b"\r\n" {
++            return Err("chunk data not followed by CRLF".to_string());
++        }
++        body.extend_from_slice(&rest[..size]);
++        rest = &rest[framed..];
++    }
++    loop {
++        let line_end =
++            find(rest, b"\r\n").ok_or("chunked body lacks its final CRLF (truncated)")?;
++        if line_end == 0 {
++            rest = &rest[2..];
++            break;
++        }
++        rest = &rest[line_end + 2..];
++    }
++    if !rest.is_empty() {
++        return Err(format!("{} bytes after the chunked body", rest.len()));
++    }
++    Ok(body)
++}
++
++/// Page through `bucket`'s listing with `params` (`max-uploads=<per_page>` among them, and no
++/// marker), resuming each page from the previous page's `NextKeyMarker` / `NextUploadIdMarker`,
++/// sent back as the client got them, until a page is not truncated. Every page must echo the
++/// pair it resumed after as its `KeyMarker` / `UploadIdMarker` (empty on the first) and
++/// `per_page` as its `MaxUploads`, show each upload created when its session was, hold between
++/// one and `per_page` uploads, a truncated page exactly `per_page`, and a truncated page must
++/// name its last upload as its resume point.
++/// Every page's uploads, in order, and how many pages there were.
++async fn page_through(
++    served: &Served,
++    bucket: &str,
++    params: &str,
++    per_page: usize,
++) -> (Vec<(String, String)>, usize) {
++    let mut listed = Vec::new();
++    let mut marker: Option<(String, String)> = None;
++    let mut pages = 0;
++    loop {
++        let extra = match &marker {
++            None => params.to_string(),
++            Some((key, id)) => format!("{params}&key-marker={key}&upload-id-marker={id}"),
++        };
++        let reply = served.uploads(bucket, &extra).await;
++        reply.expect(200, None, &format!("ListMultipartUploads ({extra})"));
++        served.expect_initiated_as_created(&reply).await;
++        let (key_marker, id_marker) = marker.clone().unwrap_or_default();
++        assert_eq!(
++            [
++                reply.element("KeyMarker"),
++                reply.element("UploadIdMarker"),
++                reply.element("MaxUploads"),
++            ],
++            [
++                Some(key_marker),
++                Some(id_marker),
++                Some(per_page.to_string())
++            ],
++            "a page echoes the markers it resumed after and its page size: {}",
++            reply.text()
++        );
++        pages += 1;
++        let page = uploads_of(&reply);
++        assert!(
++            !page.is_empty() && page.len() <= per_page,
++            "a page holds 1 to {per_page} uploads: {}",
++            reply.text()
++        );
++        listed.extend(page.iter().cloned());
++        assert!(
++            pages <= 64,
++            "more pages than any listing here needs: {listed:?}"
++        );
++        if !reply.is_truncated() {
++            assert_eq!(
++                (
++                    reply.element("NextKeyMarker"),
++                    reply.element("NextUploadIdMarker")
++                ),
++                (None, None),
++                "a last page names no resume point: {}",
++                reply.text()
++            );
++            return (listed, pages);
++        }
++        assert_eq!(
++            page.len(),
++            per_page,
++            "a truncated page is full: {}",
++            reply.text()
++        );
++        let next = (
++            reply.element("NextKeyMarker").unwrap_or_else(|| {
++                panic!("a truncated page with no NextKeyMarker: {}", reply.text())
++            }),
++            reply.element("NextUploadIdMarker").unwrap_or_else(|| {
++                panic!(
++                    "a truncated page with no NextUploadIdMarker: {}",
++                    reply.text()
++                )
++            }),
++        );
++        assert_eq!(
++            Some(&next),
++            page.last(),
++            "the next markers name the page's last upload: {}",
++            reply.text()
++        );
++        marker = Some(next);
++    }
++}
++
++// ---- (A) Which sessions -------------------------------------------------------------------------
++
++/// **(A)** A listing names the `Open` and `Completing` sessions of the bucket it names, each by key
++/// and upload id, and never a `Completed` or `Aborting` one. An upload aborted between two
++/// listings is in the first and not the second. With sessions open in `b2` too, one of them on a
++/// key `b` also has, each bucket's listing is exactly its own `(key, upload id)` set. Each upload
++/// shows its session's creation time, as stored, cut to whole seconds; one created in 2001 shows
++/// 2001's second. No listing sends a commit.
++#[tokio::test]
++async fn the_listing_shows_open_and_completing_sessions_of_its_bucket_only() {
++    let served = start(Reaper::Declared).await;
++    let open = served.create("/b/open").await;
++    let completing_id = served.create("/b/completing").await;
++    let completed_id = served.create("/b/completed").await;
++    let aborted = served.create("/b/aborted").await;
++    let b2_same_key = served.create("/b2/open").await;
++    let b2_own = served.create("/b2/elsewhere").await;
++    served
++        .store
++        .restate(&completing_id, 1, 1, |record| completing(record, 1))
++        .await;
++    served.store.restate(&completed_id, 1, 1, completed).await;
++    // Backdate one upload to 2001-09-09T01:46:40.123Z: far from the listing's own clock, so a
++    // listing that showed "now" cannot match, and 123 ms past a whole second, so the cut shows.
++    served.store.backdate(&open, 1_000_000_000_123).await;
++
++    let before = served.store.commits();
++    let first = served.uploads(BUCKET, "").await;
++    first.expect(200, None, "ListMultipartUploads of b");
++    assert_eq!(
++        uploads_of(&first),
++        sorted(vec![
++            ("aborted".to_string(), aborted.clone()),
++            ("completing".to_string(), completing_id.clone()),
++            ("open".to_string(), open.clone()),
++        ]),
++        "Open and Completing, by key, never Completed: {}",
++        first.text()
++    );
++    assert!(!first.is_truncated());
++    assert_eq!(first.element("Bucket").as_deref(), Some(BUCKET));
++    // Each upload carries its session's creation time, as stored, cut to whole seconds.
++    served.expect_initiated_as_created(&first).await;
++    assert!(
++        initiated_of(&first)
++            .contains(&(open.clone(), Some("2001-09-09T01:46:40.000Z".to_string()))),
++        "the backdated upload shows the second it was created in: {}",
++        first.text()
++    );
++    assert_eq!(
++        served.listed(OTHER_BUCKET).await,
++        sorted(vec![
++            ("elsewhere".to_string(), b2_own.clone()),
++            ("open".to_string(), b2_same_key.clone()),
++        ]),
++        "b2's own uploads, the one on b's key `open` among them"
++    );
++    assert_eq!(served.store.commits(), before, "a listing writes nothing");
++
++    let abort = send(
++        served.addr,
++        "DELETE",
++        "/b/aborted",
++        &format!("uploadId={aborted}"),
++    )
++    .await;
++    abort.expect(204, None, "AbortMultipartUpload of /b/aborted");
++
++    let before = served.store.commits();
++    assert_eq!(
++        served.listed(BUCKET).await,
++        sorted(vec![
++            ("completing".to_string(), completing_id),
++            ("open".to_string(), open),
++        ]),
++        "the aborted upload, now Aborting, drops out"
++    );
++    assert_eq!(
++        served.listed(OTHER_BUCKET).await,
++        sorted(vec![
++            ("elsewhere".to_string(), b2_own),
++            ("open".to_string(), b2_same_key),
++        ]),
++        "b's abort leaves b2's listing as it was"
++    );
++    assert_eq!(served.store.commits(), before, "a listing writes nothing");
++}
++
++/// **(A)** The listing reads every session record whole, or fails. A record that does not decode,
++/// garbage at a well-formed `mpu:` key or a canonical record at a key that names no upload id,
++/// names no bucket the listing can trust, so it may be any bucket's: every bucket's listing is
++/// `500 InternalError`, never a `200` that skips it. Once the record is removed, the listing
++/// serves again. A session whose parent is not the root is no S3 bucket's, though its name starts
++/// `b/`: `b`'s listing leaves it out and is otherwise whole. No listing sends a commit.
++#[tokio::test]
++async fn a_session_record_the_listing_cannot_read_fails_it() {
++    let served = start(Reaper::Declared).await;
++    let open = served.create("/b/open").await;
++    let hidden = served.create("/b/hidden").await;
++    let b2_open = served.create("/b2/open").await;
++    let in_b = sorted(vec![
++        ("hidden".to_string(), hidden.clone()),
++        ("open".to_string(), open.clone()),
++    ]);
++    let in_b2 = vec![("open".to_string(), b2_open)];
++    assert_eq!(served.listed(BUCKET).await, in_b, "b's two uploads");
++
++    let before = served.store.commits();
++    // An upload id no Create minted, spelled as every upload id is: 32 lowercase hex digits.
++    let garbage_key = session_key(&"f".repeat(32));
++    let unparsed_key = b"mpu:not-an-upload-id".to_vec();
++    for (key, value, what) in [
++        (
++            garbage_key,
++            Bytes::from_static(b"not a session record"),
++            "garbage at a well-formed mpu: key",
++        ),
++        (
++            unparsed_key,
++            served.store.session(&open).await,
++            "a canonical record at an mpu: key that names no upload id",
++        ),
++    ] {
++        served
++            .store
++            .plant(
++                WriteBatch::new()
++                    .require_absent(key.clone())
++                    .put(key.clone(), value),
++                &format!("plant {what}"),
++            )
++            .await;
++        for bucket in [BUCKET, OTHER_BUCKET] {
++            served.uploads(bucket, "").await.expect(
++                500,
++                Some("InternalError"),
++                &format!("ListMultipartUploads of {bucket} over {what}"),
++            );
++        }
++        served
++            .store
++            .plant(WriteBatch::new().delete(key), &format!("remove {what}"))
++            .await;
++        assert_eq!(
++            served.listed(BUCKET).await,
++            in_b,
++            "b's listing serves again once {what} is gone"
++        );
++    }
++    assert_eq!(served.store.commits(), before, "a listing writes nothing");
++
++    // Create's session for /b/hidden, moved under a parent other than the root: still named
++    // `b/hidden`, still `Open`, and canonical.
++    let record = served.store.session(&hidden).await;
++    let text = std::str::from_utf8(&record).expect("a session record is JSON text");
++    let moved = text
++        .strip_prefix("{\"parent\":0,")
++        .map(|rest| format!("{{\"parent\":42,{rest}"))
++        .unwrap_or_else(|| panic!("not a session under the root: {text}"));
++    let decoded = decode_session_record(moved.as_bytes()).expect("the moved record is canonical");
++    assert_eq!((decoded.parent(), decoded.object()), (42, "b/hidden"));
++    served
++        .store
++        .plant(
++            WriteBatch::new()
++                .require(session_key(&hidden), record)
++                .put(session_key(&hidden), moved),
++            "move upload hidden under parent 42",
++        )
++        .await;
++    assert_eq!(
++        served.listed(BUCKET).await,
++        vec![("open".to_string(), open)],
++        "a session under another parent is not b's"
++    );
++    assert_eq!(served.listed(OTHER_BUCKET).await, in_b2, "nor b2's");
++}
++
++/// **(A)** An upload's `<Initiated>` is a wall-clock time, or the upload is not listed with one. A
++/// session the listing would name, `Open` or `Completing`, whose creation stamp is a reading of
++/// another clock, here logical millisecond 1,000, which read as a date is one second into 1970,
++/// fails its bucket's listing `500 InternalError`, whatever page or prefix the request asks for:
++/// never a `200` that shows the stamp as a date, and never a `200` that leaves the upload out.
++/// The error the gateway answers the front door, which the front door logs, names the upload,
++/// its clock and the operator's abort. `b2`'s listing names no such upload, so it serves. A
++/// foreign-clocked session no listing names fails nothing: a `Completed` one from the start, and
++/// the `Open` one once it is aborted, after which `b` lists again with that session still in it.
++/// No listing sends a commit.
++#[tokio::test]
++async fn an_upload_stamped_by_another_clock_is_never_listed_with_a_made_up_time() {
++    let served = start(Reaper::Declared).await;
++    let wall = served.create("/b/wall").await;
++    let foreign = served.create("/b/foreign").await;
++    let fenced = served.create("/b/fenced").await;
++    let done = served.create("/b/done").await;
++    let in_b2 = vec![("open".to_string(), served.create("/b2/open").await)];
++    let all_listed = sorted(vec![
++        ("fenced".to_string(), fenced.clone()),
++        ("foreign".to_string(), foreign.clone()),
++        ("wall".to_string(), wall.clone()),
++    ]);
++
++    // A Completed session stamped by the foreign clock: canonical, and one no listing names.
++    served.store.restamp(&done, 1_000, FOREIGN_CLOCK).await;
++    served.store.restate(&done, 1, 1, completed).await;
++    assert_eq!(
++        served.store.record(&done).await.clock_source(),
++        FOREIGN_CLOCK
++    );
++    assert_eq!(
++        served.listed(BUCKET).await,
++        all_listed,
++        "a foreign-clocked Completed session is not listed, and fails nothing"
++    );
++
++    // A Completing session is listed too, so one stamped by the foreign clock fails the listing
++    // as an Open one does. Stamped by the wall clock again, it is listed with that time.
++    served.store.restamp(&fenced, 1_000, FOREIGN_CLOCK).await;
++    served
++        .store
++        .restate(&fenced, 1, 1, |record| completing(record, 1))
++        .await;
++    served.uploads(BUCKET, "").await.expect(
++        500,
++        Some("InternalError"),
++        "ListMultipartUploads of b over a foreign-clocked Completing upload",
++    );
++    served.store.backdate(&fenced, 1_000_000_000_123).await;
++    assert_eq!(
++        served.listed(BUCKET).await,
++        all_listed,
++        "the Completing upload, stamped by the wall clock again, is listed"
++    );
++
++    // The Open session of /b/foreign, as a gateway reading a logical clock would have stamped it.
++    served.store.restamp(&foreign, 1_000, FOREIGN_CLOCK).await;
++    let before = served.store.commits();
++    // The whole listing, its first page, and two requests whose page would not name the upload
++    // (a prefix it is not under, a marker past it): the bucket's listing fails as one.
++    for extra in [
++        "",
++        "max-uploads=1",
++        "encoding-type=url",
++        "prefix=wall",
++        "key-marker=foreign",
++    ] {
++        let context = format!("ListMultipartUploads of b ({extra}) over a foreign-clocked upload");
++        let reply = served.uploads(BUCKET, extra).await;
++        reply.expect(500, Some("InternalError"), &context);
++        assert_eq!(
++            (uploads_of(&reply), reply.element("Initiated")),
++            (Vec::new(), None),
++            "{context}: no upload and no time is shown: {}",
++            reply.text()
++        );
++        assert!(
++            !reply.text().contains("1970"),
++            "{context}: the logical stamp is never read as a date: {}",
++            reply.text()
++        );
++    }
++    // What the gateway answered the front door those five times, which the front door logs and
++    // keeps from the client: an error an operator can act on.
++    let refused = match served.gateway.list_multipart_uploads(BUCKET).await {
++        Err(refused) => refused.to_string(),
++        Ok(answer) => panic!("the gateway lists b over a foreign-clocked upload: {answer:?}"),
++    };
++    for named in [
++        foreign.as_str(),
++        "\"b/foreign\"",
++        "\"logical\"",
++        "wyrd mpu abort",
++    ] {
++        assert!(
++            refused.contains(named),
++            "the error names {named}: {refused}"
++        );
++    }
++    assert_eq!(
++        served.listed(OTHER_BUCKET).await,
++        in_b2,
++        "b2 names no foreign-clocked upload, so it lists"
++    );
++    assert_eq!(served.store.commits(), before, "a listing writes nothing");
++
++    // The upload's exit is an abort. Aborted, it is `Aborting`, still stamped by the foreign
++    // clock, and a session no listing names.
++    let abort = send(
++        served.addr,
++        "DELETE",
++        "/b/foreign",
++        &format!("uploadId={foreign}"),
++    )
++    .await;
++    abort.expect(204, None, "AbortMultipartUpload of /b/foreign");
++    assert_eq!(
++        served.store.record(&foreign).await.clock_source(),
++        FOREIGN_CLOCK,
++        "the abort leaves the session's clock as it was"
++    );
++    let before = served.store.commits();
++    assert_eq!(
++        served.listed(BUCKET).await,
++        sorted(vec![
++            ("fenced".to_string(), fenced),
++            ("wall".to_string(), wall),
++        ]),
++        "b lists again once its foreign-clocked upload is Aborting"
++    );
++    assert_eq!(served.store.commits(), before, "a listing writes nothing");
++}
++
++/// **(A)** An upload's `<Initiated>` is the creation time its session stores, in every listing:
++/// the answering gateway's clock does not bound it. Uploads whose stored wall-clock stamp is
++/// ahead of the clock (an hour, as a gateway whose clock ran ahead would leave; the year 2100;
++/// the last second the format can carry) each show that stored time, cut to whole seconds, and
++/// show the same one in a second listing answered in a later second: never the gateway's "now",
++/// which would make an unchanged upload look created later with each listing. An upload stamped
++/// past year 9999, which ISO-8601 cannot carry, is still listed by key and upload id, with no
++/// `<Initiated>` rather than a made-up one. Paging shows the same times. No listing sends a
++/// commit.
++#[tokio::test]
++async fn an_upload_stamped_ahead_of_the_clock_shows_its_stored_time_in_every_listing() {
++    // 2100-01-01T00:00:00.123Z.
++    const YEAR_2100_MILLIS: u64 = 4_102_444_800_123;
++    const HOUR_MILLIS: u64 = 3_600_000;
++
++    let served = start(Reaper::Declared).await;
++    let as_created = served.create("/b/as-created").await;
++    let beyond = served.create("/b/beyond").await;
++    let hour_ahead = served.create("/b/hour-ahead").await;
++    let last = served.create("/b/last").await;
++    let year_2100 = served.create("/b/year-2100").await;
++
++    let planted_at = wall_millis_now();
++    let hour_ahead_millis = planted_at + HOUR_MILLIS;
++    assert!(
++        YEAR_2100_MILLIS > hour_ahead_millis,
++        "this test plants times ahead of the clock; the clock reads {planted_at} ms"
++    );
++    for (upload_id, millis) in [
++        (&hour_ahead, hour_ahead_millis),
++        (&year_2100, YEAR_2100_MILLIS),
++        (&last, LAST_ISO8601_MILLIS),
++        (&beyond, LAST_ISO8601_MILLIS + 1),
++    ] {
++        served
++            .store
++            .restamp(upload_id, millis, WALL_CLOCK_SOURCE)
++            .await;
++    }
++
++    let before = served.store.commits();
++    let first = served.uploads(BUCKET, "").await;
++    first.expect(200, None, "ListMultipartUploads of b");
++    assert_eq!(
++        uploads_of(&first),
++        vec![
++            ("as-created".to_string(), as_created.clone()),
++            ("beyond".to_string(), beyond.clone()),
++            ("hour-ahead".to_string(), hour_ahead.clone()),
++            ("last".to_string(), last.clone()),
++            ("year-2100".to_string(), year_2100.clone()),
++        ],
++        "every upload is listed, whatever its creation time: {}",
++        first.text()
++    );
++    // The hour-ahead time was still ahead of the clock when that listing was answered: it is
++    // still ahead now, after the answer.
++    let answered_by = wall_millis_now();
++    assert!(
++        answered_by < hour_ahead_millis,
++        "the first listing was answered before the hour-ahead time"
++    );
++    // Each stored time, as stored.
++    let shown = initiated_of(&first);
++    let shown_for = |upload_id: &String| -> Option<String> {
++        shown
++            .iter()
++            .find(|(listed, _)| listed == upload_id)
++            .unwrap_or_else(|| panic!("upload {upload_id} is not listed: {}", first.text()))
++            .1
++            .clone()
++    };
++    assert_eq!(
++        shown_for(&hour_ahead),
++        Some(iso8601_seconds(hour_ahead_millis)),
++        "an hour ahead of the clock, shown as stored: {}",
++        first.text()
++    );
++    assert_eq!(
++        shown_for(&year_2100).as_deref(),
++        Some("2100-01-01T00:00:00.000Z"),
++        "{}",
++        first.text()
++    );
++    assert_eq!(
++        shown_for(&last).as_deref(),
++        Some("9999-12-31T23:59:59.000Z"),
++        "the last second ISO-8601 carries: {}",
++        first.text()
++    );
++    assert_eq!(
++        shown_for(&beyond),
++        None,
++        "a time past year 9999 is left out, never made up: {}",
++        first.text()
++    );
++    // The upload left as Create stamped it shows that stamp, like every other.
++    let created = served.store.record(&as_created).await.created_at_millis();
++    assert_eq!(shown_for(&as_created), Some(iso8601_seconds(created)));
++    served.expect_initiated_as_created(&first).await;
++
++    // A second listing, answered in a later second of the gateway's clock: every upload shows
++    // the time it showed before.
++    tokio::time::sleep(Duration::from_millis(1_100)).await;
++    let second = served.uploads(BUCKET, "").await;
++    second.expect(200, None, "ListMultipartUploads of b, a second later");
++    assert_eq!(
++        initiated_of(&second),
++        shown,
++        "an unchanged upload's creation time is the same in every listing: {}",
++        second.text()
++    );
++    // Page by page, the same uploads with the same times (`page_through` checks each page's).
++    let (paged, pages) = page_through(&served, BUCKET, "max-uploads=2", 2).await;
++    assert_eq!((paged, pages), (uploads_of(&first), 3));
++    assert_eq!(served.store.commits(), before, "a listing writes nothing");
++}
++
++// ---- (B) Computed pagination --------------------------------------------------------------------
++
++/// **(B)** Pages are computed over `(key, upload id)` order, not the store's scan order (here
++/// descending, [`Shared`]). Eight uploads on four keys, several on most, listed three at a time:
++/// the first page is truncated, every truncated page is full and names its last upload as the
++/// `NextKeyMarker` / `NextUploadIdMarker` pair, and resuming from each pair lists every upload
++/// exactly once, page boundaries falling inside a key's uploads included. A `key-marker` with no
++/// `upload-id-marker` resumes after **every** upload of that key. With no `max-uploads` the whole
++/// set is one page.
++#[tokio::test]
++async fn the_listing_is_paged_and_resumes_without_loss() {
++    let served = start(Reaper::Declared).await;
++    let mut created = Vec::new();
++    for (key, count) in [("page-a", 2), ("page-b", 3), ("page-c", 1), ("page-d", 2)] {
++        for _ in 0..count {
++            let id = served.create(&format!("/b/{key}")).await;
++            created.push((key.to_string(), id));
++        }
++    }
++    let expected = sorted(created);
++
++    let (listed, pages) = page_through(&served, BUCKET, "max-uploads=3", 3).await;
++    assert_eq!(pages, 3, "8 uploads, 3 a page");
++    assert_eq!(
++        listed, expected,
++        "every upload once, in (key, upload id) order"
++    );
++    let distinct: BTreeSet<_> = listed.iter().collect();
++    assert_eq!(distinct.len(), listed.len(), "no upload twice: {listed:?}");
++
++    let reply = served.uploads(BUCKET, "key-marker=page-b").await;
++    reply.expect(200, None, "ListMultipartUploads after page-b");
++    let after_b: Vec<_> = expected
++        .iter()
++        .filter(|(key, _)| key.as_str() > "page-b")
++        .cloned()
++        .collect();
++    assert_eq!(
++        uploads_of(&reply),
++        after_b,
++        "a key-marker alone resumes after every upload of its key"
++    );
++    assert!(!reply.is_truncated());
++
++    let reply = served.uploads(BUCKET, "").await;
++    reply.expect(200, None, "ListMultipartUploads unpaged");
++    assert_eq!(uploads_of(&reply), expected);
++    assert!(!reply.is_truncated());
++}
++
++/// **(B)** `prefix` selects before the page is cut, as ListObjects' does. Over uploads on `data/c`,
++/// `logs/a`, `logs/b` (two) and `metrics/d`, `prefix=logs/` lists exactly the three `logs/`
++/// uploads, on one page and one a page alike: every page holds one of them, no page names another
++/// key, and the last `logs/` page is not truncated though uploads follow it. A prefix no key
++/// starts with is `200` with no `<Upload>`, not truncated.
++#[tokio::test]
++async fn a_prefix_selects_before_the_page_is_cut() {
++    let served = start(Reaper::Declared).await;
++    let _data = served.create("/b/data/c").await;
++    let logs = sorted(vec![
++        ("logs/a".to_string(), served.create("/b/logs/a").await),
++        ("logs/b".to_string(), served.create("/b/logs/b").await),
++        ("logs/b".to_string(), served.create("/b/logs/b").await),
++    ]);
++    let _metrics = served.create("/b/metrics/d").await;
++
++    let reply = served.uploads(BUCKET, "prefix=logs%2F").await;
++    reply.expect(200, None, "ListMultipartUploads prefix=logs/");
++    assert_eq!(uploads_of(&reply), logs, "exactly the logs/ uploads");
++    assert!(!reply.is_truncated());
++    assert_eq!(reply.element("Prefix").as_deref(), Some("logs/"));
++
++    let (listed, pages) = page_through(&served, BUCKET, "max-uploads=1&prefix=logs%2F", 1).await;
++    assert_eq!(listed, logs, "one logs/ upload a page, each once");
++    assert_eq!(pages, 3);
++
++    let reply = served.uploads(BUCKET, "prefix=nothing%2F").await;
++    reply.expect(200, None, "ListMultipartUploads prefix=nothing/");
++    assert_eq!(uploads_of(&reply), Vec::new(), "{}", reply.text());
++    assert!(!reply.is_truncated());
++}
++
++/// **(B)** A page echoes the request it answers: the key and upload id it resumed after, each as
++/// its own `KeyMarker` and `UploadIdMarker`, the `Prefix` it selected by, and the `MaxUploads` it
++/// was cut at, a `max-uploads` past 1,000 clamped to 1,000 as S3 clamps it and one within it as
++/// sent. A request that names none echoes empty markers and prefix and S3's default page of
++/// 1,000.
++#[tokio::test]
++async fn a_page_echoes_the_markers_prefix_and_page_size_it_answers() {
++    let served = start(Reaper::Declared).await;
++    let _data = served.create("/b/data/c").await;
++    let logs = sorted(vec![
++        ("logs/a".to_string(), served.create("/b/logs/a").await),
++        ("logs/a".to_string(), served.create("/b/logs/a").await),
++        ("logs/b".to_string(), served.create("/b/logs/b").await),
++    ]);
++    let (marker_key, marker_id) = logs[0].clone();
++
++    let query =
++        format!("key-marker=logs%2Fa&max-uploads=5000&prefix=logs%2F&upload-id-marker={marker_id}");
++    let resumed = served.uploads(BUCKET, &query).await;
++    resumed.expect(200, None, &format!("ListMultipartUploads ({query})"));
++    assert_eq!(
++        [
++            resumed.element("KeyMarker"),
++            resumed.element("UploadIdMarker"),
++            resumed.element("Prefix"),
++            resumed.element("MaxUploads"),
++        ],
++        [
++            Some(marker_key),
++            Some(marker_id),
++            Some("logs/".to_string()),
++            Some("1000".to_string()),
++        ],
++        "the resumed page echoes its markers and prefix, and its page size clamped: {}",
++        resumed.text()
++    );
++    assert_eq!(
++        uploads_of(&resumed),
++        logs[1..].to_vec(),
++        "the logs/ uploads past the marker pair"
++    );
++    assert!(!resumed.is_truncated());
++    assert_eq!(resumed.element("EncodingType"), None, "{}", resumed.text());
++
++    let sized = served.uploads(BUCKET, "max-uploads=2").await;
++    sized.expect(200, None, "ListMultipartUploads max-uploads=2");
++    assert_eq!(
++        sized.element("MaxUploads").as_deref(),
++        Some("2"),
++        "{}",
++        sized.text()
++    );
++    assert_eq!(uploads_of(&sized).len(), 2, "{}", sized.text());
++    assert!(sized.is_truncated());
++
++    let plain = served.uploads(BUCKET, "").await;
++    plain.expect(200, None, "ListMultipartUploads with no parameter");
++    assert_eq!(
++        [
++            plain.element("KeyMarker"),
++            plain.element("UploadIdMarker"),
++            plain.element("Prefix"),
++            plain.element("MaxUploads"),
++        ]
++        .map(|echoed| echoed.unwrap_or_else(|| panic!("an echo left out: {}", plain.text()))),
++        ["", "", "", "1000"].map(str::to_string),
++        "{}",
++        plain.text()
++    );
++}
++
++/// **(B)** No page ends where the next request cannot resume. A page that ended on an upload on
++/// the bucket's empty key would name an empty `NextKeyMarker`, which a request reads as no marker
++/// at all, so the request resuming from it would be answered that same page again, without end.
++/// The gateway's seam opens an upload on the empty key when asked to, though no request on the
++/// front door can ask. So an upload the listing would name on the empty key, `Open` or
++/// `Completing`, with other keys after it, fails its bucket's listing `500 InternalError`,
++/// whatever page, prefix or marker the request asks for, the request a client would resume such a
++/// page with included: never a `200` that names the upload, and never a `200` that leaves it out.
++/// The error the gateway answers the front door names the upload, its target and the operator's
++/// abort, the upload's one exit: `/b/` is the bucket's own path, so `DELETE /b/?uploadId=` aborts
++/// nothing. `b2`'s listing names no such upload, so it serves. An empty-key session no listing
++/// names fails nothing: a `Completed` one from the start, and each listed one once the operator's
++/// abort has fenced it, after which `b` pages again, one upload a page, each upload once. No
++/// listing sends a commit.
++#[tokio::test]
++async fn an_upload_on_the_empty_key_fails_the_listing_and_never_repeats_a_page() {
++    let served = start(Reaper::Declared).await;
++    let after = sorted(vec![
++        ("after-a".to_string(), served.create("/b/after-a").await),
++        ("after-a".to_string(), served.create("/b/after-a").await),
++        ("after-b".to_string(), served.create("/b/after-b").await),
++    ]);
++    let in_b2 = vec![("open".to_string(), served.create("/b2/open").await)];
++    assert_eq!(served.listed(BUCKET).await, after, "b's three uploads");
++
++    // A Completed session on the empty key: canonical, and one no listing names.
++    let done = served.create_on_empty_key(BUCKET).await;
++    served.store.restate(&done, 1, 1, completed).await;
++    assert_eq!(
++        served.listed(BUCKET).await,
++        after,
++        "a Completed session on the empty key is not listed, and fails nothing"
++    );
++
++    // An Open upload on the empty key: first in the listing's order, with three uploads on two
++    // keys after it.
++    let nameless = served.create_on_empty_key(BUCKET).await;
++    let before = served.store.commits();
++    // The whole listing; the one-upload page that would end on the empty key; the request a
++    // client that was sent such a page would resume with, its empty key marker sent or left out;
++    // and requests whose page would not name the upload (a prefix it is not under, a marker past
++    // it). The bucket's listing fails as one.
++    let resumes = [
++        format!("max-uploads=1&key-marker=&upload-id-marker={nameless}"),
++        format!("max-uploads=1&upload-id-marker={nameless}"),
++    ];
++    let mut asked = vec![
++        "",
++        "max-uploads=1",
++        "max-uploads=1&encoding-type=url",
++        "max-uploads=1&key-marker=",
++        "prefix=after",
++        "key-marker=after-a",
++    ];
++    asked.extend(resumes.iter().map(String::as_str));
++    for extra in asked {
++        let context =
++            format!("ListMultipartUploads of b ({extra}) over an upload on the empty key");
++        let reply = served.uploads(BUCKET, extra).await;
++        reply.expect(500, Some("InternalError"), &context);
++        assert_eq!(
++            (
++                uploads_of(&reply),
++                reply.element("IsTruncated"),
++                reply.element("NextKeyMarker"),
++                reply.element("NextUploadIdMarker"),
++            ),
++            (Vec::new(), None, None, None),
++            "{context}: no upload and no page is shown: {}",
++            reply.text()
++        );
++    }
++    // What the gateway answered the front door, which the front door logs and keeps from the
++    // client: an error an operator can act on.
++    let refused = match served.gateway.list_multipart_uploads(BUCKET).await {
++        Err(refused) => refused.to_string(),
++        Ok(answer) => panic!("the gateway lists b over an upload on the empty key: {answer:?}"),
++    };
++    for named in [nameless.as_str(), "\"b/\"", "wyrd mpu abort"] {
++        assert!(
++            refused.contains(named),
++            "the error names {named}: {refused}"
++        );
++    }
++    assert_eq!(
++        served.listed(OTHER_BUCKET).await,
++        in_b2,
++        "b2 names no upload on an empty key, so it lists"
++    );
++    assert_eq!(served.store.commits(), before, "a listing writes nothing");
++
++    // No request on the front door names the empty key: `/b/` is the bucket's own path, so an
++    // abort sent there is no multipart request (#667's router), reaches no upload, and the
++    // session stays as it was.
++    let stored = served.store.session(&nameless).await;
++    let abort = send(
++        served.addr,
++        "DELETE",
++        "/b/",
++        &format!("uploadId={nameless}"),
++    )
++    .await;
++    abort.expect(
++        400,
++        Some("InvalidArgument"),
++        "an abort on the bucket's path",
++    );
++    assert_eq!(
++        served.store.session(&nameless).await,
++        stored,
++        "the upload on the empty key is as it was"
++    );
++
++    // The upload's exit is the operator's abort. Fenced, the session is `Aborting`, still on the
++    // empty key, and one no listing names: `b` lists again, and pages one upload at a time
++    // without repeating one.
++    operator_fences(&served.store, &nameless).await;
++    assert_eq!(
++        served.store.record(&nameless).await.object(),
++        format!("{BUCKET}/"),
++        "the abort leaves the session's target as it was"
++    );
++    let before = served.store.commits();
++    assert_eq!(
++        served.listed(BUCKET).await,
++        after,
++        "b lists again once its upload on the empty key is Aborting"
++    );
++    let (paged, pages) = page_through(&served, BUCKET, "max-uploads=1", 1).await;
++    assert_eq!(paged, after, "one upload a page, each once");
++    assert_eq!(pages, after.len());
++    assert_eq!(served.store.commits(), before, "a listing writes nothing");
++
++    // A Completing session is listed too, so one on the empty key fails the listing as an Open
++    // one does, until the operator's abort fences it.
++    let fenced = served.create_on_empty_key(BUCKET).await;
++    served
++        .store
++        .restate(&fenced, 1, 1, |record| completing(record, 1))
++        .await;
++    for extra in ["", "max-uploads=1"] {
++        served.uploads(BUCKET, extra).await.expect(
++            500,
++            Some("InternalError"),
++            &format!(
++                "ListMultipartUploads of b ({extra}) over a Completing upload on the empty key"
++            ),
++        );
++    }
++    operator_fences(&served.store, &fenced).await;
++    let (paged, pages) = page_through(&served, BUCKET, "max-uploads=1", 1).await;
++    assert_eq!(paged, after, "one upload a page, each once");
++    assert_eq!(pages, after.len());
++}
++
++// ---- (C) Keys XML cannot carry ------------------------------------------------------------------
++
++/// **(C)** A page names every upload it returns by key. Under `encoding-type=url` a key holding
++/// U+0001, which XML 1.0 cannot carry, is listed percent-encoded, and paging one upload at a time
++/// lists it and its neighbours once each, resuming from each page's `NextKeyMarker` as sent and
++/// echoing it percent-encoded as its `KeyMarker`. A `prefix` holding U+0001 is echoed
++/// percent-encoded too. Without `encoding-type=url`, a page that would name the key is `400
++/// InvalidArgument` asking for `encoding-type=url`, never a `200` that leaves the key, or the
++/// marker past it, out, and so is a request whose `prefix` or `key-marker` holds U+0001 though
++/// its page names no such key; a page that does not name it is served. Every answer is XML 1.0
++/// text.
++#[tokio::test]
++async fn a_key_xml_cannot_carry_is_listed_only_percent_encoded() {
++    let served = start(Reaper::Declared).await;
++    let first = served.create("/b/a").await;
++    let control = served.create("/b/k%01").await;
++    let last = served.create("/b/z").await;
++
++    let (listed, pages) = page_through(&served, BUCKET, "encoding-type=url&max-uploads=1", 1).await;
++    assert_eq!(
++        listed,
++        vec![
++            ("a".to_string(), first.clone()),
++            ("k%01".to_string(), control.clone()),
++            ("z".to_string(), last.clone()),
++        ],
++        "each upload once, the control character percent-encoded"
++    );
++    assert_eq!(pages, 3);
++    let whole = served.uploads(BUCKET, "encoding-type=url").await;
++    whole.expect(200, None, "ListMultipartUploads encoding-type=url");
++    assert_eq!(whole.element("EncodingType").as_deref(), Some("url"));
++    assert_eq!(uploads_of(&whole).len(), 3);
++
++    // The prefix the answer echoes is held to the key's rule: percent-encoded under
++    // `encoding-type=url`, and the request refused without it.
++    let by_prefix = served
++        .uploads(BUCKET, "encoding-type=url&prefix=k%01")
++        .await;
++    by_prefix.expect(
++        200,
++        None,
++        "ListMultipartUploads encoding-type=url&prefix=k%01",
++    );
++    assert_eq!(
++        by_prefix.element("Prefix").as_deref(),
++        Some("k%01"),
++        "the prefix echoed percent-encoded: {}",
++        by_prefix.text()
++    );
++    assert_eq!(
++        uploads_of(&by_prefix),
++        vec![("k%01".to_string(), control.clone())]
++    );
++    assert!(!by_prefix.is_truncated());
++    // Neither page would name key k\u{1} (no key starts with z\u{1}, and only z is past
++    // k\u{1}), so each is refused for the value it would echo, and says which.
++    for (name, extra) in [("prefix", "prefix=z%01"), ("key-marker", "key-marker=k%01")] {
++        let refused = served.uploads(BUCKET, extra).await;
++        refused.expect(400, Some("InvalidArgument"), &format!("?uploads&{extra}"));
++        refused.expect_message_naming(&format!("`{name}`"), &format!("?uploads&{extra}"));
++        refused.expect_message_naming("encoding-type=url", &format!("?uploads&{extra}"));
++    }
++
++    let refused = served.uploads(BUCKET, "").await;
++    refused.expect(400, Some("InvalidArgument"), "a page naming key k\\u{1}");
++    refused.expect_message_naming("encoding-type=url", "a page naming key k\\u{1}");
++
++    let page = served.uploads(BUCKET, "max-uploads=1").await;
++    page.expect(200, None, "the first page names only key a");
++    assert_eq!(uploads_of(&page), vec![("a".to_string(), first.clone())]);
++    assert!(page.is_truncated());
++    let resumed = served
++        .uploads(
++            BUCKET,
++            &format!("key-marker=a&max-uploads=1&upload-id-marker={first}"),
++        )
++        .await;
++    resumed.expect(
++        400,
++        Some("InvalidArgument"),
++        "the page that would name k\\u{1}",
++    );
++    resumed.expect_message_naming("encoding-type=url", "the page that would name k\\u{1}");
++}
++
++// ---- (D) Unsupported and absent -----------------------------------------------------------------
++
++/// **(D)** A non-empty `delimiter` is `501 NotImplemented` naming it, in any spelling of its key,
++/// never ignored; one sent twice is `400 InvalidArgument` naming it, empty values and an encoded
++/// spelling of the key included, as every listing parameter sent twice is. An absent bucket is
++/// `404 NoSuchBucket`, never an empty listing.
++#[tokio::test]
++async fn a_delimiter_and_an_absent_bucket_are_refused() {
++    let served = start(Reaper::Declared).await;
++    served.create("/b/logs/a").await;
++    for extra in [
++        "delimiter=%2F",
++        "d%65limiter=%2F",
++        "delimiter=x&max-uploads=1",
++    ] {
++        let reply = served.uploads(BUCKET, extra).await;
++        reply.expect(501, Some("NotImplemented"), &format!("?uploads&{extra}"));
++        reply.expect_message_naming("`delimiter`", &format!("?uploads&{extra}"));
++    }
++    for extra in [
++        "delimiter=&delimiter=",
++        "delimiter=&d%65limiter=",
++        "delimiter&delimiter",
++    ] {
++        let reply = served.uploads(BUCKET, extra).await;
++        reply.expect(400, Some("InvalidArgument"), &format!("?uploads&{extra}"));
++        reply.expect_message_naming("`delimiter`", &format!("?uploads&{extra}"));
++    }
++    // One empty delimiter groups nothing, so it is no request for grouping.
++    let reply = served.uploads(BUCKET, "delimiter=").await;
++    reply.expect(200, None, "?uploads&delimiter=");
++    assert_eq!(uploads_of(&reply).len(), 1, "{}", reply.text());
++    served.uploads("no-such-bucket", "").await.expect(
++        404,
++        Some("NoSuchBucket"),
++        "ListMultipartUploads of an absent bucket",
++    );
++}
++
++// ---- (E) Behind the gate ------------------------------------------------------------------------
++
++/// **(E)** ListMultipartUploads passes #668's reaper gate as Create and Abort do: on a gateway
++/// served with `WYRD_S3_MULTIPART_REAPER_DEPLOYED` unset it is `503 ServiceUnavailable`, with no
++/// `Retry-After`, naming the variable and the operation; with the variable `true` it serves.
++#[tokio::test]
++async fn the_listing_serves_only_once_the_reaper_is_declared() {
++    let undeclared = start(Reaper::Undeclared).await;
++    let refused = undeclared.uploads(BUCKET, "").await;
++    refused.expect(
++        503,
++        Some("ServiceUnavailable"),
++        "ListMultipartUploads, reaper undeclared",
++    );
++    refused.expect_message_naming(REAPER_DECLARATION, "the gate's refusal");
++    refused.expect_message_naming("ListMultipartUploads", "the gate's refusal");
++    assert_eq!(
++        refused.header("retry-after"),
++        None,
++        "no wait ends the refusal"
++    );
++    drop(undeclared);
++
++    let declared = start(Reaper::Declared).await;
++    let id = declared.create("/b/k").await;
++    let listed = declared.uploads(BUCKET, "").await;
++    listed.expect(200, None, "ListMultipartUploads, reaper declared");
++    assert!(
++        listed.text().contains("<ListMultipartUploadsResult"),
++        "{}",
++        listed.text()
++    );
++    assert_eq!(uploads_of(&listed), vec![("k".to_string(), id)]);
++}
+diff --git a/crates/validate/src/matrix.rs b/crates/validate/src/matrix.rs
+index 8e8e4d1..9570c61 100644
+--- a/crates/validate/src/matrix.rs
++++ b/crates/validate/src/matrix.rs
+@@ -282,8 +282,8 @@ use Operation as Op;
+ /// Until the first `0.1.0` release this profile describes `main` and is edited in place (0017
+ /// §3; every untagged build reports `0.0.0+git.<sha>`, so no second pre-release profile could
+ /// be selected). The six multipart rows move to `supported, not checked (#750)` as #508's children
+-/// serve them: `CreateMultipartUpload` and `AbortMultipartUpload` with #668, the other four with
+-/// #669 and #670.
++/// serve them: `CreateMultipartUpload` and `AbortMultipartUpload` with #668,
++/// `ListMultipartUploads` with #1193, the other three with #669 and #670.
+ const PRE_0_1_ROWS: &[Row] = &[
+     Row::required(Op::PutObject, gw!("2008 (put_object_response :3401-3404)")),
+     Row::required(Op::GetObject, gw!("2017 (serve_get :2469)")),
+@@ -317,9 +317,9 @@ const PRE_0_1_ROWS: &[Row] = &[
+     ),
+     Row::not_checked(Op::AbortMultipartUpload, 750, gw!("1842-1849 (?uploadId)")),
+     nimpl(Op::ListParts, 508, gw!("1842-1849 (?uploadId)")),
+-    nimpl(
++    Row::not_checked(
+         Op::ListMultipartUploads,
+-        508,
++        750,
+         gw!("1797-1804 (bucket ?uploads)"),
+     ),
+     nimpl(
+diff --git a/crates/validate/src/smoke/sim.rs b/crates/validate/src/smoke/sim.rs
+index 652d98a..672b7a3 100644
+--- a/crates/validate/src/smoke/sim.rs
++++ b/crates/validate/src/smoke/sim.rs
+@@ -1115,7 +1115,8 @@ fn the_profile_refuses_every_probe_the_simulation_answers() {
+     // The simulation's right answer to a probe is its row's declared refusal; a profile whose
+     // unsupported rows changed shape would make every clean run fail here first. A `supported,
+     // not checked` row's probe is never sent (`Smoke::probes`), so the simulation never answers
+-    // it: `CreateMultipartUpload` and `AbortMultipartUpload` since #668.
++    // it: `CreateMultipartUpload` and `AbortMultipartUpload` since #668, `ListMultipartUploads`
++    // since #1193.
+     let profile = profile();
+     for probe in super::probes(PREFIX, "src", &super::probe_bucket("sim-run")) {
+         let operation: Operation = super::operation_of(&probe);
+diff --git a/crates/validate/tests/capability_matrix.rs b/crates/validate/tests/capability_matrix.rs
+index 5a8d133..20cb812 100644
+--- a/crates/validate/tests/capability_matrix.rs
++++ b/crates/validate/tests/capability_matrix.rs
+@@ -301,7 +301,7 @@ fn pre_0_1_declares_exactly_todays_rows() {
+         (CompleteMultipartUpload, n508),
+         (AbortMultipartUpload, served),
+         (ListParts, n508),
+-        (ListMultipartUploads, n508),
++        (ListMultipartUploads, served),
+         (GetBucketLocation, unsupported(511, 501, NIMPL)),
+         (CreateBucket, invalid),
+         (DeleteBucket, invalid),
+@@ -309,7 +309,7 @@ fn pre_0_1_declares_exactly_todays_rows() {
+         (HeadBucket, unsupported(511, 400, DeclaredCode::NoBody)),
+     ];
+     // Exactly these rows, in any order: `supported, not checked` only the two session verbs
+-    // #668 serves.
++    // #668 serves and the upload listing #1193 serves.
+     let rows = PRE_0_1.rows();
+     let mut got: Vec<_> = rows.iter().map(|r| (r.operation, r.expected)).collect();
+     got.sort_by_key(|(op, _)| *op);
+@@ -328,7 +328,6 @@ fn pre_0_1_declares_exactly_todays_rows() {
+         (UploadPart, ":1842-1849"),
+         (CompleteMultipartUpload, ":1842-1849"),
+         (ListParts, ":1842-1849"),
+-        (ListMultipartUploads, ":1797-1804"),
+         (GetBucketLocation, ":1797-1804"),
+         (CreateBucket, ":1809-1815"),
+         (DeleteBucket, ":1809-1815"),
+diff --git a/crates/validate/tests/capability_matrix_required.rs b/crates/validate/tests/capability_matrix_required.rs
+index f756dd5..f9121a3 100644
+--- a/crates/validate/tests/capability_matrix_required.rs
++++ b/crates/validate/tests/capability_matrix_required.rs
+@@ -390,7 +390,8 @@ fn a_full_defined_run_against_pre_0_1_passes() {
+     assert_eq!(v.outcome, Outcome::Pass, "{v:?}");
+     assert!(v.fatal.is_empty() && v.unproved.is_empty(), "{v:?}");
+     // Every row a run must prove. A `supported, not checked` row (`CreateMultipartUpload` and
+-    // `AbortMultipartUpload` since #668) is listed as not covered, and a run passes without it.
++    // `AbortMultipartUpload` since #668, `ListMultipartUploads` since #1193) is listed as not
++    // covered, and a run passes without it.
+     let must_prove: Vec<Operation> = PRE_0_1
+         .rows()
+         .iter()
+diff --git a/crates/validate/tests/s3_client_smoke_verbs.rs b/crates/validate/tests/s3_client_smoke_verbs.rs
+index 9bf4690..8d055d2 100644
+--- a/crates/validate/tests/s3_client_smoke_verbs.rs
++++ b/crates/validate/tests/s3_client_smoke_verbs.rs
+@@ -1050,8 +1050,9 @@ fn invalid_request() -> ErrorCode {
+     ErrorCode::Code("InvalidRequest".to_string())
+ }
+ 
+-/// What `CreateMultipartUpload` and `AbortMultipartUpload` answer here (#668): the gateway serves
+-/// both only where its deployment declares the multipart reaper, and this one declares none.
++/// What `CreateMultipartUpload` and `AbortMultipartUpload` (#668) and `ListMultipartUploads`
++/// (#1193) answer here: the gateway serves each only where its deployment declares the multipart
++/// reaper, and this one declares none.
+ fn service_unavailable() -> ErrorCode {
+     ErrorCode::Code("ServiceUnavailable".to_string())
+ }
+@@ -1152,8 +1153,8 @@ fn probe_cases() -> Vec<ProbeCase> {
+             "GET",
+             &bucket_path,
+             &[("uploads", "")],
+-            501,
+-            not_implemented(),
++            503,
++            service_unavailable(),
+         ),
+         case(
+             Probe::GetBucketLocation,
+diff --git a/docs/design/architecture/05-building-block-view.md b/docs/design/architecture/05-building-block-view.md
+index a1897d1..00fbb32 100644
+--- a/docs/design/architecture/05-building-block-view.md
++++ b/docs/design/architecture/05-building-block-view.md
+@@ -134,9 +134,9 @@ Stateless protocol translators. They hold no durable state, scale horizontally,
+ | WebDAV / Drive | Rust | The consumer Drive surface: sync, sharing links, web UI |
+ | Native SDK | gRPC + prost | The real interface; streaming reads, atomic commit, append, CAS |
+ 
+-The S3 gateway names no concrete backend. `gateway-s3` is generic over the gateway seam in `gateway-core`, and `wyrd-server`'s `Gateway` implements that seam at the composition root (ADR-0010). The seam is `ObjectGateway` (streaming object PUT, GET and ranged GET, HEAD, DELETE) plus narrow companion traits for what that trait deliberately leaves out (ADR-0046 decision 6): `ContainerGateway` lists a container, and `MultipartGateway` carries the six multipart-upload verbs (create, upload part, complete, abort, list parts, list uploads) in container/object vocabulary. Every multipart answer is a typed value, success or a refusal such as `NoSuchUpload`, and none names an HTTP status; the S3 crate maps them onto the wire. `Gateway` serves two of them, create and abort, over core's Create and Abort (#668; section 6.7); the other four still answer "not implemented" until #669 and #670 wire them. `Gateway` holds its metadata store in shared ownership so that each multipart call runs on a task of its own, which a dropped request detaches and never cancels: a commit once sent is always settled or reported. A PUT carries its **declared object length** across the seam: the S3 crate reads it from the headers (`Content-Length`, or `x-amz-decoded-content-length` for `aws-chunked`; a PUT that declares none is refused `411 MissingContentLength`), and the implementer refuses a length past the single-PUT ceiling, `MAX_MAP_CHUNKS × chunk size` from `wyrd_core::multipart::max_single_put_bytes`, with `GatewayError::EntityTooLarge` (`400 EntityTooLarge`) before it reads the body, then holds the body to the declared length (`GatewayError::LengthMismatch`). The buffered `Gateway::put_object` applies the same ceiling (#671).
++The S3 gateway names no concrete backend. `gateway-s3` is generic over the gateway seam in `gateway-core`, and `wyrd-server`'s `Gateway` implements that seam at the composition root (ADR-0010). The seam is `ObjectGateway` (streaming object PUT, GET and ranged GET, HEAD, DELETE) plus narrow companion traits for what that trait deliberately leaves out (ADR-0046 decision 6): `ContainerGateway` lists a container, and `MultipartGateway` carries the six multipart-upload verbs (create, upload part, complete, abort, list parts, list uploads) in container/object vocabulary. Every multipart answer is a typed value, success or a refusal such as `NoSuchUpload`, and none names an HTTP status; the S3 crate maps them onto the wire. `Gateway` serves three of them: create and abort over core's Create and Abort (#668), and list uploads over the session records, keeping those core's answer table lists (#1193; section 6.7). The other three still answer "not implemented" until #669 and #670 wire them. `Gateway` holds its metadata store in shared ownership so that each multipart call that commits, create and abort, runs on a task of its own, which a dropped request detaches and never cancels: a commit once sent is always settled or reported. List uploads only reads, so it runs on the request's own task. A PUT carries its **declared object length** across the seam: the S3 crate reads it from the headers (`Content-Length`, or `x-amz-decoded-content-length` for `aws-chunked`; a PUT that declares none is refused `411 MissingContentLength`), and the implementer refuses a length past the single-PUT ceiling, `MAX_MAP_CHUNKS × chunk size` from `wyrd_core::multipart::max_single_put_bytes`, with `GatewayError::EntityTooLarge` (`400 EntityTooLarge`) before it reads the body, then holds the body to the declared length (`GatewayError::LengthMismatch`). The buffered `Gateway::put_object` applies the same ceiling (#671).
+ 
+-**S3 multipart routing (#667).** The S3 crate decodes the query once, as SigV4 does, and every route chooses by those decoded keys, so no spelling of `uploads`, `uploadId` or `partNumber` reaches a plain object verb or a listing. A listing's own parameters (`prefix`, `list-type`, `max-keys` and the rest) are still matched on the raw key, so an encoded one such as `list%2Dtype=3` is ignored, not honoured. A well-formed CreateMultipartUpload or AbortMultipartUpload is served (#668) once it passes one gate, the same point every multipart verb will pass: unless the deployment declares its multipart reaper (`WYRD_S3_MULTIPART_REAPER_DEPLOYED=true`, section 6.7), it is refused `503 ServiceUnavailable` naming the variable, before the gateway is asked anything. A well-formed request for one of the other four verbs still answers `501 NotImplemented` naming the operation, declared or not, and so does the part-ranged `GET` or `HEAD /b/k?partNumber=N`, which is a form of GetObject this gateway does not implement. An ill-formed shape answers `400 InvalidArgument`: a key missing or repeated, a `partNumber` that is not canonical decimal digits, or a method and path no multipart operation takes (`GET /b?uploadId=U`). A multipart request whose decoded bucket contains `/` answers `400 InvalidBucketName`. A denylisted subresource wins over any multipart key beside it and is refused `501` in any spelling, on the object route as on the bucket route. The bulk-delete marker is matched on the same decoded keys, so `POST /b?d%65lete` is a DeleteObjects like `POST /b?delete`, and it refuses a multipart or denylisted key beside it with `501`.
++**S3 multipart routing (#667).** The S3 crate decodes the query once, as SigV4 does, and every route chooses by those decoded keys, so no spelling of `uploads`, `uploadId` or `partNumber` reaches a plain object verb or a listing. ListObjects' own parameters (`prefix`, `list-type`, `max-keys` and the rest) are still matched on the raw key, so an encoded one such as `list%2Dtype=3` is ignored, not honoured; ListMultipartUploads reads its parameters from the decoded query (#1193). A well-formed CreateMultipartUpload or AbortMultipartUpload (#668), or ListMultipartUploads (#1193), is served once it passes one gate, the same point every multipart verb will pass: unless the deployment declares its multipart reaper (`WYRD_S3_MULTIPART_REAPER_DEPLOYED=true`, section 6.7), it is refused `503 ServiceUnavailable` naming the variable, before the gateway is asked anything. A well-formed request for one of the other three verbs still answers `501 NotImplemented` naming the operation, declared or not, and so does the part-ranged `GET` or `HEAD /b/k?partNumber=N`, which is a form of GetObject this gateway does not implement. An ill-formed shape answers `400 InvalidArgument`: a key missing or repeated, a `partNumber` that is not canonical decimal digits, or a method and path no multipart operation takes (`GET /b?uploadId=U`). A multipart request whose decoded bucket contains `/` answers `400 InvalidBucketName`. A denylisted subresource wins over any multipart key beside it and is refused `501` in any spelling, on the object route as on the bucket route. The bulk-delete marker is matched on the same decoded keys, so `POST /b?d%65lete` is a DeleteObjects like `POST /b?delete`, and it refuses a multipart or denylisted key beside it with `501`.
+ 
+ **S3 object-key limit (#620).** The S3 gateway holds a key it *creates* to S3's limit of 1,024 bytes of UTF-8. It measures the percent-decoded key alone: not its characters, not its encoded wire form, and not the flat `bucket/key` name it is stored under. The limit is enforced in two places: object `PUT`, where a longer key is refused `400 KeyTooLongError` before any body byte is read and in every payload form alike (a single-shot signed body, an `aws-chunked` stream, `UNSIGNED-PAYLOAD`), and CreateMultipartUpload, which opens the upload that will publish its key and is refused the same way before admission (#668); a `PUT` whose decoded bucket segment contains `/` is refused `400 InvalidBucketName`, since otherwise `/b%2Fa/k` would store the same object as `/b/a/k` and move part of the key out of the measured segment. No read or delete path checks the limit. Single-object `GET`, `HEAD` and `DELETE` take any key the request line can carry, and bulk `DeleteObjects` has **no per-key bound**: an entry is bounded only by the 8 MiB request-body cap (`MAX_DELETE_BODY_BYTES`, refused whole as `MalformedXML`). That is deliberate. Over-limit objects can already exist — stored before the limit, or written outside the S3 surface by `wyrd put --key` (whose key comes from argv, up to 128 KiB) or the in-process `Gateway::put_object` — and every stored key must stay exactly as deletable as it was. A key past hyper's 65,534-byte request-target ceiling cannot even be named on a request line (single-object `HEAD`/`DELETE` answer `414` before the gateway runs), so bulk delete is its only S3 exit; a length refusal there, whole-request or per-key, would strand it, and a whole-request refusal would also fail every 1,000-key `aws s3 rm --recursive` batch holding one legacy key. The residual: a key too large for the body cap (about 8 MiB of key text; only `Gateway::put_object` can write one) has no S3 exit. That gap predates #620 and is not widened by it; #893 tracks a native key limit below the S3 gateway.
+ 
+diff --git a/docs/design/architecture/06-runtime-view.md b/docs/design/architecture/06-runtime-view.md
+index a227a46..899714b 100644
+--- a/docs/design/architecture/06-runtime-view.md
++++ b/docs/design/architecture/06-runtime-view.md
+@@ -97,7 +97,9 @@ Delete is a commit-point operation too, and its cost is paid lazily, off the cri
+ 
+    A client opens and abandons an upload through the S3 front door (#668). **CreateMultipartUpload** admits a session through the admission record and answers its upload id, the session stamped from the wall clock under the name the reaper judges by. It is refused `400 KeyTooLongError` for a key past 1,024 bytes, before admission; `400 MetadataTooLarge` when the session's record could not reach its later states inside the metadata value ceiling, naming both sizes; `503 SlowDown` when the admission record is full; and `503 ServiceUnavailable` when the admission record's budget profile differs from the gateway's own, which the gateway also raises to the operator as an audit event naming both profiles and a counter, `multipart_profile_skew_refusals`. Its answer names the bucket and key, each escaped so it reads back as itself, carriage returns included; a name holding a character XML 1.0 cannot carry is left out of the answer rather than altered. **AbortMultipartUpload** acts only on the bucket and key its upload was created for: any other target answers `404 NoSuchUpload`, as an unknown or malformed id does. It answers the cell of proposal 0016's table for the state it finds. An open upload is moved to aborting with its teardown obligation in one commit, the same commit the reaper makes, and that commit is the answer, `204`; an aborting one answers `204` again and writes nothing, a completing one `409 OperationAborted`, a completed one `404 NoSuchUpload`. The gateway does nothing after the fence: the aborted upload keeps its record and its admission slot until the reaper's pass drains its obligation and deletes it (the terminal delete below). Neither verb reads its arguments from the body, but each reads the body whole, up to 4,096 bytes, and checks it before it changes anything: a body that is torn, past that size, fails its signed digest or, as `aws-chunked`, its framing or chunk signatures is refused and the store is left as it was. Each call into Create or Abort runs on a task of its own that a dropped request detaches and never cancels, so a commit once sent is always settled or reported, and one whose outcome the store could not settle answers `500 InternalError` and is logged with the upload id.
+ 
+-   The front door serves these verbs only on a deployment that declares its multipart reaper with `WYRD_S3_MULTIPART_REAPER_DEPLOYED=true`, because the reaper is the only exit for an upload its client abandons, it tears down every aborted one, and the admission record holds few slots (proposal 0016, `:236-268`, `:575`). With the variable absent or `false`, both verbs are refused `503 ServiceUnavailable` naming the variable, with no `Retry-After`, every other verb serves as before, and the front door raises an alarm at once and then every 10 seconds for as long as it serves: a counter, `s3_multipart_reaper_undeclared`, in its metrics sink, and an audit event on its log. Any other value is refused at startup, before the front door serves. Set it only where a custodian runs the multipart reaper over the same store.
++   **ListMultipartUploads** (`GET /{bucket}?uploads`, #1193) lists the bucket's uploads that proposal 0016's table lists, those `Open` or `Completing` (`:979`), each by key and upload id with its creation time; an `Aborting` or `Completed` one is never listed, so an aborted upload drops out of the next listing. Session records are keyed by upload id alone, so the gateway reads every one in a single scan and keeps those whose target is the named bucket; a record that does not decode fails the listing (`500`) rather than being skipped. The creation time is the wall-clock time the upload's record was stamped with. It is shown as stored, cut to whole seconds, and is not capped at the answering gateway's clock as an object's modification time is (#768): an upload shows the same creation time in every listing, whichever gateway answers, even when that time is ahead of the gateway's clock. A time past year 9999, which the timestamp format cannot carry, is left out of its entry, and the upload is still listed. An upload the listing would name whose record was stamped under any other clock, the kind the reaper will not judge (below), has no wall-clock time to show: its stamp read as a date would be a made-up one, so that bucket's listing fails (`500`, the upload and its clock named in the log), whatever `prefix` or page it asks for, until the upload is aborted, by its client while it is open or by the operator abort below; other buckets list as before. An upload the listing would name on the bucket's empty key fails that bucket's listing the same way (`500`, the upload named in the log), until the operator abort below fences it. No S3 request names an empty key (`/{bucket}/` is the bucket's own path), so the front door opens no such upload and no client can abort one; but the gateway's seam does not refuse the key, and a restore or a hand edit can leave such a record. The listing cannot page past one: a page that ended on it would name an empty `NextKeyMarker`, which a request reads as no marker, so the next request would be answered the same page again, without end. It answers `404 NoSuchBucket` for a bucket with no marker, never an empty list. The page is cut in the front door over the whole sorted set, by key and then upload id, as a ListObjects page is: `prefix` selects before the page is cut, `max-uploads` (1 to 1,000, default 1,000, larger values clamped) sizes it, and a truncated page names its last upload as the `NextKeyMarker` / `NextUploadIdMarker` pair the next request resumes after, so paging loses and repeats nothing; a `key-marker` alone resumes after every upload of that key. Uploads on the same key are therefore listed in upload-id order, the order the gateway's seam returns and the marker pair resumes by. AWS S3 lists them by initiation time. This is an accepted deviation: upload ids here are random and carry no time order, so a client that needs a key's uploads oldest first sorts them by `Initiated`. `encoding-type=url` percent-encodes the keys it names; without it, a page that would have to name a key holding a character XML 1.0 cannot carry is refused `400 InvalidArgument` asking for `encoding-type=url`, never sent with the key left out. A non-empty `delimiter` is refused `501 NotImplemented`; a parameter sent twice (`delimiter` too, even with empty values), a malformed `max-uploads` and an `encoding-type` other than `url` are refused `400 InvalidArgument`. The parameters are read as SigV4 signed them, so an encoded spelling of a parameter name counts as that parameter. The listing writes nothing.
++
++   The front door serves these verbs only on a deployment that declares its multipart reaper with `WYRD_S3_MULTIPART_REAPER_DEPLOYED=true`, because the reaper is the only exit for an upload its client abandons, it tears down every aborted one, and the admission record holds few slots (proposal 0016, `:236-268`, `:575`). With the variable absent or `false`, all three verbs are refused `503 ServiceUnavailable` naming the variable, with no `Retry-After`, every other verb serves as before, and the front door raises an alarm at once and then every 10 seconds for as long as it serves: a counter, `s3_multipart_reaper_undeclared`, in its metrics sink, and an audit event on its log. Any other value is refused at startup, before the front door serves. Set it only where a custodian runs the multipart reaper over the same store.
+ 
+    A multipart upload that has ended — aborted, or completed — **leaves the store at a terminal delete**, in the same repair-loop pass, before the obligations are walked. The custodian walks the upload's own staging entries — the residue of a part whose write stopped before it committed — writing the grace record of every position an entry names, under the upload's own identity, and deleting the entry in a later commit; nothing refills that range once the upload has ended, so the entries left are the progress. An entry can name more positions than one batch reads (a wide erasure scheme, or a damaged placement), so the walk keeps how far it has got inside one entry in one small record of the custodian's own per upload, written in the batch whose grace records it counts under a condition on its exact value — and put only while the upload's record is unchanged, so a batch that lands after another drainer has ended the upload leaves none behind — and removed with that entry or, at the latest, with the upload. It names the first entry the last batch left that the walk can still work on — whatever it covered of it — and the next batch walks that entry first, so an entry held for the operator ahead of it never stalls it. A batch that writes no grace record and deletes no entry can only move that record: it is outside the pass's batch budget and ends the upload's turn for the pass, so uploads whose held entries keep moving it cannot starve the rest. Entries held for the operator stay in the range, so a second small record per upload says where the walk's next read starts: a batch that marks and deletes nothing and holds something moves it past the held entries at the head of what it read — leaving the first record on a held entry rather than moving it to the entry it has only read again, which the next batch reads first — and once nothing is left after it the walk is back at the start of the range and the record is deleted. Every entry is therefore read once a lap however many are held ahead of it, and each held entry is named to the operator again every lap. That record is a position, never evidence — what an entry's deletion needs does not change with it, and one that names nothing of the upload's range is named to the operator and read as the start. It is written in a commit of its own, outside the pass's batch budget so that uploads with held entries cannot starve the rest, at most twice per upload a pass, put only while the upload's record is unchanged, and removed at the latest with the upload. Once a pass finds the range empty and no obligation of the upload left, one batch, conditioned on the upload's record exactly as read, deletes the record and the slots its parts reserved, deletes the reservation of its segment group unless a published object adopted the group, and lowers the admission count by one: of two drainers that race to it, one commits and the other's batch is refused, so the count goes down exactly once and an admission slot is released once. A **completed** upload's record is the tombstone that answers a retried completion with the published result, so it is kept, and its admission slot with it, until its tombstone window `W_tombstone` (two minutes) has passed and nothing is owed for it. The window starts at the upload's publication stamp, the reading of the upload's clock that the completion takes after its last segment write and immediately before it sends the flip, and each pass judges it per upload on the reaper's own clock. So the only part of the window spent before the client hears its answer is the time the flip takes to commit, which each backend bounds with its own deadline: TiKV's `WYRD_TIKV_OPERATION_TIMEOUT_MS` (50 s by default), FoundationDB's `WYRD_FDB_TRANSACTION_TIMEOUT_MS` (10 s by default), and none for redb, which commits locally. A deadline configured at or above `W_tombstone` leaves a client no retry window. A completed upload stamped more than the clock-skew budget ahead of the reaper's clock is held and named for an operator rather than judged, and so is one stamped under a clock the reaper does not read; either way its staging entries and obligations still drain, and its record and slot stay. The one exception is a completed upload stamped under a clock the reaper does not read, whose window no custodian would ever measure: once an operator has authorized its expiry (`wyrd mpu expire`, below), a pass whose reaper reads a different clock from the one the upload's record names deletes it as soon as its teardown is done, with that same one batch. A pass with no reaper cannot tell which clock is foreign, so it keeps the upload, and an authorization on an upload stamped under the reaper's own clock is never honoured, since that window is the custodian's to measure. For an **aborted** upload only, a record whose placement cannot be trusted — a part or a staging entry whose placement is not one server per fragment, or a staging entry that will not decode under a key that still names its chunk — is retired **by chunk id**: every fragment of that chunk that the D servers' own listings show gets a grace record, and for a staging entry that decodes so does every position it names, before the record goes. This runs only on a pass that sees every server the operator configured, the condition GC already runs under, since a listing that misses a server would leave that server's fragments with neither record nor grace record; on any other pass the record is held and named to the operator, and nothing is lost while it waits. The positions a record names itself are a fixed order, so the drain resumes inside them from its cursor across as many batches as they need. A listing is no such order — a fragment that drops out of it moves every later one — so a batch that reaches a chunk's listed fragments reads all of them, and progress is counted a whole chunk at a time; a chunk listed with more fragments than one batch reads is held and named to the operator as needing a human. A batch lists the fleet at most once, so a pass lists it at most once per batch it commits, plus once per aborted upload whose damaged record is held after its listing. One gap is stated rather than hidden: a write the aborted upload had authorized that lands after the listing, at a position the damaged record does not name, has neither record nor grace record, and GC keeps it — kept for good, never lost, never reclaimed without an operator. A part record that will not decode names no chunk in its key, so it is held for a human, and the upload stays until one acts. A grace record the walk wrote over a position whose write never landed stays as well, since that write may still land there.
+ 
+diff --git a/docs/design/architecture/m4-first-deployment-blueprint.md b/docs/design/architecture/m4-first-deployment-blueprint.md
+index 69dabf1..b0e3548 100644
+--- a/docs/design/architecture/m4-first-deployment-blueprint.md
++++ b/docs/design/architecture/m4-first-deployment-blueprint.md
+@@ -1152,8 +1152,8 @@ export WYRD_S3_ACCESS_KEY=... WYRD_S3_SECRET_KEY=...
+ # (158 MiB at 1 MiB, about 2.47 GiB at 16 MiB), and a PUT declaring more is refused
+ # 400 EntityTooLarge before its body is read. A PUT must declare its length
+ # (Content-Length, or x-amz-decoded-content-length for aws-chunked), else 411.
+-# Multipart upload is not supported yet: UploadPart, Complete and the listings answer 501.
+-# CreateMultipartUpload and AbortMultipartUpload serve only with
++# Multipart upload is not supported yet: UploadPart, Complete and ListParts answer 501.
++# CreateMultipartUpload, AbortMultipartUpload and ListMultipartUploads serve only with
+ # WYRD_S3_MULTIPART_REAPER_DEPLOYED=true, set only where a custodian runs the multipart
+ # reaper over this store; unset or false, they answer 503 and the gateway alarms every
+ # 10 s. Once it is supported, a part will hold up to 158 × c and an object up to

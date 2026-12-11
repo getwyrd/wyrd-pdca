@@ -1,0 +1,7 @@
+- NEEDS-HUMAN [impl] — `crates/gateway-s3/src/multipart_listing.rs:335`: Preserve the stored initiation time instead of passing it through `shown_modified`. That helper computes `min(stored, response_clock)` (`crates/gateway-s3/src/dates.rs:94`), implementing the cap for `Last-Modified`. With clock skew or rollback, an upload created at 12:00 is reported as initiated at 11:59 and then 11:59:01 on successive requests, although its session never changed. This contradicts the creation-time contract (`crates/gateway-core/src/lib.rs:612`) and can mislead clients comparing upload ages. Render the validated wall-clock initiation timestamp directly with `iso8601`; add a future-stamped wall-clock session case asserting the stored time survives rendering. The current timestamp regression only backdates a session (`crates/server/tests/s3_multipart_uploads_listing.rs:826`). This confirms the frozen T4 timestamp finding, rather than adding a second instance.
+
+No additional reuse, simplification, or efficiency findings. The frozen T4 ordering concern is not counted as an introduced implementation defect: this diff follows the unchanged key-then-upload-ID contract at `crates/gateway-core/src/lib.rs:835`, and the brief excludes changing that trait contract.
+
+Validation used the frozen logs: CI and the nine-test red/green check passed; diff coverage was not measured because the patch did not apply to `origin/main`. No tests were rerun and no target files were modified.
+
+<!-- pdca:leaf-complete -->
