@@ -27,9 +27,9 @@ import threading
 from collections.abc import Collection, Mapping
 from pathlib import Path
 
-from . import (act, assemble, autoiterate, brief, drive_claim, driver, gates, integrate, lane,
-               leaves, merge, merged, preflight, publish, queue, signoff, size_signal, sources,
-               settle, split, state, sweep, waves)
+from . import (act, assemble, autoiterate, brief, drive_claim, driver, finding_triage, gates,
+               integrate, lane, leaves, merge, merged, preflight, publish, queue, signoff,
+               size_signal, sources, settle, split, state, sweep, waves)
 from .config import Config
 
 
@@ -381,6 +381,10 @@ def _maybe_auto_iterate(
         print(f"flow: {d.name} — auto-iterate budget spent ({spent}/{cfg.max_auto_iters}); "
               f"handing the implementation findings to the human", file=sys.stderr)
         return False
+    # The round is about to be archived: make sure its shadow triage exists (a no-op when
+    # Check already triaged this input; needed when settled rows deferred it), so the
+    # archive keeps the comparison for the rounds the driver rebuilds.
+    finding_triage.run(d, cfg)
     try:
         autoiterate.write_decision(d, items)
     except autoiterate.DeferredLedgerUnreadable as exc:

@@ -127,7 +127,7 @@ class Run(_Bundle):
         ft.run(self.d, self.cfg)
         t = json.loads((self.d / ft.JSON).read_text(encoding="utf-8"))
         self.assertEqual(t["routing"]["route"], ft.READY)
-        self.assertIn("Today's rule decides", (self.d / ft.MD).read_text(encoding="utf-8"))
+        self.assertIn("Today's rule (auto-iterate", (self.d / ft.MD).read_text(encoding="utf-8"))
 
     def test_a_failing_model_call_never_stops_the_round(self) -> None:
         self.cfg.finding_triage_mode = "api"
@@ -312,6 +312,26 @@ class Run(_Bundle):
         with mock.patch.object(assemble, "_deferred_needs_human",
                                return_value=["scope call parked by round 1"]):
             self.assertIn("scope call parked by round 1", ft._open_items(self.d, self.cfg))
+
+    def test_a_round_auto_iterate_rebuilds_is_triaged_before_its_archive(self) -> None:
+        from pdca_harness import flow
+        self.cfg.auto_iterate = True
+        order = []
+        with mock.patch.object(flow.state, "state", return_value=flow.state.AWAITING_SIGNOFF), \
+                mock.patch.object(flow.leaves, "signoff_decision", return_value=""), \
+                mock.patch.object(flow.assemble, "collect_needs_human", return_value=[]), \
+                mock.patch.object(flow.autoiterate, "eligible", return_value=True), \
+                mock.patch.object(flow.autoiterate, "count", return_value=0), \
+                mock.patch.object(ft, "run", side_effect=lambda *a: order.append("triage")), \
+                mock.patch.object(flow.autoiterate, "write_decision",
+                                  side_effect=lambda *a: order.append("decision")), \
+                mock.patch.object(flow.autoiterate, "deferrable", return_value=[]), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                flow._maybe_auto_iterate(self.cfg, self.d, by="t", today="d", apply_now=False)
+            except Exception:  # noqa: BLE001 — only the order up to the decision matters
+                pass
+        self.assertEqual(order[:2], ["triage", "decision"])
 
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)

@@ -283,7 +283,8 @@ def render(t: dict) -> str:
     r = t["routing"]
     lines = [
         f"**Would:** {r['route']} — {_inert(r['reason'])}.  ",
-        f"**Today's rule decides:** {_inert(t.get('today', '?'))}.  ",
+        f"**Today's rule (auto-iterate, as `pdca flow` applies it) decides:** "
+        f"{_inert(t.get('today', '?'))}.  ",
         f"**Success criterion met (model's view):** {'yes' if t.get('criterion_met') else 'no'}.",
         "",
         "| Type | Prio | Finding | Where | Source |",
