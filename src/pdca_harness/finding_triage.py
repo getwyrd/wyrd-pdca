@@ -145,6 +145,17 @@ def _today(d: Path, cfg: Config) -> str:
         return f"unknown ({type(exc).__name__})"
 
 
+def _evidence(d: Path) -> list[Path]:
+    """The Check outputs a triage judges. Any of them newer than the triage makes it stale:
+    settled rows (Pass B) rewrite check-gates.json and may re-run the reviewer."""
+    names = ["check-gates.json", "check-review.md"]
+    return [d / n for n in names] + sorted(d.glob("check-advisory-*.md"))
+
+
+def _evidence_mtime(d: Path) -> float:
+    return max((p.stat().st_mtime for p in _evidence(d) if p.is_file()), default=0.0)
+
+
 def _documents(d: Path) -> str:
     names = ["brief.md", "check-gates.md", "check-review.md"]
     names += sorted(p.name for p in d.glob("check-advisory-*.md"))
@@ -218,9 +229,8 @@ def run(d: Path, cfg: Config) -> None:
     if not enabled(cfg):
         return
     out = d / JSON
-    gates = d / "check-gates.json"
-    if out.is_file() and gates.is_file() and out.stat().st_mtime >= gates.stat().st_mtime:
-        return  # already triaged this round (a resumed Check re-enters here)
+    if out.is_file() and out.stat().st_mtime >= _evidence_mtime(d):
+        return  # already triaged on this evidence (a resumed Check re-enters here)
     try:
         if cfg.finding_triage_mode == "stub":
             result = {"findings": [], "criterion_met": True, "notes": "stub triage (offline)"}

@@ -136,6 +136,34 @@ class Run(_Bundle):
             ft.run(self.d, self.cfg)  # a resumed Check re-enters before assembly
         self.assertEqual(ask.call_count, 1)
 
+    def test_newer_check_evidence_triages_again(self) -> None:
+        self.cfg.finding_triage_mode = "api"
+        answer = {"findings": [], "criterion_met": True, "notes": ""}
+        with mock.patch.object(ft, "_ask_model", return_value=answer) as ask:
+            ft.run(self.d, self.cfg)
+            later = (self.d / ft.JSON).stat().st_mtime + 10
+            review = self.d / "check-review.md"   # Pass B re-ran the reviewer
+            review.write_text("re-review\n", encoding="utf-8")
+            os.utime(review, (later, later))
+            ft.run(self.d, self.cfg)
+        self.assertEqual(ask.call_count, 2)
+
+    def test_settled_pass_b_refreshes_the_triage(self) -> None:
+        from pdca_harness import settle
+        self.cfg.finding_triage_mode = "stub"
+        self.cfg.gates_checks.append({"id": "slow", "tier": "C5", "label": "slow",
+                                      "cmd": "true", "scope": "bundle", "gating": False,
+                                      "rounds": "settled"})
+        self.cfg.defer_settled_rows = True
+        with contextlib.redirect_stderr(io.StringIO()):
+            gates.run_gates(self.d, self.cfg)
+        with mock.patch.object(ft, "run", wraps=ft.run) as run, \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            settle.settle(self.d, self.cfg)
+        run.assert_called_once_with(self.d, self.cfg)
+        self.assertTrue((self.d / ft.MD).is_file())
+
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)
         self.assertIn(ft.MD, state.DOWNSTREAM_OF_BRIEF)
