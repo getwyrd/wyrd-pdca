@@ -1,0 +1,164 @@
+"""Finding triage, shadow mode (getwyrd/wyrd-pdca prototype, eduralph/pdca-harness#1151).
+
+The routing table of docs/finding-triage.md, the config switch, the never-fatal run, and the
+shadow guarantee: the triage shows in §5 and changes neither §6 nor the auto-iterate input.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from pdca_harness import assemble, finding_triage as ft, gates, state
+from pdca_harness.config import Config, LeafConfig
+
+
+def _f(t: str, p: str, **kw) -> dict:
+    return {"summary": kw.get("summary", f"{t} {p}"), "path_line": "", "source": "reviewer",
+            "type": t, "priority": p, "why": "", "decision": kw.get("decision", ""),
+            "follow_up_title": kw.get("follow_up_title", "")}
+
+
+class Route(unittest.TestCase):
+    def test_design_p0_p1_stops_even_beside_impl_work(self) -> None:
+        for p in ("P0", "P1"):
+            r = ft.route([_f("IMPL", "P0"), _f("DESIGN", p)], [])
+            self.assertEqual(r["route"], ft.STOP, p)
+
+    def test_impl_p0_to_p2_rebuilds_and_holds_human_findings(self) -> None:
+        for p in ("P0", "P1", "P2"):
+            r = ft.route([_f("IMPL", p), _f("HUMAN", "P1")], [])
+            self.assertEqual(r["route"], ft.REBUILD, p)
+            self.assertIn("held for the handover", r["reason"])  # today's #409 behaviour
+
+    def test_red_gating_gate_rebuilds_whatever_the_model_listed(self) -> None:
+        r = ft.route([], ["C4 Wyrd gate"])
+        self.assertEqual(r["route"], ft.REBUILD)
+        self.assertIn("C4 Wyrd gate", r["reason"])
+
+    def test_human_alone_stops_at_any_priority(self) -> None:
+        for p in ft.PRIORITIES:
+            self.assertEqual(ft.route([_f("HUMAN", p)], [])["route"], ft.STOP, p)
+
+    def test_follow_ups_and_ai_decisions_leave_the_round_ready(self) -> None:
+        r = ft.route([_f("IMPL", "P3", follow_up_title="Tidy"),
+                      _f("DESIGN", "P2", decision="pick A"), _f("DESIGN", "P3")], [])
+        self.assertEqual(r["route"], ft.READY)
+        self.assertEqual(len(r["follow_ups"]), 1)
+        self.assertEqual(len(r["ai_decided"]), 2)
+
+    def test_nothing_open_is_ready_never_accepted(self) -> None:
+        self.assertEqual(ft.route([], [])["route"], ft.READY)
+
+
+class ConfigSwitch(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _load(self, toml: str, env: dict | None = None) -> Config:
+        (self.tmp / "pdca.toml").write_text(toml, encoding="utf-8")
+        with mock.patch.dict(os.environ, env or {}, clear=False):
+            if not env:
+                os.environ.pop("PDCA_LEAVES_MODE", None)
+            return Config.load(self.tmp)
+
+    def test_off_by_default(self) -> None:
+        self.assertEqual(self._load("").finding_triage_mode, "off")
+
+    def test_stub_leaves_mode_forces_stub_but_not_on(self) -> None:
+        on = '[finding_triage]\nmode = "api"\n'
+        self.assertEqual(self._load(on, {"PDCA_LEAVES_MODE": "stub"}).finding_triage_mode, "stub")
+        self.assertEqual(self._load("", {"PDCA_LEAVES_MODE": "stub"}).finding_triage_mode, "off")
+
+    def test_unknown_mode_is_refused(self) -> None:
+        with self.assertRaises(ValueError):
+            self._load('[finding_triage]\nmode = "on"\n')
+
+
+class _Bundle(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.cfg = Config(
+            root=self.tmp, bundle_root=self.tmp / "results", process_dir=self.tmp / "process",
+            templates_dir=self.tmp / "templates", default_branch="main",
+            tracker_system="github", tracker_url="", issue_id_example="#1",
+            builder=LeafConfig(mode="stub", family="claude"),
+            reviewer=LeafConfig(mode="stub", family="codex"),
+        )
+        self.cfg.gates_checks = [{"id": "ok", "tier": "C4", "label": "ok", "cmd": "true",
+                                  "scope": "bundle", "gating": True}]
+        self.d = self.cfg.bundle("7")
+        self.d.mkdir(parents=True)
+        (self.d / "brief.md").write_text("- **Slug:** s\n", encoding="utf-8")
+        (self.d / "patch.diff").write_text("--- a\n+++ b\n", encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()):
+            gates.run_gates(self.d, self.cfg)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+class Run(_Bundle):
+    def test_off_writes_nothing(self) -> None:
+        ft.run(self.d, self.cfg)
+        self.assertFalse((self.d / ft.JSON).exists())
+        self.assertEqual(ft.section(self.d), "")
+
+    def test_stub_writes_both_files(self) -> None:
+        self.cfg.finding_triage_mode = "stub"
+        ft.run(self.d, self.cfg)
+        t = json.loads((self.d / ft.JSON).read_text(encoding="utf-8"))
+        self.assertEqual(t["routing"]["route"], ft.READY)
+        self.assertIn("Today's rule decides", (self.d / ft.MD).read_text(encoding="utf-8"))
+
+    def test_a_failing_model_call_never_stops_the_round(self) -> None:
+        self.cfg.finding_triage_mode = "api"
+        with mock.patch.object(ft, "_ask_model", side_effect=RuntimeError("no network")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            ft.run(self.d, self.cfg)
+        self.assertIn("no network", (self.d / ft.MD).read_text(encoding="utf-8"))
+
+    def test_a_round_is_triaged_once(self) -> None:
+        self.cfg.finding_triage_mode = "api"
+        answer = {"findings": [_f("IMPL", "P1")], "criterion_met": False, "notes": ""}
+        with mock.patch.object(ft, "_ask_model", return_value=answer) as ask:
+            ft.run(self.d, self.cfg)
+            ft.run(self.d, self.cfg)  # a resumed Check re-enters before assembly
+        self.assertEqual(ask.call_count, 1)
+
+    def test_files_are_archived_with_their_attempt(self) -> None:
+        self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)
+        self.assertIn(ft.MD, state.DOWNSTREAM_OF_BRIEF)
+
+
+class Shadow(_Bundle):
+    def test_section_shows_in_5_and_6_is_unchanged(self) -> None:
+        before = assemble.collect_needs_human(self.d, self.cfg)
+        self.cfg.finding_triage_mode = "api"
+        answer = {"findings": [_f("DESIGN", "P0"), _f("HUMAN", "P1"), _f("IMPL", "P3",
+                  follow_up_title="Follow me")], "criterion_met": False, "notes": "n"}
+        with mock.patch.object(ft, "_ask_model", return_value=answer):
+            ft.run(self.d, self.cfg)
+        self.assertEqual(assemble.collect_needs_human(self.d, self.cfg), before)
+        assemble.assemble_summary(self.d, self.cfg)
+        summary = (self.d / "SUMMARY.md").read_text(encoding="utf-8")
+        s5 = summary.split("## 5.")[1].split("## 6.")[0]
+        s6 = summary.split("## 6.")[1].split("## 7.")[0]
+        self.assertIn("Finding triage — shadow mode", s5)
+        self.assertIn("Follow me", s5)
+        self.assertNotIn("Follow me", s6)
+        self.assertNotIn("DESIGN", s6)
+
+
+if __name__ == "__main__":
+    unittest.main()

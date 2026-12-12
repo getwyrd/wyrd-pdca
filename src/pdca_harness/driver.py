@@ -16,8 +16,8 @@ import shutil
 import sys
 from pathlib import Path
 
-from . import (assemble, autoiterate, brief, dependency_halt, gates, leaves, plan_policy,
-               settle, signoff, size_signal, state)
+from . import (assemble, autoiterate, brief, dependency_halt, finding_triage, gates, leaves,
+               plan_policy, settle, signoff, size_signal, state)
 from .config import Config
 
 
@@ -127,6 +127,7 @@ def advance(d: Path, cfg: Config) -> None:
         # leaf that ran and spent its attempts left a settled error log and is NOT re-run.
         # An uninterrupted cycle has every artifact in place, so this is a no-op there.
         _resume_interrupted_check(d, cfg, close)
+        finding_triage.run(d, cfg)  # shadow mode: shown in §5, routes nothing (#1151 prototype)
         _say(f"→ {d.name}: assembling SUMMARY…")
         assemble.assemble_summary(d, cfg)  # pure code → SUMMARY.md §1–8
     elif s == state.ITERATE_DO:
