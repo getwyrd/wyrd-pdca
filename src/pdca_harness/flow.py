@@ -381,22 +381,6 @@ def _maybe_auto_iterate(
         print(f"flow: {d.name} — auto-iterate budget spent ({spent}/{cfg.max_auto_iters}); "
               f"handing the implementation findings to the human", file=sys.stderr)
         return False
-    # The round is about to be archived: make sure its shadow triage exists (a no-op when
-    # Check already triaged this input; needed when settled rows deferred it), and that the
-    # SUMMARY archived with it shows the current block in §5. Only that block is swapped:
-    # re-assembling would reset §6 boxes the human may already have ticked. Refreshed even
-    # on a cache hit (an earlier run may have stopped between the two); a no-op when
-    # SUMMARY already carries this block.
-    if finding_triage.enabled(cfg):
-        finding_triage.run(d, cfg)
-        finding_triage.refresh_summary(d, cfg)
-        # The triage may have waited on the network: a human may have signed off, or the
-        # bundle moved on, meanwhile. Re-check, so the shadow step never lets a stale
-        # decision overwrite theirs.
-        if state.state(d) != state.AWAITING_SIGNOFF or leaves.signoff_decision(d):
-            print(f"flow: {d.name} — not auto-iterating: the bundle changed while the "
-                  "finding triage ran", file=sys.stderr)
-            return False
     try:
         autoiterate.write_decision(d, items)
     except autoiterate.DeferredLedgerUnreadable as exc:
@@ -415,6 +399,15 @@ def _maybe_auto_iterate(
                  "re-run" if rerun else "")
     print(f"flow: {d.name} — auto-iterate {spent + 1}/{cfg.max_auto_iters}: rebuilding for "
           f"{impl} implementation-level finding(s){deferred}{rechecked}", file=sys.stderr)
+    # Shadow finding triage (#1151 prototype), AFTER the decision is written and BEFORE it
+    # is applied (which archives this round): the decision is made exactly as without the
+    # triage, so a network wait here cannot make it act on stale state, and the archived
+    # SUMMARY still carries the triage in §5 (needed when settled rows deferred it). Only
+    # that block is swapped: re-assembling would reset §6 boxes the human may have ticked.
+    # Refreshed even on a cache hit; a no-op when SUMMARY already carries this block.
+    if finding_triage.enabled(cfg):
+        finding_triage.run(d, cfg, today=finding_triage.REBUILD)
+        finding_triage.refresh_summary(d, cfg)
     return _apply_decision(cfg, d, by="auto-iterate", today=today,
                            apply_now=apply_now) == "iterate-do"
 

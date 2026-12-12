@@ -315,7 +315,7 @@ class Run(_Bundle):
                                return_value=["scope call parked by round 1"]):
             self.assertIn("scope call parked by round 1", ft._open_items(self.d, self.cfg))
 
-    def test_a_round_auto_iterate_rebuilds_is_triaged_before_its_archive(self) -> None:
+    def test_auto_iterate_decides_first_then_triages_before_applying(self) -> None:
         from pdca_harness import flow
         self.cfg.auto_iterate = True
         self.cfg.finding_triage_mode = "stub"
@@ -325,38 +325,21 @@ class Run(_Bundle):
                 mock.patch.object(flow.assemble, "collect_needs_human", return_value=[]), \
                 mock.patch.object(flow.autoiterate, "eligible", return_value=True), \
                 mock.patch.object(flow.autoiterate, "count", return_value=0), \
-                mock.patch.object(ft, "run", side_effect=lambda *a: order.append("triage") or False), \
-                mock.patch.object(ft, "refresh_summary",
-                                  side_effect=lambda *a: order.append("refresh")), \
+                mock.patch.object(flow.autoiterate, "deferrable", return_value=[]), \
                 mock.patch.object(flow.autoiterate, "write_decision",
                                   side_effect=lambda *a: order.append("decision")), \
-                mock.patch.object(flow.autoiterate, "deferrable", return_value=[]), \
-                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            try:
-                flow._maybe_auto_iterate(self.cfg, self.d, by="t", today="d", apply_now=False)
-            except Exception:  # noqa: BLE001 — only the order up to the decision matters
-                pass
-        # Refreshed even when run() reports no change (a cache hit after an interruption).
-        self.assertEqual(order[:3], ["triage", "refresh", "decision"])
-
-    def test_a_decision_recorded_during_the_triage_wins(self) -> None:
-        from pdca_harness import flow
-        self.cfg.auto_iterate = True
-        self.cfg.finding_triage_mode = "stub"
-        decisions = iter(["", "accept"])     # none before the triage, the human's after
-        with mock.patch.object(flow.state, "state", return_value=flow.state.AWAITING_SIGNOFF), \
-                mock.patch.object(flow.leaves, "signoff_decision",
-                                  side_effect=lambda d: next(decisions)), \
-                mock.patch.object(flow.assemble, "collect_needs_human", return_value=[]), \
-                mock.patch.object(flow.autoiterate, "eligible", return_value=True), \
-                mock.patch.object(flow.autoiterate, "count", return_value=0), \
-                mock.patch.object(ft, "run", return_value=True), \
-                mock.patch.object(ft, "refresh_summary"), \
-                mock.patch.object(flow.autoiterate, "write_decision") as write, \
+                mock.patch.object(ft, "run",
+                                  side_effect=lambda *a, **k: order.append(("triage", k)) or False), \
+                mock.patch.object(ft, "refresh_summary",
+                                  side_effect=lambda *a: order.append("refresh")), \
+                mock.patch.object(flow, "_apply_decision",
+                                  side_effect=lambda *a, **k: order.append("apply") or "iterate-do"), \
                 contextlib.redirect_stderr(io.StringIO()):
-            self.assertFalse(flow._maybe_auto_iterate(self.cfg, self.d, by="t", today="d",
-                                                      apply_now=False))
-        write.assert_not_called()
+            self.assertTrue(flow._maybe_auto_iterate(self.cfg, self.d, by="t", today="d",
+                                                     apply_now=False))
+        # Refreshed even when run() reports no change (a cache hit after an interruption).
+        self.assertEqual(order, ["decision", ("triage", {"today": ft.REBUILD}), "refresh",
+                                 "apply"])
 
     def test_a_failed_triage_is_not_retried_in_the_same_process(self) -> None:
         self.cfg.finding_triage_mode = "api"
@@ -478,6 +461,22 @@ class Run(_Bundle):
         self.assertNotIn("stale blocker", ft._documents(self.d, self.cfg))
         os.utime(rb, (later + 5, later + 5))
         self.assertIn("stale blocker", ft._documents(self.d, self.cfg))
+
+    def test_a_link_out_of_the_bundle_makes_the_round_unavailable(self) -> None:
+        self.cfg.finding_triage_mode = "api"
+        secret = self.tmp / "secret.txt"
+        secret.write_text("TOP SECRET\n", encoding="utf-8")
+        (self.d / "check-review.md").symlink_to(secret)
+        with mock.patch.object(ft, "_ask_model") as ask, \
+                contextlib.redirect_stderr(io.StringIO()):
+            ft.run(self.d, self.cfg)
+        ask.assert_not_called()
+        self.assertIn("links outside the bundle", (self.d / ft.MD).read_text(encoding="utf-8"))
+
+    def test_a_close_round_without_a_patch_ignores_an_old_batch_report(self) -> None:
+        (self.d / "review-batch.md").write_text("- old blocker\n", encoding="utf-8")
+        (self.d / "patch.diff").unlink()
+        self.assertNotIn("old blocker", ft._documents(self.d, self.cfg))
 
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)

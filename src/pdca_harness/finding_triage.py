@@ -240,6 +240,16 @@ def _documents(d: Path, cfg: Config) -> str:
     return "\n\n".join(parts)
 
 
+def _refuse_outside_links(d: Path) -> None:
+    """Raise if any file in the bundle (or gate-logs/) resolves outside it. Everything the
+    model reads is sent to the API, including text other code extracts from these files
+    (``collect_needs_human``), so the whole round goes unavailable rather than leak."""
+    root = d.resolve()
+    for p in [*d.iterdir(), *((d / "gate-logs").iterdir() if (d / "gate-logs").is_dir() else [])]:
+        if p.is_symlink() and not p.resolve().is_relative_to(root):
+            raise RuntimeError(f"{p.name} links outside the bundle; nothing sent to the API")
+
+
 def _inside(d: Path, rel: str) -> Path | None:
     """``d / rel`` if it is a file that resolves inside the bundle, else None. Everything
     the model reads goes to the API: a symlink must not carry a file from elsewhere."""
@@ -251,10 +261,11 @@ def _inside(d: Path, rel: str) -> Path | None:
 
 
 def _newer_than_patch(d: Path, p: Path) -> bool:
-    """True if ``p`` was written after this attempt's patch.diff (or there is none)."""
+    """True if this attempt has a patch.diff and ``p`` was written after it. No patch (a
+    close round) means no batch review ran this round, so any report is an old one."""
     try:
         patch = d / "patch.diff"
-        return not patch.is_file() or p.stat().st_mtime >= patch.stat().st_mtime
+        return patch.is_file() and p.stat().st_mtime >= patch.stat().st_mtime
     except OSError:
         return False
 
@@ -370,16 +381,19 @@ def render(t: dict) -> str:
 _FAILED: set[tuple[str, str]] = set()
 
 
-def run(d: Path, cfg: Config) -> bool:
+def run(d: Path, cfg: Config, *, today: str | None = None) -> bool:
     """Triage this round before assembly; the model is asked once per distinct input. Never
     raises. True iff the rendered block changed (a new classification, or a cached one whose
     routing or today's-rule line now reads differently), so a caller holding an assembled
-    SUMMARY knows §5 is out of date (:func:`refresh_summary`)."""
+    SUMMARY knows §5 is out of date (:func:`refresh_summary`). ``today``: what today's rule
+    decided, from a caller that has just decided it (auto-iterate, whose own decision file
+    would otherwise read as someone else's)."""
     if not enabled(cfg):
         return False
     out, md = d / JSON, d / MD
     key = ""
     try:
+        _refuse_outside_links(d)
         request = _request(d, cfg)
         key = _input_key(d, cfg, request)
         if (str(d), key) in _FAILED:
@@ -399,7 +413,7 @@ def run(d: Path, cfg: Config) -> bool:
         from . import autoiterate
         result["routing"] = route(result["findings"], _gating_red(d),
                                   cap_spent=autoiterate.count(d) >= cfg.max_auto_iters)
-        result["today"] = _today(d, cfg)
+        result["today"] = today or _today(d, cfg)
         result["mode"] = cfg.finding_triage_mode
         result["input_key"] = key
         text = render(result)
