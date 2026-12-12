@@ -2966,6 +2966,106 @@ here) and two wyrd follow-ups.**
 - **Size budget:** after Eduard Ralph's change, a brief with `Size budget: accepted` and no
   extra rounds produces no size NEEDS-HUMAN item at Check.
 
+# Act review — 2026-12-08 — cycles considered: 1083, 1085, 1099, 1163, 1164, 1175, 1176 (decided by Eduard Ralph in session)
+
+> These are the 7 frozen cycles the 2026-12-06 review did not cover. The index holds 197;
+> the other 190 were reviewed before. No disposition is re-decided. 1163 and 1164 ran on the
+> second host (checkout at `/home/eddie/development/wyrd`); the other five ran on saic.
+
+## What the records exposed
+
+**Two real bugs in this repo's own code and config, each repeating across cycles, and five
+wyrd follow-ups accepted at sign-off that nobody had filed. The settle bug went upstream and
+the follow-ups to the wyrd tracker; the diff-coverage config was reviewed and left as is.**
+
+- **Every settled round that finishes reports itself as interrupted (939, 1085, 1099, 1175,
+  1176).** Each of these §6s carries "settled round INTERRUPTED before its re-review and
+  SUMMARY finished", a no-verdict HUMAN item the human ticked off by hand every time.
+  `src/pdca_harness/settle.py:197` assembles the summary while `settle-pending.json` still
+  exists, and only `:198` deletes it; `src/pdca_harness/assemble.py:420-425` adds the item
+  whenever the marker exists. Reproduced in session (marker present at assembly: `[True]`).
+  `tests/test_settled_rounds.py` mocks `assemble_summary`, so no test saw it. The code is this
+  repo's prototype of upstream eduralph/pdca-harness#1040 (getwyrd/wyrd-pdca#302, PR #308,
+  "prototype here, upstream once proven").
+- **Diff coverage never uses a stacked bundle's real base.** Commit 8ad0df6 (2026-09-28) set
+  `verifies_base = false` on C4-diff-cov (`pdca.toml:1640`), on the belief that only
+  `run-verify.sh` reads the base variables. `engine/scripts/run-diff-cov.sh:685` also reads them,
+  through `run-verify.sh --print-base`; without them it falls back to `origin/main`. Across all
+  bundles with a `stack-base` file, 23 record "patch.diff does not apply on origin/main" for
+  C4-diff-cov (1085 in this batch), and 1176's "the shipped test did not pass under llvm-cov" fits
+  the same cause (its tests need the stacked work). The row is advisory, so this never blocked
+  anything; it just meant coverage was never measured on stacked work.
+- **Already owned or by design, nothing new:**
+  - Prior-art check on the reviewer's synthetic one-commit copy (1175, 1176):
+    eduralph/pdca-harness#575 and #913.
+  - C4-ci 7200 s timeout (1164) and 1085's 2h28m C4-ci: getwyrd/wyrd#835.
+  - Reviewer copy without the advisory-db submodule: eduralph/pdca-harness#1057 /
+    getwyrd/wyrd-pdca#313. This project is still on template v0.59.0.
+  - Fitness-to-purpose is always the human's call (all seven).
+- **Watched, not acted on:**
+  - 1083 ran 10 rounds (C5-mutants 5h52m, leaves 11h47m) before it was split. The human declined
+    a split at the iteration-2 and iteration-8 sign-offs, so this was a decision, not a process
+    gap.
+  - The sizer estimated low on 1099 (~55 KB vs 143 KB logic), 1163 (~4 KB vs 54 KB), 1175
+    (~8 KB vs 22 KB) and 1176 (~130 KB vs 180 KB). This sits inside Eduard Ralph's ongoing
+    size-budget work (#326); no separate delta.
+  - 1099 edited a test outside the brief's allowed files, raised at Check as a C3 scope item.
+    Tight one-file scopes have come up before (C1 items on 843-era briefs), but not often
+    enough for a Plan rule.
+
+## Process deltas
+
+- **No delta recorded.** Setting `verifies_base = true` on the C4-diff-cov row
+  (`pdca.toml:1640`) was proposed, so `run-diff-cov.sh` would measure a stacked bundle against
+  the base it was built on. Eduard Ralph decided to leave the row as is. Stacked bundles will
+  keep recording C4-diff-cov as "patch.diff does not apply on origin/main"; the row is advisory.
+- The settle finding is a code bug, routed below, not a process change.
+
+## Follow-ups routed
+
+- **Upstream (eduralph/pdca-harness):**
+  - #1120 (https://github.com/eduralph/pdca-harness/issues/1120): a settled round that finishes
+    reports itself as INTERRUPTED in §6. Filed against #1040, milestone 0.63.0, so the upstream
+    implementation does not copy the prototype's ordering.
+- **getwyrd/wyrd** (sign-off follow-ups; line numbers cite the open PR branches):
+  - From 1085 (PR #1179):
+    - #1180 (https://github.com/getwyrd/wyrd/issues/1180): a sound flat map whose obligation is
+      over `RETIRE_VALUE_CEILING` is refused as "needs repair" and can never be deleted.
+    - #1181 (https://github.com/getwyrd/wyrd/issues/1181): one unreadable grace mark on an owed
+      position holds a routed obligation forever and stalls expired-lease reclaim.
+  - From 1176 (PR #1178):
+    - #1182 (https://github.com/getwyrd/wyrd/issues/1182): a rollback or older leader after the
+      orphan-identity cleanup certifies re-creates stale marks, and nothing re-walks (release
+      ordering or runbook decision).
+    - #1183 (https://github.com/getwyrd/wyrd/issues/1183): the K3 test does not hold its marks
+      ahead of the lap.
+    - #1184 (https://github.com/getwyrd/wyrd/issues/1184): orphan-identity writer list and GC
+      outcome docs out of date.
+- **Open Act item. Owner: Eduard Ralph. Next step:** the downstream prototype
+  (`src/pdca_harness/settle.py:197-198`) still has the #1120 bug, so settled-round §6s will keep
+  showing the false item until it is fixed here or replaced by the upstream #1040
+  implementation. Until then, the item on a bundle whose Pass B finished is safe to tick off.
+  Revisit at the next review.
+- **Closed Act item (from 2026-12-06):** the second host now has `cargo-llvm-cov`. 1163 ran it
+  there and produced an lcov report (`results/issue_1163/gate-logs/C4-diff-cov.log`).
+
+## Effect checks from the 2026-12-06 review
+
+- **Size budget:** 1176 had `Size budget: accepted` and got no size item for it; its size
+  backstop item came from the logic and mutant-count rules (180 KB logic, 309 mutants), which
+  stay on by design.
+- **#1057 / #313:** not yet testable; the template upgrade that carries the fix has not landed
+  (still v0.59.0).
+- **#297:** still open.
+- **Second host:** passed (see above).
+- **Settled rounds (#302):** C5-mutants' December median fell to 5m23s from November's 11m14s.
+
+## How effectiveness will be judged
+
+- **#1120:** after the fix lands here (downstream or via the upgrade), a bundle whose settled
+  round finishes has no INTERRUPTED item in §6.
+- **#1180–#1184:** each is closed or scheduled before the 0.1 Alpha release gate.
+
 # Act review — 2026-12-12 — model escalation moves from Do to Plan (no new frozen cycles; decided by Eduard Ralph in session)
 
 > Out-of-band Act: a configuration decision, applied in getwyrd/wyrd-pdca#328. No frozen

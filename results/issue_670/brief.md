@@ -46,7 +46,16 @@
     the size cap → `400 MalformedXML` without being read unbounded (*Protocol input*,
     `../wyrd/AGENTS.md`). An `aws-chunked` Complete body whose decoded length differs from its
     `x-amz-decoded-content-length` is refused (the v7 batch found it unchecked). Complete after
-    Abort → `404 NoSuchUpload`.
+    Abort → `404 NoSuchUpload`. **A `Completing` session** (planted as canonical bytes over staged
+    parts; `0016:976`): an identical Complete, and a Complete naming a part outside the frozen set,
+    each → `409 OperationAborted` (forwarded; core's state answer comes first,
+    `crates/core/src/multipart/complete.rs:1084-1086` on `20d7937`). The one cell where the S3
+    layer answers before the state: a list that matches the frozen set and names a non-final part
+    under 5 MiB → `400 EntityTooSmall`, nothing published, the session still `Completing`. The
+    listing carries no state (`MultipartListPartsAnswer::Listed`,
+    `crates/gateway-core/src/lib.rs:661`), and the minimum is the S3 layer's request validation,
+    which runs before Complete is called, as `MalformedXML` and (C2)'s refusals do. (**For
+    sign-off:** 0016's table answers `409` to every Complete on a `Completing` session.)
   - **(C2) The body is authenticated before Complete is called.** The verifier reads no body and
     leaves that to its caller (`crates/gateway-s3/src/sigv4.rs:395-399`), and no prerequisite does
     it for this verb. Match on the payload mode exhaustively, as DeleteObjects does
@@ -158,11 +167,23 @@
   `NoSuchUpload` on a `Completed` upload, `crates/core/src/multipart.rs:5633-5641`), skip the
   check and send the Complete as is: an identical retry is then still answered from the
   tombstone with `200`. If `list_parts` fails with an error, answer as the S3 layer answers any
-  seam error. Why this is exact with no race: core publishes only a part whose recorded digest
+  seam error. **What the rule guarantees, and its one gap.** For a list the check matched, it is
+  exact: core publishes only a part whose recorded digest
   equals the ETag the client named (`complete.rs:1136`), and the same ETag means the same bytes,
   so the size read by the S3 layer is the size of any part Complete could publish. A part
   replaced between the listing and Complete changes its ETag, and core refuses it as
-  `InvalidPart`. Cost: one extra part-set read per Complete. **Existing assertions
+  `InvalidPart`. For a list the check did **not** match (a named part missing,
+  or listed with another ETag), it is not exact. Core validates against the part set its fence
+  froze (`crates/core/src/multipart/complete.rs:1146-1160` on `20d7937`; module doc `:4-16`), so
+  an UploadPart of the same upload that commits between the S3 layer's listing and core's fence
+  can make the list match, and that Complete publishes with a non-final part under 5 MiB.
+  **Accepted here, not fixed:** only a writer of the same upload can do it, racing its own
+  Complete with a part whose SHA-256 it named in advance; the result is an object Wyrd's model
+  allows (0016 sets no minimum, and (C) shows the seam publishes such a list). Closing it would
+  need the S3 layer to refuse every unmatched list itself, which puts `InvalidPart` ahead of the
+  state answer for every `Completing` session, or a seam change, which this brief rules out.
+  Document the gap in `06-runtime-view.md` beside the rule; no leg asserts it. (**For sign-off.**)
+  Cost: one extra part-set read per Complete. **Existing assertions
   this change contradicts, migrated here**, on #669's assembled base (#668 and #669 migrated
   only their own verbs). Each suite must pass afterwards. Only the Complete rows' expected answer
   changes: none of these suites declares the reaper, so the gate refuses Complete with `503
@@ -174,7 +195,7 @@
     (`:109-111`): `complete_multipart_upload` with the malformed id `u` answers
     `Refused(NoSuchUpload)`. In `every_multipart_form_still_answers_501_without_entering_the_seam`
     (`:389-403`) every form now answers `503`, and both counters stay `0`; rename it to say so.
-  - `crates/gateway-s3/src/lib.rs`, unit test `the_router_answers_each_query_route_and_reaches_no_write`
+  - `crates/gateway-s3/src/tests/routing.rs` (on `20d7937`, `:714`; it was in `lib.rs` on f54db83), unit test `the_router_answers_each_query_route_and_reaches_no_write`
     (`:5705-5716`): any Complete row; the "a `501` names its selector" check moves to a
     non-multipart row (no multipart verb answers `501` any more).
   - `crates/validate/tests/s3_client_smoke_verbs.rs`: the `CompleteMultipartUpload` probe case
@@ -191,9 +212,9 @@
 - **Test file:** `crates/server/tests/s3_multipart_complete.rs` (NEW)
 - **Difficulty:** high
 - **Do model:** opus-max
-- **Depends on:** 669, 1030, 1007, 1008, 1009, 1010, 1011, 1013, 1085
+- **Depends on:** 1194, 1193, 1030, 1007, 1008, 1009, 1010, 1011, 1013, 1085
 - **Conflicts with:**
-- **Ordering note:** **#927 was split on 2026-11-01** into #1027, #1028, #1029 and #1030, and a split parent counts as met at once, so this field now names #1030, the last of the four. This bundle leads to or is the production caller, so it needs the whole commit (`0016:234-268`). Read #927 in this brief as those four slices. wave 4 of #508's split, on #669 (child-3): Complete needs staged parts.
+- **Ordering note:** **#669 was split on 2026-12-11** into #1192 (the aws-chunked decoder), #1193 (ListMultipartUploads) and #1194 (UploadPart and ListParts), and a split parent counts as met at once, so this field names #1194, which brings #1192 and #668, **and #1193**. Read #669 in this brief as #1194 and #1193. Complete itself needs none of #1193's listing, but two promises here do: (F) gates all six multipart verbs, and the Scope's migration of the router unit test says no multipart verb answers `501` any more. Without #1193 on the base, ListMultipartUploads still answers `501` from its unserved arm (`crates/gateway-s3/src/multipart.rs:62` on `20d7937`), before any gate. #1194 only conflicts with #1193, so it does not guarantee #1193 is on the base; this field does. It adds no wave: #1193 is wave 1, #1194 wave 2, this bundle wave 3. **#927 was split on 2026-11-01** into #1027, #1028, #1029 and #1030, and a split parent counts as met at once, so this field now names #1030, the last of the four. This bundle leads to or is the production caller, so it needs the whole commit (`0016:234-268`). Read #927 in this brief as those four slices. wave 4 of #508's split, on #669 (child-3): Complete needs staged parts.
   **The prerequisites are all resolved, and nothing is left to add to `Depends on`.** Merged to
   `main`: #813 (PR #824), #814 (#826), #808 (#822), #810 (#857), #693 (#799), #894 (#908), #895
   (#909), #932 (#942), #933 (#965), #653 (#930). The split parents map to the field: #927 to
@@ -236,3 +257,5 @@ Plan-review response (2026-11-01, revision pass): all three findings hold. New l
 Plan-review response (2026-11-18, revision pass): both findings hold, checked on f54db83. (1) C2 now names exact fixtures. `UNSIGNED-PAYLOAD` and every `STREAMING-UNSIGNED-PAYLOAD-TRAILER` body with a declared trailer get `400 InvalidRequest` from this verb's own arm. The case with no `x-amz-trailer` header stays the shared verifier's `403 AuthorizationHeaderMalformed`, so shared authentication is not touched. (2) EntityTooSmall is assigned to core Complete's validator, with a new `TooSmall` reason in core and the seam and a minimum passed by the adapter; a wire-layer check is rejected because it races part replacement and breaks identical retries. Same gap as #668/#669, found in this pass: Scope now migrates the existing Complete rows, and the criterion requires those suites to pass.
 
 Plan-review response (2026-11-19, amended at the human's direction): the 5 MiB minimum part size moves out of core and the seam into the S3 layer, so Wyrd's own model carries no S3 rule. This replaces point (2) of the 2026-11-18 line. Its two reasons for core did not hold. Retries: `list_parts` answers `NoSuchUpload` on a `Completed` upload, so the S3 layer skips the check and the tombstone still answers. Races: core publishes only a part whose digest equals the ETag the client named (`complete.rs:1136`), so the size the S3 layer read is the size of any part Complete could publish. The criterion adds a leg proving core still publishes a too-small part list sent straight to the seam.
+
+Plan-review response (2026-12-11, revision pass): all three findings hold. (1) The "exact with no race" claim was wrong for a list the check did not match. Scope now states the gap: an UploadPart that commits between the S3 layer's listing and core's fence can turn that list into a match that publishes a short non-final part. It keeps the human's S3-only rule (2026-11-19) and accepts the gap. Only the same upload's writer can cause it, and the result is an object Wyrd allows. Closing it would move `InvalidPart` ahead of the state answer for every `Completing` session, or need a seam change. Flagged for sign-off. (2) Leg C now asserts the `Completing` cells: `409` for an identical list and for an unmatched one, and the one departure from the table, `400 EntityTooSmall` for a matching list with a short non-final part. Also flagged for sign-off. (3) `Depends on` now names 1193, so ListMultipartUploads is served on the base and the six-verb gate and the "no `501` left" migration both hold. This adds no wave. Also fixed: the router unit test now lives in `crates/gateway-s3/src/tests/routing.rs` on main.
