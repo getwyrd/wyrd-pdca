@@ -23,6 +23,7 @@ PR-review triage of published PRs (#316).
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import os
@@ -157,17 +158,25 @@ def _today(d: Path, cfg: Config) -> str:
         return f"unknown ({type(exc).__name__})"
 
 
-def _evidence(d: Path, cfg: Config) -> list[Path]:
-    """Everything a triage judges. Any of it newer than the triage makes it stale: settled
-    rows (Pass B) rewrite check-gates.json and may re-run the reviewer; a corrected brief or
-    rubric changes what the findings are judged against."""
-    names = ["brief.md", "check-gates.json", "check-review.md"]
-    return ([d / n for n in names] + sorted(d.glob("check-advisory-*.md"))
-            + [cfg.root / RUBRIC])
+def _request(d: Path, cfg: Config) -> tuple[str, str]:
+    """The system prompt and user message the model gets: the rubric, the documents and the
+    driver's §6 list. Everything the triage depends on goes through here."""
+    rubric = (cfg.root / RUBRIC).read_text(encoding="utf-8")
+    return (_TASK.replace("{rubric}", rubric),
+            _documents(d, cfg) + "\n\nTriage this round's open findings.")
 
 
-def _evidence_mtime(d: Path, cfg: Config) -> float:
-    return max((p.stat().st_mtime for p in _evidence(d, cfg) if p.is_file()), default=0.0)
+def _input_key(d: Path, cfg: Config, request: tuple[str, str]) -> str:
+    """A hash of the whole model input plus the settings and the gate record routing reads.
+    Any edit, addition or removal of an input changes it, so a cached triage is reused only
+    when it judged exactly what the model would see now."""
+    h = hashlib.sha256()
+    gates = d / "check-gates.json"
+    for part in (cfg.finding_triage_mode, cfg.finding_triage_model, cfg.finding_triage_effort,
+                 *request, gates.read_text(encoding="utf-8", errors="replace")
+                 if gates.is_file() else ""):
+        h.update(part.encode("utf-8", "surrogatepass") + b"\0")
+    return h.hexdigest()
 
 
 #: Start of the §6 item ``assemble.collect_needs_human`` adds while ``settle.MARKER`` exists.
@@ -210,9 +219,9 @@ def _key(cfg: Config) -> str | None:
     return kf.read_text(encoding="utf-8").strip() if kf.is_file() else None
 
 
-def _ask_model(d: Path, cfg: Config) -> dict:
+def _ask_model(cfg: Config, request: tuple[str, str]) -> dict:
     import anthropic  # optional dependency: pip install -e '.[triage]'
-    rubric = (cfg.root / RUBRIC).read_text(encoding="utf-8")
+    system, user = request
     key = _key(cfg)
     # Bounded: a slow or hung endpoint must fall back to "unavailable" quickly, not hold
     # the handover. A real round took 35 s (bundle 1194).
@@ -221,10 +230,10 @@ def _ask_model(d: Path, cfg: Config) -> dict:
     resp = client.messages.create(
         model=cfg.finding_triage_model,
         max_tokens=16000,
-        system=_TASK.replace("{rubric}", rubric),
+        system=system,
         output_config={"effort": cfg.finding_triage_effort,
                        "format": {"type": "json_schema", "schema": SCHEMA}},
-        messages=[{"role": "user", "content": _documents(d, cfg) + "\n\nTriage this round's open findings."}],
+        messages=[{"role": "user", "content": user}],
     )
     if resp.stop_reason != "end_turn":
         raise RuntimeError(f"model stopped with {resp.stop_reason}")
@@ -238,7 +247,9 @@ def _inert(text: object) -> str:
     """Model or error text made safe to splice into SUMMARY: one line, no table breaks, no
     leading Markdown. Every line of the block then starts with text this module writes, so
     nothing a model returns can open a heading (a fake §9 sign-off) or a ``- [ ]`` §6 item."""
-    s = " ".join(str(text or "").split())
+    # Invalid Unicode (an unpaired surrogate the model's JSON may carry) is replaced, so
+    # writing the block can never raise UnicodeEncodeError.
+    s = " ".join(str(text or "").encode("utf-8", "replace").decode("utf-8").split())
     # HTML escaped too: an unclosed "<!--" would hide the rest of the rendered SUMMARY,
     # §6 included, from the human (the C6 parser reads the raw text either way).
     return html.escape(s.replace("|", "/").lstrip("#>-*+[ "), quote=False)
@@ -278,22 +289,22 @@ def run(d: Path, cfg: Config) -> None:
     if not enabled(cfg):
         return
     out, md = d / JSON, d / MD
+    key = ""
     try:
-        if out.is_file() and md.is_file() and min(out.stat().st_mtime, md.stat().st_mtime) \
-                >= _evidence_mtime(d, cfg):
-            cached = json.loads(out.read_text(encoding="utf-8"))
-            if isinstance(cached, dict) and cached.get("mode") == cfg.finding_triage_mode and not cached.get("error"):
-                return  # already triaged on this evidence (a resumed Check re-enters here)
-    except (OSError, ValueError):
-        pass  # unreadable cache: triage again
-    try:
+        request = _request(d, cfg)
+        key = _input_key(d, cfg, request)
+        cached = json.loads(out.read_text(encoding="utf-8")) if out.is_file() else None
+        if (md.is_file() and isinstance(cached, dict) and cached.get("input_key") == key
+                and not cached.get("error")):
+            return  # already triaged on exactly this input (a resumed Check re-enters here)
         if cfg.finding_triage_mode == "stub":
             result = {"findings": [], "criterion_met": True, "notes": "stub triage (offline)"}
         else:
-            result = _ask_model(d, cfg)
+            result = _ask_model(cfg, request)
         result["routing"] = route(result["findings"], _gating_red(d))
         result["today"] = _today(d, cfg)
         result["mode"] = cfg.finding_triage_mode
+        result["input_key"] = key
         text = render(result)
     except Exception as exc:  # noqa: BLE001 — shadow mode must never stop a round
         result = {"error": f"{type(exc).__name__}: {exc}"}
@@ -303,7 +314,7 @@ def run(d: Path, cfg: Config) -> None:
         # The JSON last: it is what marks the triage as done (see the cache check above).
         md.write_text(text + "\n", encoding="utf-8")
         out.write_text(json.dumps(result, indent=1), encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         print(f"finding-triage: {d.name} — could not write the triage ({exc})", file=sys.stderr)
 
 

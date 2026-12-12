@@ -97,6 +97,8 @@ class _Bundle(unittest.TestCase):
         )
         self.cfg.gates_checks = [{"id": "ok", "tier": "C4", "label": "ok", "cmd": "true",
                                   "scope": "bundle", "gating": True}]
+        (self.tmp / "docs").mkdir()
+        (self.tmp / ft.RUBRIC).write_text("# rubric\n", encoding="utf-8")
         self.d = self.cfg.bundle("7")
         self.d.mkdir(parents=True)
         (self.d / "brief.md").write_text("- **Slug:** s\n", encoding="utf-8")
@@ -245,13 +247,13 @@ class Run(_Bundle):
     def test_html_in_model_text_is_escaped(self) -> None:
         self.assertNotIn("<!--", ft._inert("hide <!-- the rest"))
 
-    def test_a_newer_brief_makes_the_triage_stale(self) -> None:
+    def test_an_edited_brief_makes_the_triage_stale(self) -> None:
         self.cfg.finding_triage_mode = "api"
         answer = {"findings": [], "criterion_met": True, "notes": ""}
         with mock.patch.object(ft, "_ask_model", return_value=answer) as ask:
             ft.run(self.d, self.cfg)
-            later = (self.d / ft.JSON).stat().st_mtime + 10
-            os.utime(self.d / "brief.md", (later, later))
+            (self.d / "brief.md").write_text("- **Slug:** s\n- corrected criterion\n",
+                                             encoding="utf-8")
             ft.run(self.d, self.cfg)
         self.assertEqual(ask.call_count, 2)
 
@@ -259,6 +261,29 @@ class Run(_Bundle):
         from pdca_harness import settle
         (self.d / settle.MARKER).write_text("{}", encoding="utf-8")
         self.assertNotIn("INTERRUPTED", ft._open_items(self.d, self.cfg))
+
+    def test_edited_or_removed_inputs_make_the_triage_stale(self) -> None:
+        self.cfg.finding_triage_mode = "api"
+        answer = {"findings": [], "criterion_met": True, "notes": ""}
+        adv = self.d / "check-advisory-adversary.md"
+        adv.write_text("finding\n", encoding="utf-8")
+        with mock.patch.object(ft, "_ask_model", return_value=answer) as ask:
+            ft.run(self.d, self.cfg)
+            (self.d / "build-notes.md").write_text("notes\n", encoding="utf-8")
+            ft.run(self.d, self.cfg)
+            adv.unlink()
+            ft.run(self.d, self.cfg)
+            ft.run(self.d, self.cfg)          # nothing changed: cached
+        self.assertEqual(ask.call_count, 3)
+
+    def test_an_unpaired_surrogate_never_stops_the_round(self) -> None:
+        self.cfg.finding_triage_mode = "api"
+        answer = {"findings": [_f("IMPL", "P3", summary="bad \ud800 text")],
+                  "criterion_met": True, "notes": "\udfff"}
+        with mock.patch.object(ft, "_ask_model", return_value=answer), \
+                contextlib.redirect_stderr(io.StringIO()):
+            ft.run(self.d, self.cfg)
+        self.assertIn("bad", (self.d / ft.MD).read_text(encoding="utf-8"))
 
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)
