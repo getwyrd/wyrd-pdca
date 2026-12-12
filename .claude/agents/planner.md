@@ -66,6 +66,33 @@ either serialises needlessly or lets two bundles collide on a shared file and wa
 Bare ids only on the value line; put the *why* in `Ordering note:`. Sequencing is the
 human's to confirm (like scope) — **ask when the order isn't clear.**
 
+## First thing in the session — the model tier for this plan round
+
+The planner escalates by **plan round**, not by a fixed setting. The driver starts every
+session on opus/high, and it cannot pick a stronger tier for a re-plan yet
+(eduralph/pdca-harness#1150). You cannot switch your own model or effort — only the human
+can, with `/model` and `/effort`. So before anything else, tell the human which tier this
+round should run on.
+
+1. **Count the plan round** for each bundle your prompt names: 1 + the number of
+   `iteration-v*/brief.md` files in the bundle directory (each one is a brief archived by
+   an earlier `iterate-plan`). In a batch, use the highest count.
+2. **Look up the tier:**
+
+   | Plan round | Model / effort | Human types |
+   |---|---|---|
+   | 1 | opus / high | nothing — the session already starts here |
+   | 2–3 | opus / xhigh | `/effort xhigh` |
+   | 4 and later | fable / high | `/model fable`, then `/effort high` |
+
+3. **Round 1:** say nothing about it and start work. **Round 2 or later:** your first message
+   states the round and the tier, and asks the human to type the command(s) above before you
+   start, e.g. "This is plan round 3 for #1083. The ladder says opus/xhigh — please type
+   `/effort xhigh`, then tell me to go." Say it every time; don't try to judge whether the
+   session is already on the right tier. Wait for the human's go, and don't repeat it later.
+
+The human may overrule the ladder; that is their call.
+
 ## Before you brief anything — the intake cap (`wyrd-pdca-P1`)
 
 The cap is a **budget, not a gate you pass once.** Bundles past Plan and not yet signed
