@@ -305,16 +305,24 @@ def render(t: dict) -> str:
     return "\n".join(lines)
 
 
-def run(d: Path, cfg: Config) -> None:
+#: Inputs whose triage failed in THIS process: not retried until the next invocation, so an
+#: outage costs one timeout per round, not one per call site (Check, Pass B, auto-iterate).
+_FAILED: set[tuple[str, str]] = set()
+
+
+def run(d: Path, cfg: Config) -> bool:
     """Triage this round before assembly; the model is asked once per distinct input. Never
-    raises."""
+    raises. True iff it wrote a new classification (so a caller holding an assembled
+    SUMMARY knows §5 is out of date)."""
     if not enabled(cfg):
-        return
+        return False
     out, md = d / JSON, d / MD
     key = ""
     try:
         request = _request(d, cfg)
         key = _input_key(d, cfg, request)
+        if (str(d), key) in _FAILED:
+            return False
         cached = json.loads(out.read_text(encoding="utf-8")) if out.is_file() else None
         if (isinstance(cached, dict) and cached.get("input_key") == key
                 and not cached.get("error") and isinstance(cached.get("findings"), list)):
@@ -323,10 +331,13 @@ def run(d: Path, cfg: Config) -> None:
             # rule depends on driver state (auto-iterate, budget, a recorded decision).
             result = {k: cached[k] for k in ("findings", "criterion_met", "notes", "usage")
                       if k in cached}
+            fresh = False
         elif cfg.finding_triage_mode == "stub":
             result = {"findings": [], "criterion_met": True, "notes": "stub triage (offline)"}
+            fresh = True
         else:
             result = _ask_model(cfg, request)
+            fresh = True
         from . import autoiterate
         result["routing"] = route(result["findings"], _gating_red(d),
                                   cap_spent=autoiterate.count(d) >= cfg.max_auto_iters)
@@ -337,6 +348,9 @@ def run(d: Path, cfg: Config) -> None:
     except Exception as exc:  # noqa: BLE001 — shadow mode must never stop a round
         result = {"error": f"{type(exc).__name__}: {exc}"}
         text = render(result)
+        fresh = True
+        if key:
+            _FAILED.add((str(d), key))
         print(f"finding-triage: {d.name} — unavailable ({result['error']})", file=sys.stderr)
     try:
         # The JSON last: it is what marks the triage as done (see the cache check above).
@@ -344,6 +358,8 @@ def run(d: Path, cfg: Config) -> None:
         out.write_text(json.dumps(result, indent=1), encoding="utf-8")
     except (OSError, UnicodeError) as exc:
         print(f"finding-triage: {d.name} — could not write the triage ({exc})", file=sys.stderr)
+        return False
+    return fresh
 
 
 def section(d: Path, cfg: Config) -> str:

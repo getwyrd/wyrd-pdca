@@ -113,6 +113,7 @@ class _Bundle(unittest.TestCase):
             gates.run_gates(self.d, self.cfg)
 
     def tearDown(self) -> None:
+        ft._FAILED.clear()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
 
@@ -223,6 +224,7 @@ class Run(_Bundle):
         with mock.patch.object(ft, "_ask_model", side_effect=RuntimeError("no key")), \
                 contextlib.redirect_stderr(io.StringIO()):
             ft.run(self.d, self.cfg)          # mode changed: not served from the stub cache
+        ft._FAILED.clear()                    # the next invocation, once the key is fixed
         with mock.patch.object(ft, "_ask_model", return_value=answer) as ask:
             ft.run(self.d, self.cfg)          # the failure is not a finished triage
         self.assertEqual(ask.call_count, 1)
@@ -322,7 +324,9 @@ class Run(_Bundle):
                 mock.patch.object(flow.assemble, "collect_needs_human", return_value=[]), \
                 mock.patch.object(flow.autoiterate, "eligible", return_value=True), \
                 mock.patch.object(flow.autoiterate, "count", return_value=0), \
-                mock.patch.object(ft, "run", side_effect=lambda *a: order.append("triage")), \
+                mock.patch.object(ft, "run", side_effect=lambda *a: order.append("triage") or True), \
+                mock.patch.object(flow.assemble, "assemble_summary",
+                                  side_effect=lambda *a: order.append("assemble")), \
                 mock.patch.object(flow.autoiterate, "write_decision",
                                   side_effect=lambda *a: order.append("decision")), \
                 mock.patch.object(flow.autoiterate, "deferrable", return_value=[]), \
@@ -331,7 +335,20 @@ class Run(_Bundle):
                 flow._maybe_auto_iterate(self.cfg, self.d, by="t", today="d", apply_now=False)
             except Exception:  # noqa: BLE001 — only the order up to the decision matters
                 pass
-        self.assertEqual(order[:2], ["triage", "decision"])
+        self.assertEqual(order[:3], ["triage", "assemble", "decision"])
+
+    def test_a_failed_triage_is_not_retried_in_the_same_process(self) -> None:
+        self.cfg.finding_triage_mode = "api"
+        with mock.patch.object(ft, "_ask_model", side_effect=TimeoutError("slow")) as ask, \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(ft.run(self.d, self.cfg))
+            self.assertFalse(ft.run(self.d, self.cfg))
+        self.assertEqual(ask.call_count, 1)
+        ft._FAILED.clear()   # a later invocation (new process) retries
+        answer = {"findings": [], "criterion_met": True, "notes": ""}
+        with mock.patch.object(ft, "_ask_model", return_value=answer) as ask:
+            self.assertTrue(ft.run(self.d, self.cfg))
+            self.assertFalse(ft.run(self.d, self.cfg))   # cached: nothing new written
 
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)
