@@ -12,9 +12,18 @@
 > The sibling child (#1099) owns the `Completed` exit. Do not touch the tombstone.
 >
 > **Citations are re-verified on `origin/main` @ `48057b1`** (2026-12-03), which carries #1015,
-> #1016 and #1018. This bundle builds in the **last wave** (wave 2 since the plan review made 1083
-> and 1019 conflict), on the integration branch that also folds
-> #1083 and #1019. Re-locate every anchor on the base you are given (see Ordering note).
+> #1016 and #1018.
+>
+> **Base (re-checked 2026-12-09 on `be363db`).** `main` now also carries #1019 (`c4644a2`) and
+> #1099 (`a873ea6`). This bundle builds on `main` plus #1175 and #1176 (#1083's split, which
+> brings GC's closed gate), folded in by the waves before it, and #1085 when the same run
+> accepts it (a conflict on `gc.rs`; none of it touches the reaper). It `Depends on: 1176`, so the driver
+> holds it rather than build it on a base without the gate. Anchors have moved since `48057b1`:
+> the reaper's skip of `Completing` is now `crates/custodian/src/reaper.rs:905-911`, and the
+> foreign `Open` hold `:888-903`, `hold` `:1362`, `emit_foreign` `:1433`, `fence_cost` `:1210`;
+> the budget constants are in `crates/core/src/multipart/knobs.rs` (`MAX_BATCH_BYTES` `:210`,
+> `SLOWEST_OP_MILLIS` `:231`, `MAX_BATCH_OPS` `:249`). Re-locate every anchor on the base you are
+> given.
 
 - **Slug:** multipart-reaper-completing-exit
 - **Track:** alpha
@@ -49,8 +58,8 @@
   - Every leg seeds raw records, drops the store, runs the one-shot, reopens the store, and
     asserts on durable state.
   - Assert on the session's own records (`mpu:`, `seg:`, `retire:`, `slot:`, `mpuctl`), **not a
-    whole-store snapshot**. On a base carrying #1083, a pass may also write #1083's cleanup
-    records.
+    whole-store snapshot**. The base carries #1176, whose cleanup writes its own records on a
+    fleet step (its D2 keeps the one-shot free of them).
 
   **(D) `Completing` exits, both ways.**
   - A local-clock `Completing@E` session whose `fenced_at_millis` is older than `W_completing`, and
@@ -61,7 +70,11 @@
     back first (`0016:1924-1927`).
   - After the drain, that attempt's `seg:<g>:<E>:` range is empty, and a **later** epoch's
     segments are untouched.
-  - A `Completing` session fenced inside `W_completing` is left exactly as seeded.
+  - An over-age `Completing@E` session whose fence is **still inside** `W_completing` (it began
+    Complete just before its residency deadline) also ends at `Aborting@E+1` in one batch, as
+    above. Residency is judged before fence age (`0016:1919-1927`, pseudocode `0016:2191-2198`).
+  - A `Completing` session fenced inside `W_completing` that is **not** over-age is left exactly
+    as seeded.
 
   **(E) The clock guard on `Completing`.** A foreign-clocked `Completing` session whose fence is
   far past `W_completing` keeps its state, epoch, `seg:` range and `retire:` records. It is **held
@@ -100,15 +113,16 @@
     **strictly**.
   - The deployed GC pass reads that same constant, so the test pins the deployed value, not a
     copy.
-  - On a base carrying #1083's closed GC gate, GC reclaims no marked fragment until the cleanup
-    marker is valid **and one grace window has passed since its lap certified** (1083's revised
-    gate). So this leg gets a valid marker first and pins its tick past that delay, as the base's
-    own GC tests do then. The boundary pinned is still the mark's own `orphaned_at + G_orphan`,
-    measured once the gate is open.
-- **Falsifiability:** RED on this bundle's last-wave base, which is `main` plus #1083 and #1019
-  folded. Neither touches the reaper's state arms.
-  - **D fails:** the `Completing` sessions are untouched (`reaper.rs:845-850`).
-  - **E fails:** the foreign `Completing` session is never named held (`reaper.rs:826-843` holds
+  - The base carries #1176's closed GC gate: GC reclaims no marked fragment until the cleanup
+    marker is valid **and one grace window has passed since its lap certified** (#1176's G3). So
+    this leg gets a valid marker first, through full passes as #1176's own GC tests do, and pins
+    its tick past that delay. The boundary pinned is still the mark's own `orphaned_at +
+    G_orphan`, measured once the gate is open. This is the only fixture contract: no variant for
+    a base without the gate.
+- **Falsifiability:** RED on this bundle's base, which is `main` (carrying #1019 and #1099) plus
+  #1175 and #1176 folded. None of them touches the reaper's `Completing` arms.
+  - **D fails:** the `Completing` sessions are untouched (`reaper.rs:905-911` on `be363db`).
+  - **E fails:** the foreign `Completing` session is never named held (`reaper.rs:888-903` holds
     only `Open`).
   - **F's fenced fixtures cannot reach teardown:** the reaper never fences a `Completing` session.
   - **H is vacuous on the base.** Evidence it with the negations below.
@@ -122,7 +136,8 @@
     raw seeded records, and imports no symbol this slice adds. A test calling a new symbol cannot
     build on the red run, which the gate reports as UNVERIFIABLE, not red.
   - The one-shot runs in-process over redb on the base toolchain.
-  - The gate resolves the last-wave base from `$PDCA_VERIFY_BASE` (`run-verify.sh:265`).
+  - The gate resolves this bundle's folded base (`main` plus #1175 and #1176) from
+    `$PDCA_VERIFY_BASE` (`run-verify.sh:265`).
 - **Invariant to restore:** every state in 0016's exit table (`0016:568-580`) has an actor that
   drives it out without a client. Nothing a teardown orphans is reclaimed before a write
   authorized ahead of the fence can land (`0016:1480`, `0016:2518`).
@@ -130,26 +145,36 @@
   - **C-1** applies (`docs/principles.md` §6, *Storage lifecycle / reclamation*: "every state has
     an actor that exits it in bounded time").
 - **Repo + branch target:** getwyrd/wyrd @ main
-- **Depends on:**
-- **Conflicts with:** 1083, 1019
+- **Depends on:** 1176
+- **Conflicts with:** 1085
 - **Ordering note:** **Intake-cap override (wyrd-pdca-P1).** Eduard Ralph, in this Plan session
   (2026-12-03), for this batch of 1083, 1098 and 1019: "ignore the cap".
   `scripts/plan-cap --track alpha --need 3` read `planned 4/6 (cap, track alpha) — room for 2,
   need 3`. (The earlier override for #1017's split, dated 2026-11-23, is at the top of
   `results/issue_1017/split-proposal.md`.)
 
-  **Scheduling.** Last wave (wave 2), after 1083 and 1019. At plan review (2026-12-03), 1019's
-  predicate fix made 1083 and 1019 conflict on `reconciliation.rs`/`retirement.rs`, so they now
-  take waves 0 and 1 in either order. This child's own conflicts and position are unchanged.
-  - **No `Depends on`.** The prerequisites the notes named — 1015 (the one-shot and the `Open`
-    arms), and 1016/1018 (the deployed shapes and the operator abort) — are all merged on `main`
-    (`48057b1`).
-  - **`Conflicts with: 1083`.** Both edit `crates/custodian/src/gc.rs` (1083: the GC gate; this
-    child: `G_ORPHAN`'s definition) and `crates/custodian/tests/gc.rs`.
-  - **`Conflicts with: 1019`.** Both edit `crates/core/src/multipart.rs` and the single
-    multipart bullet of `docs/design/architecture/08-crosscutting-concepts.md:113`.
-  - The driver orients both conflicts so that this child builds last.
-  - **Out of batch:** #1099 (child-2) conflicts with this child on `reaper.rs` and runs after it.
+  **Scheduling (revised 2026-12-09, plan review).** This child builds after #1176, on its
+  accepted result: `Depends on: 1176`, which puts #1175 on the line too.
+  - **Why a dependency, not a conflict.** This child was planned to build after #1083's gate,
+    and its `G_orphan` leg is written against that gate. The 2026-12-09 re-pointing turned
+    `Conflicts with: 1083` into `1176`. But the driver orders a conflict pair by name, lower
+    first (`src/pdca_harness/waves.py:209-221`), and `issue_1098` sorts before `issue_1176`.
+    The re-pointing therefore silently put this child *before* the gate, and left it with two
+    fixture contracts. A dependency fixes the order and gives Do one base. The cost: this child
+    now waits for #1176's acceptance.
+  - **The shared files still matter for the fold.** Both edit `crates/custodian/src/gc.rs`
+    (#1176: the gate; this child: `G_ORPHAN`'s definition) and `crates/custodian/tests/gc.rs`.
+    This child builds on #1176's versions of both.
+  - **#1019 and #1099 are merged** (`c4644a2`, `a873ea6`), so `Conflicts with: 1019` is dropped:
+    a conflict outside the run schedules nothing (`waves.py:147-164`). Both are on the base.
+    #1019 edited `crates/core/src/multipart.rs` (now split into modules) and the multipart bullet
+    of `docs/design/architecture/08-crosscutting-concepts.md`. #1099 edited `reaper.rs`.
+  - **`Conflicts with: 1085`** (added 2026-12-09, plan review). With the dependency above, this
+    child and #1085 would share a wave, since both build right after #1176. Both edit
+    `crates/custodian/src/gc.rs`: #1085 the expired-lease arm, this child `G_ORPHAN`'s
+    definition. The driver builds `issue_1085` first, so this child builds one wave later. The
+    conflict holds nothing: if the run does not accept #1085, this child still builds, without it.
+  - Other prerequisites the notes named (1015, 1016, 1018) are merged on `main`.
 
   This child owns:
   - the `Completing` arms in `crates/custodian/src/reaper.rs` and their unit tests;
@@ -190,9 +215,10 @@
     tombstone input, and the Complete path in `crates/core/src/multipart/complete.rs` (#1099);
   - the operator abort (#1018, merged) and the terminal-expiry verb (#1019);
   - #1016's deployed shapes, and any other line of `crates/server/src/*`;
-  - the `orphan:` mark guard (#1061/#1062) and #1083's cleanup gate; X56 (#660);
+  - the `orphan:` mark guard (#1061/#1062) and #1176's cleanup gate; X56 (#660);
   - ADRs, specs, and any edit to 0016.
-- **Repro instruction:** on `origin/main` @ `48057b1` (and equally on the last-wave base):
+- **Repro instruction:** on `origin/main` @ `48057b1` (and equally on `be363db` and on this
+  bundle's folded base):
   1. Seed a local-clock `Completing@E` session whose `fenced_at_millis` is past `W_completing` and
      whose `created_at` is inside `W_session`. Add its `seg:<g>:<E>:` records and `mpuctl`.
   2. Seed a second one that is over-age.
@@ -227,6 +253,8 @@
   - **Negations**, recorded in `build-notes.md`, each turning the named leg red:
     - (6′) skip the clock guard for `Completing` ⇒ E;
     - (15) roll back an over-age `Completing` session before aborting it ⇒ D;
+    - (15′) judge fence age before residency, so an over-age session with a recent fence is left
+      alone ⇒ D's over-age, recent-fence fixture;
     - (9) delete and decrement while a `retire:` obligation stands ⇒ F;
     - (8) on a scratch tree only, against #1062's code: treat `reclaiming` as a different-event
       mark ⇒ F's wait fixture;
@@ -358,8 +386,8 @@ The pseudocode at `0016:2188-2199` is normative.
   is invalidated by the epoch bump (`0016:1927-1928`).
 - **Values.** No deployed value changes: `G_orphan` stays 60 s, and the budget constants keep
   their values.
-- **Last wave.** This child builds on #1083's closed GC gate and #1019's session-record field.
-  Neither changes a `Completing` record. The `G_orphan` boundary leg needs #1083's marker first,
+- **Base.** This child builds on #1176's closed GC gate and #1019's session-record field (merged).
+  Neither changes a `Completing` record. The `G_orphan` boundary leg needs #1176's marker first,
   with the clock one grace window past its certification. 1019's clock-identity plumbing in the
   retirement leg does not touch the reaper's state arms.
 
@@ -388,3 +416,5 @@ re-verified on `48057b1`.
 Unchanged except for one sync: this child stays in the last wave, now wave 2 because 1083 and
 1019 conflict. Its `G_orphan` leg now advances one grace window past the marker, to match 1083's
 revised gate.
+
+Plan-review response (2026-12-09, revision pass; both findings hold on `be363db` and are fixed in place). (1) D now has an over-age fixture whose fence is still inside `W_completing`: it must end at `Aborting@E+1`, because residency is judged first (`0016:1919-1927`, `:2191-2198`). The "left exactly as seeded" fixture is qualified as not over-age, and a new negation (15′, fence age judged first) turns D red. (2) The gate is now a declared prerequisite: `Depends on: 1176`, with the #1176 and #1019 conflicts dropped. `Conflicts with: 1085` is added, because the dependency would otherwise put this child in #1085's wave, and both edit `gc.rs`. The re-pointing from #1083 to #1176 had silently reversed the order, because the driver builds the lower name of a conflict pair first (`waves.py:209-221`) and `issue_1098` sorts before `issue_1176`. The `G_orphan` leg, Falsifiability and Impact now describe one base (`main` plus #1175 and #1176, and #1085 when the same run accepts it) and one fixture contract. #1019 and #1099 are merged, so the stale wave narrative is gone. Cost for the human to weigh: this child now waits for #1176's acceptance.
