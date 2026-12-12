@@ -267,18 +267,17 @@ def _from_current_t4(d: Path, p: Path) -> bool:
     report the run did not rewrite (it stopped early, or this round has no T4 row, as a
     close round) is an older attempt's and is left out."""
     try:
-        gates = d / "check-gates.json"
-        rows = json.loads(gates.read_text(encoding="utf-8")).get("rows", [])
+        rows = json.loads((d / "check-gates.json").read_text(encoding="utf-8")).get("rows", [])
         row = next(r for r in rows if isinstance(r, dict)
                    and "batch-review" in str(r.get("rule_id", "")))
         log = _inside(d, str(row["log"])) if row.get("log") else None
-        if log is not None:
-            end, took = log.stat().st_mtime, float(row.get("duration_secs") or 0)
-        else:
-            # The row's log could not be saved (log_error): fall back to the whole gate
-            # run, which ends when check-gates.json is written and lasts its rows' total.
-            end = gates.stat().st_mtime
-            took = sum(float(r.get("duration_secs") or 0) for r in rows if isinstance(r, dict))
+        if log is None:
+            # The row's log could not be saved (log_error). check-gates.json is no anchor
+            # (Pass B rewrites it without re-running T4), so fall back to the attempt: a
+            # report newer than this attempt's patch.diff.
+            patch = d / "patch.diff"
+            return patch.is_file() and p.stat().st_mtime >= patch.stat().st_mtime
+        end, took = log.stat().st_mtime, float(row.get("duration_secs") or 0)
         return end - took - 5 <= p.stat().st_mtime <= end + 5
     except (OSError, ValueError, AttributeError, StopIteration, TypeError):
         return False
@@ -433,6 +432,15 @@ def _atomic_write(p: Path, text: str) -> None:
 #: triage of that round is in SUMMARY. Driver-owned proof, for a resumed run, that a
 #: recorded decision is auto-iterate's own; it holds the budget that decision was made on.
 PENDING = "finding-triage-pending"
+
+
+def drop_pending(d: Path) -> None:
+    """Remove the :data:`PENDING` marker, best effort: a shadow artifact must never stop
+    auto-iterate, whatever is at that path."""
+    try:
+        (d / PENDING).unlink(missing_ok=True)
+    except OSError as exc:
+        print(f"finding-triage: {d.name} — could not remove {PENDING} ({exc})", file=sys.stderr)
 
 
 #: Inputs whose triage failed in THIS process: not retried until the next invocation, so an

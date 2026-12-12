@@ -323,11 +323,11 @@ def _shadow_triage(cfg: Config, d: Path, *, spent: int) -> None:
     it."""
     pending = d / finding_triage.PENDING
     if not finding_triage.enabled(cfg):
-        pending.unlink(missing_ok=True)
+        finding_triage.drop_pending(d)
         return
     finding_triage.run(d, cfg, today=finding_triage.REBUILD, spent=spent)
     finding_triage.refresh_summary(d, cfg)
-    pending.unlink(missing_ok=True)
+    finding_triage.drop_pending(d)
 
 
 def _maybe_auto_iterate(
@@ -415,7 +415,7 @@ def _maybe_auto_iterate(
         try:
             autoiterate.write_decision(d, items)
         except BaseException:
-            pending.unlink(missing_ok=True)  # no decision of ours: the marker goes with it
+            finding_triage.drop_pending(d)  # no decision of ours: the marker goes with it
             raise
     except autoiterate.DeferredLedgerUnreadable as exc:
         # Raised before any budget is spent or decision written. Rebuilding now would

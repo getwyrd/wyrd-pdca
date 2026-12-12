@@ -463,10 +463,11 @@ class Run(_Bundle):
         gj.write_text(json.dumps(rec), encoding="utf-8")
         rb = self.d / "review-batch.md"
         rb.write_text("- blocker\n", encoding="utf-8")
-        end = gj.stat().st_mtime
-        os.utime(rb, (end - 50, end - 50))
+        patch = (self.d / "patch.diff").stat().st_mtime
+        os.utime(rb, (patch + 3600, patch + 3600))   # this attempt, however long Pass B waited
+        os.utime(gj, (patch + 99999, patch + 99999))
         self.assertIn("blocker", ft._documents(self.d, self.cfg))
-        os.utime(rb, (end - 1000, end - 1000))
+        os.utime(rb, (patch - 10, patch - 10))       # an earlier attempt's report
         self.assertNotIn("blocker", ft._documents(self.d, self.cfg))
 
     def test_only_a_batch_report_from_this_t4_run_is_used(self) -> None:
@@ -603,6 +604,15 @@ class Run(_Bundle):
             ft.run(self.d, self.cfg)
         self.assertEqual(ask.call_count, 1)
         self.assertNotIn("error", json.loads((self.d / ft.JSON).read_text(encoding="utf-8")))
+
+    def test_a_marker_that_cannot_be_removed_never_stops_auto_iterate(self) -> None:
+        from pdca_harness import flow
+        self.cfg.finding_triage_mode = "stub"
+        (self.d / ft.PENDING).mkdir()               # unlink() raises on a directory
+        with mock.patch.object(ft, "run"), contextlib.redirect_stderr(io.StringIO()):
+            flow._shadow_triage(self.cfg, self.d, spent=0)   # must not raise
+            self.cfg.finding_triage_mode = "off"
+            flow._shadow_triage(self.cfg, self.d, spent=0)
 
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)
