@@ -705,6 +705,11 @@ class Config:
         finding_triage_mode = str(ft_cfg.get("mode", "off"))
         if finding_triage_mode not in ("off", "stub", "api"):
             raise ValueError(f"[finding_triage].mode must be off, stub or api, not {finding_triage_mode!r}")
+        finding_triage_gate_logs = ft_cfg.get("gate_logs", False)
+        if not isinstance(finding_triage_gate_logs, bool):
+            # A quoted "false" is truthy: refuse it rather than widen what leaves the machine.
+            raise ValueError("[finding_triage].gate_logs must be true or false (a TOML "
+                             f"boolean), not {finding_triage_gate_logs!r}")
         if mode_override == "stub" and finding_triage_mode != "off":
             finding_triage_mode = "stub"   # CI / `make` stay offline, as for every leaf
 
@@ -982,7 +987,7 @@ class Config:
             finding_triage_model=str(ft_cfg.get("model", "claude-opus-5-5")),
             finding_triage_effort=str(ft_cfg.get("effort", "high")),
             finding_triage_key_file=str(ft_cfg.get("key_file", "~/.config/pdca/anthropic-api-key")),
-            finding_triage_gate_logs=bool(ft_cfg.get("gate_logs", False)),
+            finding_triage_gate_logs=finding_triage_gate_logs,
             check_leaf_concurrency=check_leaf_concurrency,
             max_auto_iters=max_auto_iters,
             worktree=worktree,

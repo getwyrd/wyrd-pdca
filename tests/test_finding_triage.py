@@ -86,6 +86,12 @@ class ConfigSwitch(unittest.TestCase):
         self.assertEqual(self._load(on, {"PDCA_LEAVES_MODE": "stub"}).finding_triage_mode, "stub")
         self.assertEqual(self._load("", {"PDCA_LEAVES_MODE": "stub"}).finding_triage_mode, "off")
 
+    def test_gate_logs_must_be_a_real_boolean(self) -> None:
+        self.assertFalse(self._load('[finding_triage]\nmode = "api"\n').finding_triage_gate_logs)
+        self.assertTrue(self._load('[finding_triage]\ngate_logs = true\n').finding_triage_gate_logs)
+        with self.assertRaises(ValueError):
+            self._load('[finding_triage]\ngate_logs = "false"\n')
+
     def test_unknown_mode_is_refused(self) -> None:
         with self.assertRaises(ValueError):
             self._load('[finding_triage]\nmode = "on"\n')
@@ -526,6 +532,15 @@ class Run(_Bundle):
                 contextlib.redirect_stderr(io.StringIO()):
             flow._maybe_auto_iterate(self.cfg, self.d, by="t", today="d", apply_now=False)
         shadow.assert_not_called()
+
+    def test_the_model_call_has_a_wall_clock_deadline(self) -> None:
+        import threading
+        release = threading.Event()
+        with mock.patch.object(ft, "_DEADLINE", 0.2), \
+                mock.patch.object(ft, "_call_model", side_effect=lambda *a: release.wait(5)):
+            with self.assertRaises(TimeoutError):
+                ft._ask_model(self.cfg, ("s", "u"))
+        release.set()
 
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)

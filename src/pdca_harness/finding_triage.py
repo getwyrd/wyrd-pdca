@@ -313,14 +313,40 @@ def _key(cfg: Config) -> str | None:
     return kf.read_text(encoding="utf-8").strip() if kf.is_file() else None
 
 
+#: The whole model call, end to end. The SDK timeout bounds each read, not the total.
+_DEADLINE = 120.0
+
+
 def _ask_model(cfg: Config, request: tuple[str, str]) -> dict:
+    """:func:`_call_model` under a wall-clock deadline. On a miss the call is left to finish
+    on a daemon thread (it cannot be cancelled) and the round goes "unavailable"."""
+    import threading
+    box: dict = {}
+
+    def call() -> None:
+        try:
+            box["result"] = _call_model(cfg, request)
+        except BaseException as exc:  # noqa: BLE001 — handed to the caller below
+            box["error"] = exc
+
+    t = threading.Thread(target=call, name="finding-triage", daemon=True)
+    t.start()
+    t.join(_DEADLINE)
+    if t.is_alive():
+        raise TimeoutError(f"no model answer within {_DEADLINE:.0f} s")
+    if "error" in box:
+        raise box["error"]
+    return box["result"]
+
+
+def _call_model(cfg: Config, request: tuple[str, str]) -> dict:
     import anthropic  # optional dependency: pip install -e '.[triage]'
     system, user = request
     key = _key(cfg)
     # Bounded: a slow or hung endpoint must fall back to "unavailable" quickly, not hold
     # the handover or a rebuild. One attempt, 120 s at most; a real round took 35 s
     # (bundle 1194). The cost of a miss is one round without a shadow triage.
-    opts = {"timeout": 120.0, "max_retries": 0}
+    opts = {"timeout": _DEADLINE, "max_retries": 0}
     client = anthropic.Anthropic(api_key=key, **opts) if key else anthropic.Anthropic(**opts)
     resp = client.messages.create(
         model=cfg.finding_triage_model,
