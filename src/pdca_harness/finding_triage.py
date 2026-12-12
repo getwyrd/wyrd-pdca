@@ -230,7 +230,7 @@ def _documents(d: Path, cfg: Config) -> str:
         p = _inside(d, n)
         if p is None:
             continue
-        if n == "review-batch.md" and not _newer_than_patch(d, p):
+        if n == "review-batch.md" and not _from_current_t4(d, p):
             continue  # a rejected attempt's report: the T4 row did not rewrite it this round
         try:
             parts.append(_wrap(n, p.read_text(encoding="utf-8", errors="replace")))
@@ -261,13 +261,21 @@ def _inside(d: Path, rel: str) -> Path | None:
         return None
 
 
-def _newer_than_patch(d: Path, p: Path) -> bool:
-    """True if this attempt has a patch.diff and ``p`` was written after it. No patch (a
-    close round) means no batch review ran this round, so any report is an old one."""
+def _from_current_t4(d: Path, p: Path) -> bool:
+    """True if ``p`` (review-batch.md) was written by THIS Check's T4 batch-review run: its
+    time falls inside that row's run, ending at the row's log and lasting its duration. A
+    report the run did not rewrite (it stopped early, or this round has no T4 row, as a
+    close round) is an older attempt's and is left out."""
     try:
-        patch = d / "patch.diff"
-        return patch.is_file() and p.stat().st_mtime >= patch.stat().st_mtime
-    except OSError:
+        rows = json.loads((d / "check-gates.json").read_text(encoding="utf-8")).get("rows", [])
+        row = next(r for r in rows if isinstance(r, dict)
+                   and "batch-review" in str(r.get("rule_id", "")) and r.get("log"))
+        log = _inside(d, str(row["log"]))
+        if log is None:
+            return False
+        end, took = log.stat().st_mtime, float(row.get("duration_secs") or 0)
+        return end - took - 5 <= p.stat().st_mtime <= end + 5
+    except (OSError, ValueError, AttributeError, StopIteration, TypeError):
         return False
 
 
@@ -383,7 +391,7 @@ def render(t: dict) -> str:
         return f"Triage unavailable this round: {_inert(t['error'])}"
     r = t["routing"]
     lines = [
-        f"**Would:** {r['route']} — {_inert(r['reason'])}.  ",
+        f"**Would:** {_inert(r['route'])} — {_inert(r['reason'])}.  ",
         f"**Today's rule (auto-iterate, as `pdca flow` applies it) decides:** "
         f"{_inert(t.get('today', '?'))}.  ",
         f"**Success criterion met (model's view):** {'yes' if t.get('criterion_met') else 'no'}.",
@@ -440,7 +448,10 @@ def run(d: Path, cfg: Config, *, today: str | None = None,
         key = _input_key(d, cfg, request)
         if (str(d), key) in _FAILED:
             return False
-        cached = json.loads(out.read_text(encoding="utf-8")) if out.is_file() else None
+        try:
+            cached = json.loads(out.read_text(encoding="utf-8")) if out.is_file() else None
+        except (OSError, ValueError):
+            cached = None  # unreadable or truncated (an interrupted write): a cache miss
         if (isinstance(cached, dict) and cached.get("input_key") == key
                 and not cached.get("error") and isinstance(cached.get("findings"), list)):
             # Already classified on exactly this input (a resumed Check re-enters here):
@@ -519,12 +530,38 @@ def refresh_summary(d: Path, cfg: Config) -> None:
 
 def section(d: Path, cfg: Config) -> str:
     """The §5 sub-section assembly appends, or "" when the triage is off or this round has
-    none. Never raises: assembly must not fail on a shadow artifact."""
+    none. Rendered from the structured record through :func:`render`, never copied from
+    finding-triage.md, so an edited file cannot put unescaped text into SUMMARY. Never
+    raises: assembly must not fail on a shadow artifact."""
     if not enabled(cfg):
-        return ""  # switched off: an old finding-triage.md stays out of SUMMARY
+        return ""  # switched off: an old triage stays out of SUMMARY
     try:
-        body = (d / MD).read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError):
+        t = json.loads((d / JSON).read_text(encoding="utf-8"))
+        body = render(_validated(t))
+    except Exception:  # noqa: BLE001 — a damaged record shows nothing, never breaks assembly
         return ""
     return (f"\n{_BEGIN}\n{_HEADING}, does not route (docs/finding-triage.md)\n\n"
             + body + f"\n{_END}")
+
+
+def _validated(t: object) -> dict:
+    """The record with every field :func:`render` uses checked or coerced; raises if the
+    shape is wrong. Types and priorities must be the known values."""
+    if not isinstance(t, dict):
+        raise ValueError("not an object")
+    if t.get("error"):
+        return {"error": str(t["error"])}
+    fs = t.get("findings")
+    if not isinstance(fs, list) or not all(
+            isinstance(f, dict) and f.get("type") in TYPES and f.get("priority") in PRIORITIES
+            for f in fs):
+        raise ValueError("bad findings")
+    keep = ("summary", "path_line", "source", "decision", "follow_up_title")
+    fs = [{"type": f["type"], "priority": f["priority"],
+           **{k: str(f.get(k) or "") for k in keep}} for f in fs]
+    r = t.get("routing") if isinstance(t.get("routing"), dict) else {}
+    routing = route(fs, [str(x) for x in r.get("gating_red", []) if isinstance(x, str)])
+    if r.get("route") in (REBUILD, STOP, READY):
+        routing["route"], routing["reason"] = r["route"], str(r.get("reason", ""))
+    return {"findings": fs, "routing": routing, "today": str(t.get("today", "?")),
+            "criterion_met": bool(t.get("criterion_met")), "notes": str(t.get("notes") or "")}

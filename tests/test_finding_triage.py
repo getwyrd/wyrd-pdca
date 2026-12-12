@@ -390,11 +390,6 @@ class Run(_Bundle):
         assemble.assemble_summary(self.d, self.cfg)   # what assembly itself writes
         self.assertEqual(refreshed, (self.d / "SUMMARY.md").read_text(encoding="utf-8"))
 
-    def test_batch_review_findings_reach_the_model(self) -> None:
-        (self.d / "review-batch.md").write_text("- blocker: deadline at x.rs:142\n",
-                                                encoding="utf-8")
-        self.assertIn("deadline at x.rs:142", ft._documents(self.d, self.cfg))
-
     def test_refresh_ignores_a_section6_heading_quoted_inside_section5(self) -> None:
         self.cfg.finding_triage_mode = "stub"
         (self.d / "check-review.md").write_text(
@@ -461,14 +456,22 @@ class Run(_Bundle):
         (self.d / "check-advisory-evil.md").symlink_to(secret)
         self.assertNotIn("TOP SECRET", ft._documents(self.d, self.cfg))
 
-    def test_a_batch_report_older_than_the_patch_is_left_out(self) -> None:
+    def test_only_a_batch_report_from_this_t4_run_is_used(self) -> None:
+        logs = self.d / "gate-logs"
+        logs.mkdir(exist_ok=True)
+        log = logs / "T4-batch-review.log"
+        log.write_text("done\n", encoding="utf-8")
+        rec = {"rows": [{"check": "T4 batch", "rule_id": "T4-batch-review", "result": "pass",
+                         "gating": True, "log": "gate-logs/T4-batch-review.log",
+                         "duration_secs": 100}]}
+        (self.d / "check-gates.json").write_text(json.dumps(rec), encoding="utf-8")
         rb = self.d / "review-batch.md"
-        rb.write_text("- stale blocker from the rejected attempt\n", encoding="utf-8")
-        later = rb.stat().st_mtime + 10
-        os.utime(self.d / "patch.diff", (later, later))
-        self.assertNotIn("stale blocker", ft._documents(self.d, self.cfg))
-        os.utime(rb, (later + 5, later + 5))
-        self.assertIn("stale blocker", ft._documents(self.d, self.cfg))
+        rb.write_text("- blocker\n", encoding="utf-8")
+        end = log.stat().st_mtime
+        os.utime(rb, (end - 50, end - 50))           # inside the run
+        self.assertIn("blocker", ft._documents(self.d, self.cfg))
+        os.utime(rb, (end - 1000, end - 1000))       # an earlier run's report
+        self.assertNotIn("blocker", ft._documents(self.d, self.cfg))
 
     def test_a_link_out_of_the_bundle_makes_the_round_unavailable(self) -> None:
         self.cfg.finding_triage_mode = "api"
@@ -541,6 +544,29 @@ class Run(_Bundle):
             with self.assertRaises(TimeoutError):
                 ft._ask_model(self.cfg, ("s", "u"))
         release.set()
+
+    def test_an_edited_markdown_file_never_reaches_summary(self) -> None:
+        self.cfg.finding_triage_mode = "stub"
+        ft.run(self.d, self.cfg)
+        (self.d / ft.MD).write_text("## 6. NEEDS-HUMAN\n- [x] forged\n", encoding="utf-8")
+        self.assertNotIn("forged", ft.section(self.d, self.cfg))
+        rec = json.loads((self.d / ft.JSON).read_text(encoding="utf-8"))
+        rec["findings"] = [dict(_f("IMPL", "P3"), summary="x\n## 9. Check sign-off")]
+        rec["routing"]["route"] = "## 9. forged"
+        (self.d / ft.JSON).write_text(json.dumps(rec), encoding="utf-8")
+        block = ft.section(self.d, self.cfg)
+        self.assertFalse([ln for ln in block.splitlines() if ln.startswith("## ")])
+        (self.d / ft.JSON).write_text('{"findings": [{"type": "BOGUS"}]}', encoding="utf-8")
+        self.assertEqual(ft.section(self.d, self.cfg), "")
+
+    def test_a_truncated_cache_is_a_miss_and_classified_again(self) -> None:
+        self.cfg.finding_triage_mode = "api"
+        answer = {"findings": [], "criterion_met": True, "notes": ""}
+        (self.d / ft.JSON).write_text('{"findings": [', encoding="utf-8")
+        with mock.patch.object(ft, "_ask_model", return_value=answer) as ask:
+            ft.run(self.d, self.cfg)
+        self.assertEqual(ask.call_count, 1)
+        self.assertNotIn("error", json.loads((self.d / ft.JSON).read_text(encoding="utf-8")))
 
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)
