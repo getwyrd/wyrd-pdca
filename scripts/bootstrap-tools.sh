@@ -85,14 +85,18 @@ if [ "$CHECK_ONLY" = 0 ]; then
       curl -fsSL https://bootstrap.pypa.io/get-pip.py | "$ROOT/.venv/bin/python"
     fi
   fi
-  # The finding triage's SDK (getwyrd/wyrd-pdca, #1151 prototype) only when pdca.toml asks
-  # for it: [finding_triage].mode = "api". Off/stub need nothing extra.
-  EXTRAS=""
-  if "$PYTHON" -c 'import sys, tomllib; d = tomllib.load(open(sys.argv[1], "rb")); sys.exit(0 if d.get("finding_triage", {}).get("mode") == "api" else 1)' "$ROOT/pdca.toml" 2>/dev/null; then
-    EXTRAS="[triage]"
-  fi
-  "$ROOT/.venv/bin/pip" install -q -e "$ROOT$EXTRAS"
+  "$ROOT/.venv/bin/pip" install -q -e "$ROOT"
   say INSTALLED "console script" "(.venv/bin — see pyproject [project.scripts])"
+  # The finding triage's SDK (getwyrd/wyrd-pdca, #1151 prototype) only when pdca.toml asks
+  # for it: [finding_triage].mode = "api". Optional and separate, so a failed download only
+  # warns: the triage then shows "unavailable" and nothing else is affected.
+  if "$PYTHON" -c 'import sys, tomllib; d = tomllib.load(open(sys.argv[1], "rb")); sys.exit(0 if d.get("finding_triage", {}).get("mode") == "api" else 1)' "$ROOT/pdca.toml" 2>/dev/null; then
+    if "$ROOT/.venv/bin/pip" install -q -e "$ROOT[triage]"; then
+      say INSTALLED "finding-triage SDK" "(anthropic)"
+    else
+      say WARN "finding-triage SDK" "install failed; the triage will show as unavailable"
+    fi
+  fi
 fi
 
 # PATH link: expose the console script on PATH. Gate rows spawn the CLI by bare name

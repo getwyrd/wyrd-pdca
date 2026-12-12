@@ -139,14 +139,18 @@ def _today(d: Path, cfg: Config) -> str:
     """What today's rule decides, with the same conditions as ``flow._maybe_auto_iterate``:
     auto-iterate on, the §6 items eligible (``autoiterate.eligible``), budget left."""
     try:
-        from . import assemble, autoiterate
+        from . import assemble, autoiterate, leaves
         if not cfg.auto_iterate:
             return f"{STOP} (auto-iterate is off)"
+        if leaves.signoff_decision(d):
+            return f"{STOP} (a sign-off decision is already recorded)"
         if not autoiterate.eligible(assemble.collect_needs_human(d, cfg)):
             return STOP
         spent = autoiterate.count(d)
         if spent >= cfg.max_auto_iters:
             return f"{STOP} (auto-iterate budget spent, {spent}/{cfg.max_auto_iters})"
+        if autoiterate.ledger_problem(d):
+            return f"{STOP} (the deferred-findings ledger is unreadable)"
         return REBUILD
     except Exception as exc:  # noqa: BLE001 — shadow comparison only, never fatal
         return f"unknown ({type(exc).__name__})"
@@ -163,11 +167,24 @@ def _evidence_mtime(d: Path) -> float:
     return max((p.stat().st_mtime for p in _evidence(d) if p.is_file()), default=0.0)
 
 
-def _documents(d: Path) -> str:
+def _open_items(d: Path, cfg: Config) -> str:
+    """The driver's own §6 list, so the model sees findings that live only in structured
+    records (a flaky gating gate, a pending settled row), not in the markdown it reads."""
+    from . import assemble
+    try:
+        items = assemble.collect_needs_human(d, cfg)
+    except Exception:  # noqa: BLE001 — best effort; the documents still follow
+        return ""
+    lines = [f"- [{i.kind}] {i.text}" for i in items]
+    return ('<document name="open-items (the driver\'s §6 list)">\n'
+            + ("\n".join(lines) or "(none)") + "\n</document>")
+
+
+def _documents(d: Path, cfg: Config) -> str:
     names = ["brief.md", "check-gates.md", "check-review.md"]
     names += sorted(p.name for p in d.glob("check-advisory-*.md"))
     names += ["build-notes.md", "size-signal.json"]
-    parts = []
+    parts = [_open_items(d, cfg)]
     for n in names:
         p = d / n
         if p.is_file():
@@ -186,14 +203,17 @@ def _ask_model(d: Path, cfg: Config) -> dict:
     import anthropic  # optional dependency: pip install -e '.[triage]'
     rubric = (cfg.root / RUBRIC).read_text(encoding="utf-8")
     key = _key(cfg)
-    client = anthropic.Anthropic(api_key=key) if key else anthropic.Anthropic()
+    # Bounded: a slow or hung endpoint must fall back to "unavailable" quickly, not hold
+    # the handover. A real round took 35 s (bundle 1194).
+    opts = {"timeout": 240.0, "max_retries": 1}
+    client = anthropic.Anthropic(api_key=key, **opts) if key else anthropic.Anthropic(**opts)
     resp = client.messages.create(
         model=cfg.finding_triage_model,
         max_tokens=16000,
         system=_TASK.replace("{rubric}", rubric),
         output_config={"effort": cfg.finding_triage_effort,
                        "format": {"type": "json_schema", "schema": SCHEMA}},
-        messages=[{"role": "user", "content": _documents(d) + "\n\nTriage this round's open findings."}],
+        messages=[{"role": "user", "content": _documents(d, cfg) + "\n\nTriage this round's open findings."}],
     )
     if resp.stop_reason != "end_turn":
         raise RuntimeError(f"model stopped with {resp.stop_reason}")
@@ -248,8 +268,10 @@ def run(d: Path, cfg: Config) -> None:
     try:
         if out.is_file() and md.is_file() and min(out.stat().st_mtime, md.stat().st_mtime) \
                 >= _evidence_mtime(d):
-            return  # already triaged on this evidence (a resumed Check re-enters here)
-    except OSError:
+            cached = json.loads(out.read_text(encoding="utf-8"))
+            if cached.get("mode") == cfg.finding_triage_mode and not cached.get("error"):
+                return  # already triaged on this evidence (a resumed Check re-enters here)
+    except (OSError, ValueError):
         pass  # unreadable cache: triage again
     try:
         if cfg.finding_triage_mode == "stub":
@@ -258,6 +280,7 @@ def run(d: Path, cfg: Config) -> None:
             result = _ask_model(d, cfg)
         result["routing"] = route(result["findings"], _gating_red(d))
         result["today"] = _today(d, cfg)
+        result["mode"] = cfg.finding_triage_mode
         text = render(result)
     except Exception as exc:  # noqa: BLE001 — shadow mode must never stop a round
         result = {"error": f"{type(exc).__name__}: {exc}"}

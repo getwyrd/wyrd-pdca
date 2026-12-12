@@ -207,6 +207,33 @@ class Run(_Bundle):
                 mock.patch("pdca_harness.autoiterate.count", return_value=0):
             self.assertEqual(ft._today(self.d, self.cfg), ft.REBUILD)
 
+    def test_a_stub_or_failed_triage_is_redone_when_the_api_works(self) -> None:
+        self.cfg.finding_triage_mode = "stub"
+        ft.run(self.d, self.cfg)
+        self.cfg.finding_triage_mode = "api"
+        answer = {"findings": [], "criterion_met": True, "notes": ""}
+        with mock.patch.object(ft, "_ask_model", side_effect=RuntimeError("no key")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            ft.run(self.d, self.cfg)          # mode changed: not served from the stub cache
+        with mock.patch.object(ft, "_ask_model", return_value=answer) as ask:
+            ft.run(self.d, self.cfg)          # the failure is not a finished triage
+        self.assertEqual(ask.call_count, 1)
+
+    def test_the_model_sees_the_drivers_own_open_items(self) -> None:
+        fake = [mock.Mock(kind="HUMAN", text="C4 gate flaky: failed, then passed")]
+        with mock.patch.object(assemble, "collect_needs_human", return_value=fake):
+            docs = ft._documents(self.d, self.cfg)
+        self.assertIn("C4 gate flaky", docs)
+
+    def test_today_reports_stop_when_a_decision_is_already_recorded(self) -> None:
+        self.cfg.auto_iterate = True
+        with mock.patch("pdca_harness.leaves.signoff_decision", return_value="accept"):
+            self.assertIn("already recorded", ft._today(self.d, self.cfg))
+        with mock.patch("pdca_harness.autoiterate.eligible", return_value=True), \
+                mock.patch("pdca_harness.autoiterate.count", return_value=0), \
+                mock.patch("pdca_harness.autoiterate.ledger_problem", return_value="bad"):
+            self.assertIn("unreadable", ft._today(self.d, self.cfg))
+
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)
         self.assertIn(ft.MD, state.DOWNSTREAM_OF_BRIEF)
