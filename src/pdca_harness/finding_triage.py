@@ -220,7 +220,9 @@ def _wrap(name: str, body: str) -> str:
 
 
 def _documents(d: Path, cfg: Config) -> str:
-    names = ["brief.md", "check-gates.md", "check-review.md"]
+    # review-batch.md: the T4 batch review's individual findings (scripts/review-branch); the
+    # gate table keeps only the first line of its evidence.
+    names = ["brief.md", "check-gates.md", "review-batch.md", "check-review.md"]
     names += sorted(p.name for p in d.glob("check-advisory-*.md"))
     names += ["build-notes.md", "size-signal.json"]
     parts = [_open_items(d, cfg)]
@@ -374,11 +376,13 @@ def refresh_summary(d: Path, cfg: Config) -> None:
     p = d / "SUMMARY.md"
     try:
         text = p.read_text(encoding="utf-8")
+        # The LAST §6 heading, as signoff reads it: §5 quotes reviewer text verbatim, which
+        # may itself contain a "## 6. NEEDS-HUMAN" line.
         i5 = text.find("\n## 5.")
-        i6 = text.find(_SECTION6, max(i5, 0))
-        if i5 < 0 or i6 < 0:
+        i6 = text.rfind(_SECTION6)
+        if i5 < 0 or i6 < i5:
             return
-        start = text.find("\n" + _HEADING, i5, i6)
+        start = text.rfind("\n" + _HEADING, i5, i6)
         # Laid out exactly as assembly lays it out (block, blank line, §6), so a refreshed
         # SUMMARY is byte for byte what assembly would write there.
         pre = text[:start] if start >= 0 else text[:i6]

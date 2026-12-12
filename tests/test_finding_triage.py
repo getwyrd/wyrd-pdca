@@ -318,13 +318,14 @@ class Run(_Bundle):
     def test_a_round_auto_iterate_rebuilds_is_triaged_before_its_archive(self) -> None:
         from pdca_harness import flow
         self.cfg.auto_iterate = True
+        self.cfg.finding_triage_mode = "stub"
         order = []
         with mock.patch.object(flow.state, "state", return_value=flow.state.AWAITING_SIGNOFF), \
                 mock.patch.object(flow.leaves, "signoff_decision", return_value=""), \
                 mock.patch.object(flow.assemble, "collect_needs_human", return_value=[]), \
                 mock.patch.object(flow.autoiterate, "eligible", return_value=True), \
                 mock.patch.object(flow.autoiterate, "count", return_value=0), \
-                mock.patch.object(ft, "run", side_effect=lambda *a: order.append("triage") or True), \
+                mock.patch.object(ft, "run", side_effect=lambda *a: order.append("triage") or False), \
                 mock.patch.object(ft, "refresh_summary",
                                   side_effect=lambda *a: order.append("refresh")), \
                 mock.patch.object(flow.autoiterate, "write_decision",
@@ -335,6 +336,7 @@ class Run(_Bundle):
                 flow._maybe_auto_iterate(self.cfg, self.d, by="t", today="d", apply_now=False)
             except Exception:  # noqa: BLE001 — only the order up to the decision matters
                 pass
+        # Refreshed even when run() reports no change (a cache hit after an interruption).
         self.assertEqual(order[:3], ["triage", "refresh", "decision"])
 
     def test_a_failed_triage_is_not_retried_in_the_same_process(self) -> None:
@@ -379,6 +381,27 @@ class Run(_Bundle):
         self.assertNotEqual(before, refreshed)
         assemble.assemble_summary(self.d, self.cfg)   # what assembly itself writes
         self.assertEqual(refreshed, (self.d / "SUMMARY.md").read_text(encoding="utf-8"))
+
+    def test_batch_review_findings_reach_the_model(self) -> None:
+        (self.d / "review-batch.md").write_text("- blocker: deadline at x.rs:142\n",
+                                                encoding="utf-8")
+        self.assertIn("deadline at x.rs:142", ft._documents(self.d, self.cfg))
+
+    def test_refresh_ignores_a_section6_heading_quoted_inside_section5(self) -> None:
+        self.cfg.finding_triage_mode = "stub"
+        (self.d / "check-review.md").write_text(
+            "quoted:\n\n## 6. NEEDS-HUMAN — not the real one\n\nend of review\n",
+            encoding="utf-8")
+        ft.run(self.d, self.cfg)
+        assemble.assemble_summary(self.d, self.cfg)
+        assembled = (self.d / "SUMMARY.md").read_text(encoding="utf-8")
+        self.cfg.auto_iterate = not self.cfg.auto_iterate   # change the rendered block
+        ft.run(self.d, self.cfg)
+        ft.refresh_summary(self.d, self.cfg)
+        refreshed = (self.d / "SUMMARY.md").read_text(encoding="utf-8")
+        assemble.assemble_summary(self.d, self.cfg)
+        self.assertEqual(refreshed, (self.d / "SUMMARY.md").read_text(encoding="utf-8"))
+        self.assertNotEqual(refreshed, assembled)
 
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)

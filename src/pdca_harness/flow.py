@@ -384,8 +384,11 @@ def _maybe_auto_iterate(
     # The round is about to be archived: make sure its shadow triage exists (a no-op when
     # Check already triaged this input; needed when settled rows deferred it), and that the
     # SUMMARY archived with it shows the current block in §5. Only that block is swapped:
-    # re-assembling would reset §6 boxes the human may already have ticked.
-    if finding_triage.run(d, cfg):
+    # re-assembling would reset §6 boxes the human may already have ticked. Refreshed even
+    # on a cache hit (an earlier run may have stopped between the two); a no-op when
+    # SUMMARY already carries this block.
+    if finding_triage.enabled(cfg):
+        finding_triage.run(d, cfg)
         finding_triage.refresh_summary(d, cfg)
     try:
         autoiterate.write_decision(d, items)
