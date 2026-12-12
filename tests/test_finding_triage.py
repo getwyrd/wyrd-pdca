@@ -479,12 +479,18 @@ class Run(_Bundle):
                          "gating": True, "log": "gate-logs/T4-batch-review.log",
                          "duration_secs": 100}]}
         (self.d / "check-gates.json").write_text(json.dumps(rec), encoding="utf-8")
+        prev = logs / "C4-ci.log"                    # the row before T4
+        prev.write_text("ok\n", encoding="utf-8")
+        rec["rows"].insert(0, {"check": "C4", "rule_id": "C4-ci", "result": "pass",
+                               "log": "gate-logs/C4-ci.log"})
+        (self.d / "check-gates.json").write_text(json.dumps(rec), encoding="utf-8")
         rb = self.d / "review-batch.md"
         rb.write_text("- blocker\n", encoding="utf-8")
         end = log.stat().st_mtime
-        os.utime(rb, (end - 50, end - 50))           # inside the run
+        os.utime(prev, (end - 300, end - 300))       # C4 ended long before T4's log was saved
+        os.utime(rb, (end - 250, end - 250))         # inside T4, whatever its duration says
         self.assertIn("blocker", ft._documents(self.d, self.cfg))
-        os.utime(rb, (end - 1000, end - 1000))       # an earlier run's report
+        os.utime(rb, (end - 1000, end - 1000))       # an earlier Check's report
         self.assertNotIn("blocker", ft._documents(self.d, self.cfg))
 
     def test_a_link_out_of_the_bundle_makes_the_round_unavailable(self) -> None:
@@ -571,6 +577,7 @@ class Run(_Bundle):
     def test_a_resumed_auto_decision_gets_its_triage_before_it_is_applied(self) -> None:
         from pdca_harness import flow, leaves
         self.cfg.auto_iterate = True
+        self.cfg.finding_triage_mode = "stub"
         (self.d / leaves.SIGNOFF_DECISION).write_text("iterate-do\nAuto-iterate…\n", encoding="utf-8")
         ft.write_pending(self.d, 1)
         with mock.patch.object(flow.state, "state", return_value=flow.state.AWAITING_SIGNOFF), \
@@ -606,6 +613,24 @@ class Run(_Bundle):
             flow._shadow_triage(self.cfg, self.d, spent=2)
         self.assertEqual(seen, [2])
         self.assertFalse((self.d / ft.PENDING).exists())
+
+    def test_a_damaged_marker_is_ignored(self) -> None:
+        from pdca_harness import leaves
+        (self.d / leaves.SIGNOFF_DECISION).write_text("iterate-do\n", encoding="utf-8")
+        h = ft._decision_hash(self.d)
+        for spent in ("1e309", "-1", "true", '"2"', "2.5"):
+            (self.d / ft.PENDING).write_text(f'{{"spent": {spent}, "decision": "{h}"}}',
+                                             encoding="utf-8")
+            self.assertIsNone(ft.pending_for_decision(self.d), spent)
+
+    def test_the_standing_validation_row_is_not_sent_as_a_finding(self) -> None:
+        rows = [mock.Mock(kind=assemble.STANDING, text="Validation — fitness-to-purpose"),
+                mock.Mock(kind=assemble.HUMAN, text="a real scope call")]
+        with mock.patch.object(assemble, "collect_needs_human", return_value=rows), \
+                mock.patch.object(assemble, "_deferred_needs_human", return_value=[]):
+            items = ft._open_items(self.d, self.cfg)
+        self.assertIn("a real scope call", items)
+        self.assertNotIn("fitness-to-purpose", items)
 
     def test_a_marker_that_cannot_be_removed_never_stops_auto_iterate(self) -> None:
         from pdca_harness import flow

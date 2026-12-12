@@ -362,7 +362,8 @@ def _maybe_auto_iterate(
     # it — would be silently replaced by an `iterate-do` the human never gave. Declining also
     # spends no budget on a bundle that is already decided: the sign-off paths apply it.
     recorded = leaves.signoff_decision(d)
-    spent_then = finding_triage.pending_for_decision(d) if recorded else None
+    spent_then = (finding_triage.pending_for_decision(d)
+                  if recorded and finding_triage.enabled(cfg) else None)
     if spent_then is not None:
         # Auto-iterate's own decision (the marker names it by hash), from a run interrupted
         # before its shadow triage finished: finish it before the sign-off path applies and

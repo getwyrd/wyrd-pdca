@@ -79,7 +79,10 @@ end it.
 
 List every open finding that matters, from every source (gates, the reviewer, the advisory \
 reviewers), once each, and give each a type and a priority exactly as the rubric below \
-defines them. Do not decide what the round does next: fixed code routes it from your list.
+defines them. Do not decide what the round does next: fixed code routes it from your list. \
+The reviewer's "Validation — fitness-to-purpose" NEEDS-HUMAN row is a standing reminder that \
+the human validates every round; it is not a finding, so leave it out unless it states a \
+concrete objection, which is then a finding like any other.
 
 For each finding: summary and why in one sentence each; path_line where the documents give \
 one; source = the gate or reviewer it came from. For DESIGN P2/P3, put in decision the choice \
@@ -200,8 +203,9 @@ def _open_items(d: Path, cfg: Config) -> str:
     # The Pass B marker is present while settle() triages, just before it finishes and
     # removes it; here it would read as an interrupted round, which it is not. (A genuinely
     # interrupted round is resumed through settle() before any triage runs.)
+    # STANDING rows (the reviewer's mandatory Validation reminder) are not findings.
     lines = [f"- [{i.kind}] {i.text}" for i in items
-             if not i.text.startswith(_SETTLE_MARKER_ITEM)]
+             if not i.text.startswith(_SETTLE_MARKER_ITEM) and i.kind != assemble.STANDING]
     # …plus the HUMAN findings an earlier auto-iterate round deferred (#409): assembly adds
     # them to §6 from the ledger, and a clean rebuild may not raise them again.
     try:
@@ -277,10 +281,17 @@ def _from_current_t4(d: Path, p: Path) -> bool:
             # report newer than this attempt's patch.diff.
             patch = d / "patch.diff"
             return patch.is_file() and p.stat().st_mtime >= patch.stat().st_mtime
-        end, took = log.stat().st_mtime, float(row.get("duration_secs") or 0)
-        # No slack at the start: a report from before this run (one a quick retry did not
-        # rewrite) must fall outside. The run's own timing brackets the report it writes.
-        return end - took <= p.stat().st_mtime <= end + 5
+        end = log.stat().st_mtime
+        # Rows run one after another and each log is saved as its row ends, so the newest
+        # other log saved before T4's marks a moment before T4 started (no duration
+        # arithmetic, which a delay in saving the log would skew). Logs saved after T4's
+        # (Pass B's settled rows) do not count. No earlier log: this attempt's patch.diff.
+        before = [q.stat().st_mtime for r in rows if isinstance(r, dict) and r is not row
+                  and r.get("log") and (q := _inside(d, str(r["log"]))) is not None
+                  and q.stat().st_mtime <= end]
+        patch = d / "patch.diff"
+        start = max(before) if before else (patch.stat().st_mtime if patch.is_file() else end)
+        return start <= p.stat().st_mtime <= end + 5
     except (OSError, ValueError, AttributeError, StopIteration, TypeError):
         return False
 
@@ -457,8 +468,10 @@ def pending_for_decision(d: Path) -> int | None:
     else None. A marker beside any other decision (a human's, written later) is ignored."""
     try:
         m = json.loads((d / PENDING).read_text(encoding="utf-8"))
-        if isinstance(m, dict) and m.get("decision") == _decision_hash(d):
-            return int(m["spent"])
+        spent = m.get("spent") if isinstance(m, dict) else None
+        if (isinstance(spent, int) and not isinstance(spent, bool) and spent >= 0
+                and m.get("decision") == _decision_hash(d)):
+            return spent
     except (OSError, ValueError, KeyError, TypeError):
         pass
     return None
