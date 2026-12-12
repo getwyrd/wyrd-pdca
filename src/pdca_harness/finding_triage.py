@@ -267,13 +267,18 @@ def _from_current_t4(d: Path, p: Path) -> bool:
     report the run did not rewrite (it stopped early, or this round has no T4 row, as a
     close round) is an older attempt's and is left out."""
     try:
-        rows = json.loads((d / "check-gates.json").read_text(encoding="utf-8")).get("rows", [])
+        gates = d / "check-gates.json"
+        rows = json.loads(gates.read_text(encoding="utf-8")).get("rows", [])
         row = next(r for r in rows if isinstance(r, dict)
-                   and "batch-review" in str(r.get("rule_id", "")) and r.get("log"))
-        log = _inside(d, str(row["log"]))
-        if log is None:
-            return False
-        end, took = log.stat().st_mtime, float(row.get("duration_secs") or 0)
+                   and "batch-review" in str(r.get("rule_id", "")))
+        log = _inside(d, str(row["log"])) if row.get("log") else None
+        if log is not None:
+            end, took = log.stat().st_mtime, float(row.get("duration_secs") or 0)
+        else:
+            # The row's log could not be saved (log_error): fall back to the whole gate
+            # run, which ends when check-gates.json is written and lasts its rows' total.
+            end = gates.stat().st_mtime
+            took = sum(float(r.get("duration_secs") or 0) for r in rows if isinstance(r, dict))
         return end - took - 5 <= p.stat().st_mtime <= end + 5
     except (OSError, ValueError, AttributeError, StopIteration, TypeError):
         return False
@@ -422,6 +427,12 @@ def _atomic_write(p: Path, text: str) -> None:
     tmp.unlink(missing_ok=True)
     tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, p)
+
+
+#: Written by flow right after auto-iterate records its decision, removed once the shadow
+#: triage of that round is in SUMMARY. Driver-owned proof, for a resumed run, that a
+#: recorded decision is auto-iterate's own; it holds the budget that decision was made on.
+PENDING = "finding-triage-pending"
 
 
 #: Inputs whose triage failed in THIS process: not retried until the next invocation, so an

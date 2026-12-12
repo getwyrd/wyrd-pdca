@@ -456,6 +456,19 @@ class Run(_Bundle):
         (self.d / "check-advisory-evil.md").symlink_to(secret)
         self.assertNotIn("TOP SECRET", ft._documents(self.d, self.cfg))
 
+    def test_a_batch_report_counts_when_its_t4_log_was_not_saved(self) -> None:
+        rec = {"rows": [{"check": "T4 batch", "rule_id": "T4-batch-review", "result": "pass",
+                         "gating": True, "log_error": "disk full", "duration_secs": 100}]}
+        gj = self.d / "check-gates.json"
+        gj.write_text(json.dumps(rec), encoding="utf-8")
+        rb = self.d / "review-batch.md"
+        rb.write_text("- blocker\n", encoding="utf-8")
+        end = gj.stat().st_mtime
+        os.utime(rb, (end - 50, end - 50))
+        self.assertIn("blocker", ft._documents(self.d, self.cfg))
+        os.utime(rb, (end - 1000, end - 1000))
+        self.assertNotIn("blocker", ft._documents(self.d, self.cfg))
+
     def test_only_a_batch_report_from_this_t4_run_is_used(self) -> None:
         logs = self.d / "gate-logs"
         logs.mkdir(exist_ok=True)
@@ -513,24 +526,47 @@ class Run(_Bundle):
     def test_a_resumed_auto_decision_gets_its_triage_before_it_is_applied(self) -> None:
         from pdca_harness import flow
         self.cfg.auto_iterate = True
-        self.cfg.finding_triage_mode = "stub"
+        (self.d / ft.PENDING).write_text("1\n", encoding="utf-8")
         with mock.patch.object(flow.state, "state", return_value=flow.state.AWAITING_SIGNOFF), \
                 mock.patch.object(flow.leaves, "signoff_decision", return_value="iterate-do"), \
-                mock.patch.object(flow.leaves, "signoff_rationale",
-                                  return_value="Auto-iterate (round 2): rebuilding for …"), \
-                mock.patch.object(flow.autoiterate, "count", return_value=2), \
                 mock.patch.object(flow, "_shadow_triage") as shadow, \
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertFalse(flow._maybe_auto_iterate(self.cfg, self.d, by="t", today="d",
                                                       apply_now=False))
         shadow.assert_called_once_with(self.cfg, self.d, spent=1)
 
+    def test_a_failed_decision_leaves_no_marker(self) -> None:
+        from pdca_harness import flow
+        self.cfg.auto_iterate = True
+        self.cfg.finding_triage_mode = "stub"
+        with mock.patch.object(flow.state, "state", return_value=flow.state.AWAITING_SIGNOFF), \
+                mock.patch.object(flow.leaves, "signoff_decision", return_value=""), \
+                mock.patch.object(flow.assemble, "collect_needs_human", return_value=[]), \
+                mock.patch.object(flow.autoiterate, "eligible", return_value=True), \
+                mock.patch.object(flow.autoiterate, "count", return_value=0), \
+                mock.patch.object(flow.autoiterate, "write_decision",
+                                  side_effect=flow.autoiterate.DeferredLedgerUnreadable("x")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(flow._maybe_auto_iterate(self.cfg, self.d, by="t", today="d",
+                                                      apply_now=False))
+        self.assertFalse((self.d / ft.PENDING).exists())
+
+    def test_the_marker_is_removed_once_the_triage_is_in_summary(self) -> None:
+        from pdca_harness import flow
+        self.cfg.finding_triage_mode = "stub"
+        (self.d / ft.PENDING).write_text("2\n", encoding="utf-8")
+        with mock.patch.object(ft, "run") as run:
+            flow._shadow_triage(self.cfg, self.d, spent=2)
+        run.assert_called_once_with(self.d, self.cfg, today=ft.REBUILD, spent=2)
+        self.assertFalse((self.d / ft.PENDING).exists())
+
     def test_a_human_decision_is_not_triaged_as_an_auto_one(self) -> None:
         from pdca_harness import flow
         self.cfg.auto_iterate = True
         with mock.patch.object(flow.state, "state", return_value=flow.state.AWAITING_SIGNOFF), \
                 mock.patch.object(flow.leaves, "signoff_decision", return_value="iterate-do"), \
-                mock.patch.object(flow.leaves, "signoff_rationale", return_value="human why"), \
+                mock.patch.object(flow.leaves, "signoff_rationale",
+                                  return_value="Auto-iterate (round 1): a human's own words"), \
                 mock.patch.object(flow, "_shadow_triage") as shadow, \
                 contextlib.redirect_stderr(io.StringIO()):
             flow._maybe_auto_iterate(self.cfg, self.d, by="t", today="d", apply_now=False)
