@@ -1,0 +1,5 @@
+- NEEDS-HUMAN [impl] — `crates/custodian/src/reconstruction/staged.rs:574`: Add seeded Tier-0 coverage for the new in-place mark deletion and adoption behavior. The added regressions use scripted Tokio/redb interleavings (`crates/custodian/tests/staged_in_place_marks.rs:1043`); the existing seeded staged-replace scenario loses fragment 2 from server 3 and adopts it on server 2 (`crates/dst/tests/custodian.rs:4901`, `crates/dst/tests/custodian.rs:5059`), so it never exercises this branch. Extend that campaign with an in-place destination, a stale mark, and racing fences/GC, asserting that a position still named has no stale mark and survives reader grace. The rubric requires seeded coverage for a new destructive/concurrent path. This consolidates the three duplicate findings in the frozen T4 batch-review log.
+
+No additional introduced runtime correctness bugs or actionable reuse, simplification, or efficiency findings identified. Reviewed the target source and frozen gate evidence; no tests were rerun. The recorded regression run passes all 14 tests with the fix and fails 10 without it.
+
+<!-- pdca:leaf-complete -->

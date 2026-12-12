@@ -1,0 +1,5 @@
+- NEEDS-HUMAN [impl] — `crates/core/src/metadata/retirement.rs:280`: The newly supported segmented-overwrite path returns the installed retirement batch without checking its final budget. With 495 live replacement-chunk leases, the inode CAS/put plus lease guards total 497 operations (`crates/core/src/metadata/ops.rs:509`); `install` adds two gate preconditions, the obligation precondition and its put (`crates/core/src/metadata/retirement.rs:461`), yielding 501 against `MAX_BATCH_OPS = 500`. The replacement's guards alone fit, so this is within the brief's scope. Validate the completed routed batch against both budgets and refuse an oversized batch before committing; add a segmented-overwrite boundary test with 494/495 replacement chunks. This confirms the frozen T4 review finding; exceeding the budget erodes the intended backend transaction margin.
+
+No additional correctness or reuse/simplification findings. Reviewed the target source and frozen gate evidence; no tests were rerun and no target files were changed.
+
+<!-- pdca:leaf-complete -->

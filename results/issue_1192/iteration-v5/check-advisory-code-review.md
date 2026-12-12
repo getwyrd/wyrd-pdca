@@ -1,0 +1,6 @@
+- No correctness findings in this diff. The consumer owns the decoder and source (`crates/gateway-s3/src/streaming.rs:249`); transport completion is required (`crates/gateway-s3/src/streaming.rs:475`), and transport failures retain their cause while mapping to `400 IncompleteBody` (`crates/gateway-s3/src/streaming.rs:164`, `crates/gateway-s3/src/error.rs:263`). The new regressions exercise publication, cancellation, and completion behavior (`crates/server/tests/s3_aws_chunked_body_end.rs:340`, `crates/server/tests/s3_aws_chunked_body_end.rs:501`, `crates/server/tests/s3_aws_chunked_body_end.rs:789`).
+- No reuse, simplification, or efficiency findings. The patch removes the reader task/channel and reuses one transport-end check for both framing variants (`crates/gateway-s3/src/streaming.rs:254`, `crates/gateway-s3/src/streaming.rs:623`).
+
+Validation evidence: reviewed the supplied frozen logs; no tests were rerun. CI and the existing decoder suites passed. The new suite passed all seven tests with the fix; without it, six failed by assertion and the well-formed-body guard passed. Diff coverage reports 35/35 instrumentable changed lines executed. The request-body deadline remains explicitly deferred to #1191.
+
+<!-- pdca:leaf-complete -->

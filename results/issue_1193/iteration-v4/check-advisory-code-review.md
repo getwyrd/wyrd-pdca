@@ -1,0 +1,7 @@
+- NEEDS-HUMAN [impl] — `crates/server/src/multipart.rs:222`: validate the session's clock source before exposing `created_at_millis` as an epoch timestamp. The decoder accepts foreign-clock sessions, and `SessionRecord::created_at_millis` is explicitly logical time (`crates/core/src/multipart/session.rs:455`), whereas `ListedUpload::initiated` requires epoch milliseconds (`crates/gateway-core/src/lib.rs:612`). An otherwise valid listed session stamped at 1,000 ms under a logical clock therefore becomes `1970-01-01T00:00:01.000Z` at `crates/gateway-s3/src/multipart_listing.rs:332`. That invents an initiation date and can mislead clients selecting old uploads for cleanup. Check `clock_source()` against `WALL_CLOCK_SOURCE` before constructing the entry; return an explicit error for an unconvertible timestamp and cover that case with a canonical foreign-clock record. This confirms the clock-conversion finding in the frozen T4 log; it is one defect.
+
+No additional correctness or actionable reuse, simplification, or efficiency findings. The upload-id sort follows the existing seam contract at `crates/gateway-core/src/lib.rs:835`; changing that contract is outside this implementation review.
+
+Reviewed the target source and frozen gate evidence. CI and the eight-test red/green check passed; diff coverage was not measured. No builds or tests were rerun, and the target was not modified.
+
+<!-- pdca:leaf-complete -->

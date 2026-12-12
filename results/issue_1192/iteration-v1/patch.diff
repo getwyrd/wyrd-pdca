@@ -1,0 +1,830 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 0a6a2b6..da430dc 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -5044,7 +5044,6 @@ dependencies = [
+  "roxmltree",
+  "sha2",
+  "tokio",
+- "tokio-stream",
+  "tower 0.5.3",
+  "tracing",
+  "tracing-subscriber",
+diff --git a/crates/gateway-s3/Cargo.toml b/crates/gateway-s3/Cargo.toml
+index dbcb9e1..3d029a9 100644
+--- a/crates/gateway-s3/Cargo.toml
++++ b/crates/gateway-s3/Cargo.toml
+@@ -38,7 +38,6 @@ crc32c.workspace = true
+ roxmltree.workspace = true
+ # The runtime that hosts the listener and the bounded-channel decode/read tasks.
+ tokio.workspace = true
+-tokio-stream.workspace = true
+ 
+ [dev-dependencies]
+ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+diff --git a/crates/gateway-s3/src/error.rs b/crates/gateway-s3/src/error.rs
+index 6135614..16310ed 100644
+--- a/crates/gateway-s3/src/error.rs
++++ b/crates/gateway-s3/src/error.rs
+@@ -254,6 +254,14 @@ pub(crate) fn classify(err: &BoxError) -> (StatusCode, &'static str, String) {
+                 "the declared x-amz-checksum-* trailer does not match the streamed body"
+                     .to_string(),
+             ),
++            // The transport ended or failed before the body its `Content-Length` declares
++            // had arrived (#1192): a client fault, answered as the multipart body check
++            // answers a body that did not arrive whole. Never published.
++            streaming::StreamingError::IncompleteBody(_) => (
++                StatusCode::BAD_REQUEST,
++                "IncompleteBody",
++                "the request body did not arrive whole".to_string(),
++            ),
+         };
+     }
+     match err.downcast_ref::<GatewayError>() {
+diff --git a/crates/gateway-s3/src/streaming.rs b/crates/gateway-s3/src/streaming.rs
+index ea560fc..be87052 100644
+--- a/crates/gateway-s3/src/streaming.rs
++++ b/crates/gateway-s3/src/streaming.rs
+@@ -28,6 +28,20 @@
+ //! the object-store's streaming PUT
+ //! ([`wyrd_gateway_core::ObjectGateway::put_object_streaming`]).
+ //!
++//! The reader task is owned by the stream [`decode`] returns: dropping that stream aborts the
++//! task, and with it the request body it reads (#1192, AGENTS.md *Await discipline*). A write
++//! path that stops early (a store fault, a refused length) never leaves a reader waiting on a
++//! body nobody consumes.
++//!
++//! # Where the body ends (#1192)
++//! A body is accepted only when its transport has delivered exactly what its framing
++//! describes. After the terminating chunk (and, for a `-TRAILER` framing, its trailer block)
++//! the transport is read to its end: a byte past the framing is refused (→ HTTP 400
++//! `InvalidRequest`), and a transport that fails before its end, such as a connection closed
++//! short of its `Content-Length` (RFC 9112 §6.3 item 5), is refused as
++//! [`StreamingError::IncompleteBody`] (→ HTTP 400 `IncompleteBody`). Neither is ever a clean
++//! end, so the write path never commits a body its transport did not finish.
++//!
+ //! # Bounded per-chunk allocation (issue #364 carry-forward, iter-6 item 2)
+ //! A chunk must be buffered whole to verify its signature (the signature is computed over
+ //! the chunk data), so an *unbounded* declared chunk size is a pre-auth memory-amplification
+@@ -37,10 +51,10 @@
+ 
+ use std::fmt;
+ use std::pin::Pin;
++use std::task::{Context, Poll};
+ 
+ use bytes::Bytes;
+ use futures_util::{Stream, StreamExt};
+-use tokio_stream::wrappers::ReceiverStream;
+ use wyrd_traits::{BoxError, Result};
+ 
+ use crate::checksum::{self, RunningChecksum};
+@@ -99,6 +113,12 @@ pub enum StreamingError {
+     /// (necessarily) an authentication failure — the unsigned `-TRAILER` variant has no
+     /// signature to fail, only a checksum to mismatch.
+     ChecksumMismatch,
++    /// The transport carrying the body failed before its end (#1192): the connection closed
++    /// short of its `Content-Length`, or the body stream otherwise errored. The body did not
++    /// arrive whole, so it is never published. Carries the transport's own error text for the
++    /// log. Maps to HTTP 400 `IncompleteBody`, the answer the multipart body check already
++    /// gives a body that did not arrive whole.
++    IncompleteBody(String),
+ }
+ 
+ impl fmt::Display for StreamingError {
+@@ -114,6 +134,9 @@ impl fmt::Display for StreamingError {
+                     "declared x-amz-checksum-* trailer does not match the streamed body"
+                 )
+             }
++            StreamingError::IncompleteBody(why) => {
++                write!(f, "the request body did not arrive whole: {why}")
++            }
+         }
+     }
+ }
+@@ -192,7 +215,12 @@ pub type DecodedStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>;
+ ///
+ /// The task is spawned **lazily**, on the stream's first poll: a write path that refuses the
+ /// PUT from its headers (a declared length past its ceiling, #671) never polls, so not one
+-/// body byte is read for it.
++/// body byte is read for it. The returned stream owns the task: dropping it aborts the task
++/// (module doc), so the reader never outlives its consumer.
++///
++/// The stream ends cleanly only once the transport has ended right after the framing; a byte
++/// past it, or a transport that fails first, ends it with an error (module doc, *Where the
++/// body ends*).
+ pub fn decode<S>(source: S, ctx: StreamingContext) -> DecodedStream
+ where
+     S: Stream<Item = Result<Bytes>> + Send + Unpin + 'static,
+@@ -201,7 +229,7 @@ where
+         // A small bound so peak resident bytes stay O(chunk size): the decoder blocks here
+         // until the write path drains a decoded chunk.
+         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes>>(4);
+-        tokio::spawn(async move {
++        let task = tokio::spawn(async move {
+             let mut decoder = Decoder::new(source, ctx);
+             loop {
+                 match decoder.next_chunk().await {
+@@ -218,11 +246,37 @@ where
+                 }
+             }
+         });
+-        ReceiverStream::new(rx)
++        Decoding { rx, task }
+     });
+     Box::pin(started.flatten())
+ }
+ 
++/// A started decode: the reader task's channel, and the task itself, which this owns.
++///
++/// Dropping it aborts the task (AGENTS.md, *Await discipline*: a spawned helper is aborted on
++/// drop). The task notices a dropped receiver only when it next sends, so without this a
++/// reader waiting on a request body that sends nothing would keep that body, and its buffered
++/// bytes, alive after the write that read it had stopped (#1192). Aborting a task that has
++/// already ended does nothing.
++struct Decoding {
++    rx: tokio::sync::mpsc::Receiver<Result<Bytes>>,
++    task: tokio::task::JoinHandle<()>,
++}
++
++impl Stream for Decoding {
++    type Item = Result<Bytes>;
++
++    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
++        self.rx.poll_recv(cx)
++    }
++}
++
++impl Drop for Decoding {
++    fn drop(&mut self) {
++        self.task.abort();
++    }
++}
++
+ /// A stateful `aws-chunked` parser over a rolling byte buffer. Pulls from the inner stream
+ /// only as far as it needs to satisfy the next header line / chunk body, so a chunk that
+ /// spans several transport frames (or several chunks in one frame) both parse correctly.
+@@ -278,8 +332,8 @@ where
+ 
+     /// Top `buf` up with more body bytes — from the [`Self::pending`] tail of an earlier
+     /// oversized frame first, then from the next transport frame. Returns whether more
+-    /// data arrived (`false` once both are exhausted). A source error propagates
+-    /// unchanged.
++    /// data arrived (`false` once both are exhausted). A source error is the transport
++    /// failing before its end: it becomes [`StreamingError::IncompleteBody`] (#1192).
+     ///
+     /// `cap` is the parser buffer's bound for the current parse context
+     /// ([`MAX_BUF_SIZE`] for the chunk phases; the trailer section's remaining budget in
+@@ -315,7 +369,7 @@ where
+                 }
+                 Ok(true)
+             }
+-            Some(Err(err)) => Err(err),
++            Some(Err(err)) => Err(Box::new(StreamingError::IncompleteBody(err.to_string()))),
+             None => {
+                 self.eof = true;
+                 Ok(false)
+@@ -425,6 +479,11 @@ where
+                 self.consume_trailer(&trailer).await?;
+             } else {
+                 self.check_decoded_length()?;
++                // The body ends where its transport ends (#1192): a byte past the
++                // terminator is refused, and a transport that fails here is a body that did
++                // not arrive whole, never a clean end.
++                self.expect_transport_end("bytes present after the terminating aws-chunked chunk")
++                    .await?;
+             }
+             self.done = true;
+             return Ok(None);
+@@ -560,18 +619,25 @@ where
+ 
+         self.check_decoded_length()?;
+ 
+-        // No half-accept on trailing garbage either: pull once more (or until EOF) and
+-        // refuse if the client sent anything past the logical end of the aws-chunked body,
+-        // rather than silently dropping it.
++        // No half-accept on trailing garbage either.
++        self.expect_transport_end("bytes present after the aws-chunked trailer block")
++            .await
++    }
++
++    /// Read the transport to its end past the logical end of the body: pull until EOF (or
++    /// until a byte arrives) and refuse (→ HTTP 400, saying `what`) if the client sent
++    /// anything there, rather than silently dropping it. A transport that fails before its
++    /// end is [`StreamingError::IncompleteBody`] ([`Self::fill_bounded`]). Shared by both
++    /// framings (#1192; the `-TRAILER` path's refusal, #505).
++    async fn expect_transport_end(&mut self, what: &str) -> Result<()> {
+         while self.buf.is_empty() {
+             if !self.fill().await? {
+                 break;
+             }
+         }
+         if !self.buf.is_empty() {
+-            return Err(framing("bytes present after the aws-chunked trailer block"));
++            return Err(framing(what));
+         }
+-
+         Ok(())
+     }
+ 
+diff --git a/crates/server/tests/s3_aws_chunked_body_end.rs b/crates/server/tests/s3_aws_chunked_body_end.rs
+new file mode 100644
+index 0000000..6607b83
+--- /dev/null
++++ b/crates/server/tests/s3_aws_chunked_body_end.rs
+@@ -0,0 +1,583 @@
++//! An `aws-chunked` body ends where its transport ends, and the task that reads it stops with
++//! its consumer (#1192).
++//!
++//! The decoder (`wyrd_gateway_s3::streaming::decode`) is shared by every path that takes an
++//! `aws-chunked` body. Two faults lived in it:
++//!
++//! 1. Under the plain no-trailer framing (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`) it reported a
++//!    clean end at the terminating zero-length chunk without reading on. Bytes sent after the
++//!    terminator, inside the declared `Content-Length`, were dropped and the PUT answered `200`;
++//!    a body whose `Content-Length` declared more than its framing carried was committed
++//!    before the rest arrived, or whether or not it ever did.
++//! 2. Its reader task outlived its consumer: the decoded stream did not own it, and the task
++//!    noticed a dropped consumer only when it next had a chunk to send, so a quiet client kept
++//!    the request body alive.
++//!
++//! Legs A–C drive the real router, SigV4 verifier, decoder and PUT write path over a loopback
++//! listener, writing each request as raw bytes so the test controls the framing, the
++//! `Content-Length` and when the client stops sending. Legs D and E drive the public decoder
++//! directly with a source the test controls.
++//!
++//! Every request is built from the public SigV4 client primitives present on the base tree
++//! (`sign`, `sign_with_payload_hash`, `signing_key_for`, `crypto`), and the chunk signer is
++//! written here from those primitives (mirrors `s3_streaming_trailer.rs`), so the file builds
++//! unchanged against the base and its RED legs fail by assertion.
++
++#![forbid(unsafe_code)]
++// wall-clock exempt (test crate): SigV4 request dates against a live in-process server use
++// real wall time; nothing here mixes clock sources within one asserted lifecycle (#619).
++#![allow(clippy::disallowed_methods)]
++
++use std::net::SocketAddr;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::Arc;
++use std::time::{Duration, SystemTime};
++
++use bytes::Bytes;
++use futures_util::StreamExt;
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
++use tokio::net::{TcpListener, TcpStream};
++use wyrd_chunkstore_fs::FsChunkStore;
++use wyrd_coordination_mem::MemCoordination;
++use wyrd_gateway_s3::crypto::{hex, hmac_sha256, sha256};
++use wyrd_gateway_s3::sigv4::{
++    format_amz_date, sign, sign_with_payload_hash, signing_key_for, Credentials, StreamingContext,
++};
++use wyrd_gateway_s3::streaming::decode;
++use wyrd_gateway_s3::{S3Config, S3Gateway};
++use wyrd_metadata_redb::RedbMetadataStore;
++use wyrd_server::Gateway;
++use wyrd_traits::BoxError;
++
++const ACCESS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
++const SECRET_KEY: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
++const REGION: &str = "us-east-1";
++const SENTINEL: &str = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD";
++
++/// SHA-256 of the empty string, the fixed `Hash("")` line of every chunk string-to-sign.
++const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
++
++type Backend = Gateway<RedbMetadataStore, FsChunkStore, MemCoordination>;
++
++/// Start the S3 gateway on an ephemeral loopback port (mirrors
++/// `s3_streaming_trailer.rs::start_gateway`): a small store chunk size, so an object spans
++/// several store chunks, under the single-PUT ceiling of 158 × 8 = 1,264 bytes (#671).
++async fn start_gateway() -> (SocketAddr, tempfile::TempDir) {
++    let dir = tempfile::tempdir().expect("temp dir");
++    let gateway: Arc<Backend> = Arc::new(
++        Gateway::new(
++            RedbMetadataStore::in_memory().expect("redb"),
++            FsChunkStore::open(dir.path()).expect("fs store"),
++            MemCoordination::new(),
++        )
++        .with_chunk_size(8),
++    );
++    let config = S3Config::new(vec![Credentials {
++        access_key_id: ACCESS_KEY.to_string(),
++        secret_access_key: SECRET_KEY.to_string(),
++    }]);
++    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
++    let addr = listener.local_addr().expect("addr");
++    let server = S3Gateway::new(gateway, config);
++    tokio::spawn(async move {
++        server.serve(listener).await.expect("serve");
++    });
++    (addr, dir)
++}
++
++fn creds() -> Credentials {
++    Credentials {
++        access_key_id: ACCESS_KEY.to_string(),
++        secret_access_key: SECRET_KEY.to_string(),
++    }
++}
++
++/// A parsed answer: status, the S3 `<Code>` if the body carries one, and the body.
++#[derive(Debug)]
++struct Reply {
++    status: u16,
++    code: Option<String>,
++    body: Vec<u8>,
++}
++
++fn parse_response(raw: &[u8]) -> Reply {
++    let split = raw
++        .windows(4)
++        .position(|w| w == b"\r\n\r\n")
++        .unwrap_or_else(|| panic!("no header terminator in {:?}", String::from_utf8_lossy(raw)));
++    let head = String::from_utf8_lossy(&raw[..split]);
++    let status: u16 = head
++        .lines()
++        .next()
++        .and_then(|line| line.split_whitespace().nth(1))
++        .expect("status code")
++        .parse()
++        .expect("numeric status");
++    let raw_body = &raw[split + 4..];
++    let chunked = head.lines().any(|l| {
++        let l = l.to_ascii_lowercase();
++        l.starts_with("transfer-encoding:") && l.contains("chunked")
++    });
++    let body = if chunked {
++        dechunk(raw_body)
++    } else {
++        raw_body.to_vec()
++    };
++    let text = String::from_utf8_lossy(&body);
++    let code = text
++        .split_once("<Code>")
++        .and_then(|(_, rest)| rest.split_once("</Code>"))
++        .map(|(code, _)| code.to_string());
++    Reply { status, code, body }
++}
++
++/// Decode an HTTP/1.1 chunked-transfer body.
++fn dechunk(mut raw: &[u8]) -> Vec<u8> {
++    let mut out = Vec::new();
++    loop {
++        let line_end = raw
++            .windows(2)
++            .position(|w| w == b"\r\n")
++            .expect("chunk size line");
++        let size = usize::from_str_radix(String::from_utf8_lossy(&raw[..line_end]).trim(), 16)
++            .expect("hex chunk size");
++        raw = &raw[line_end + 2..];
++        if size == 0 {
++            break;
++        }
++        out.extend_from_slice(&raw[..size]);
++        raw = &raw[size + 2..];
++    }
++    out
++}
++
++/// The request head, with `content_length` as the declared `Content-Length`.
++fn head(
++    method: &str,
++    path: &str,
++    addr: SocketAddr,
++    headers: &[(String, String)],
++    content_length: usize,
++) -> Vec<u8> {
++    let mut request = format!("{method} {path} HTTP/1.1\r\nhost: {addr}\r\n");
++    for (name, value) in headers {
++        request.push_str(&format!("{name}: {value}\r\n"));
++    }
++    request.push_str(&format!("content-length: {content_length}\r\n"));
++    request.push_str("connection: close\r\n\r\n");
++    request.into_bytes()
++}
++
++/// Send one request whose whole wire body is `body` on a fresh connection and read the answer.
++async fn exchange(addr: SocketAddr, head: &[u8], body: &[u8]) -> Reply {
++    let mut stream = TcpStream::connect(addr).await.expect("connect");
++    stream.write_all(head).await.expect("write head");
++    stream.write_all(body).await.expect("write body");
++    stream.flush().await.expect("flush");
++    let mut raw = Vec::new();
++    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut raw))
++        .await
++        .expect("an answer within 10 s")
++        .expect("read response");
++    parse_response(&raw)
++}
++
++/// A signed GET of `path`.
++async fn get(addr: SocketAddr, path: &str) -> Reply {
++    let amz_date = format_amz_date(SystemTime::now());
++    let signed = sign(
++        "GET",
++        path,
++        "",
++        &addr.to_string(),
++        &amz_date,
++        b"",
++        &creds(),
++        REGION,
++        "s3",
++    );
++    let headers = vec![
++        ("authorization".to_string(), signed.authorization),
++        ("x-amz-date".to_string(), signed.amz_date),
++        ("x-amz-content-sha256".to_string(), signed.content_sha256),
++    ];
++    exchange(addr, &head("GET", path, addr, &headers, 0), b"").await
++}
++
++/// The material a client's chunk signer holds.
++struct ChunkSigner {
++    signing_key: [u8; 32],
++    date_time: String,
++    scope: String,
++}
++
++impl ChunkSigner {
++    /// The SigV4 chunk signature for `data` chained from `previous` (AWS "Transferring Payload
++    /// in Multiple Chunks"), written from the public `crypto` primitives.
++    fn sign(&self, previous: &str, data: &[u8]) -> String {
++        let string_to_sign = format!(
++            "AWS4-HMAC-SHA256-PAYLOAD\n{}\n{}\n{}\n{}\n{}",
++            self.date_time,
++            self.scope,
++            previous,
++            EMPTY_SHA256,
++            hex(&sha256(data))
++        );
++        hex(&hmac_sha256(&self.signing_key, string_to_sign.as_bytes()))
++    }
++
++    /// Frame `object` in `chunk`-byte signed chunks, then the terminating zero-length chunk
++    /// `0;chunk-signature=…\r\n\r\n` of the plain no-trailer framing.
++    fn frame(&self, seed: &str, object: &[u8], chunk: usize) -> Vec<u8> {
++        let mut out = Vec::new();
++        let mut prev = seed.to_string();
++        for data in object.chunks(chunk) {
++            prev = self.sign(&prev, data);
++            out.extend_from_slice(
++                format!("{:x};chunk-signature={prev}\r\n", data.len()).as_bytes(),
++            );
++            out.extend_from_slice(data);
++            out.extend_from_slice(b"\r\n");
++        }
++        prev = self.sign(&prev, b"");
++        out.extend_from_slice(format!("0;chunk-signature={prev}\r\n\r\n").as_bytes());
++        out
++    }
++}
++
++/// A signed no-trailer `aws-chunked` PutObject of `object` to `path`: its headers (without
++/// `Content-Length`, which each leg sets) and its complete framing.
++fn chunked_put(addr: SocketAddr, path: &str, object: &[u8]) -> (Vec<(String, String)>, Vec<u8>) {
++    let amz_date = format_amz_date(SystemTime::now());
++    let seed = sign_with_payload_hash(
++        "PUT",
++        path,
++        "",
++        &addr.to_string(),
++        &amz_date,
++        SENTINEL,
++        &creds(),
++        REGION,
++        "s3",
++    );
++    let seed_signature = seed
++        .authorization
++        .rsplit("Signature=")
++        .next()
++        .expect("authorization carries a Signature=")
++        .to_string();
++    let signer = ChunkSigner {
++        signing_key: signing_key_for(SECRET_KEY, &amz_date[..8], REGION, "s3"),
++        date_time: amz_date.clone(),
++        scope: format!("{}/{REGION}/s3/aws4_request", &amz_date[..8]),
++    };
++    let framed = signer.frame(&seed_signature, object, 128);
++    let headers = vec![
++        ("authorization".to_string(), seed.authorization),
++        ("x-amz-date".to_string(), seed.amz_date),
++        ("x-amz-content-sha256".to_string(), seed.content_sha256),
++        ("content-encoding".to_string(), "aws-chunked".to_string()),
++        (
++            "x-amz-decoded-content-length".to_string(),
++            object.len().to_string(),
++        ),
++    ];
++    (headers, framed)
++}
++
++fn object(seed: u32, len: u32) -> Vec<u8> {
++    (0..len).map(|i| ((i * 7 + seed) % 251) as u8).collect()
++}
++
++/// Asserts the key at `path` holds `before`: absent (`404 NoSuchKey`) or the prior bytes.
++async fn assert_unwritten(addr: SocketAddr, path: &str, before: Option<&[u8]>, what: &str) {
++    let reply = get(addr, path).await;
++    match before {
++        None => {
++            assert_eq!(
++                (reply.status, reply.code.as_deref()),
++                (404, Some("NoSuchKey")),
++                "{what}: the key must not be written"
++            );
++        }
++        Some(bytes) => {
++            assert_eq!(
++                reply.status, 200,
++                "{what}: the prior object must still be served"
++            );
++            assert_eq!(
++                reply.body, bytes,
++                "{what}: the prior object's bytes must be unchanged"
++            );
++        }
++    }
++}
++
++/// Write `object` at `path` with a well-formed body, for the legs that need a prior object.
++async fn put_whole(addr: SocketAddr, path: &str, object: &[u8]) {
++    let (headers, framed) = chunked_put(addr, path, object);
++    let reply = exchange(
++        addr,
++        &head("PUT", path, addr, &headers, framed.len()),
++        &framed,
++    )
++    .await;
++    assert_eq!(
++        reply.status, 200,
++        "the prior object must be written: {reply:?}"
++    );
++}
++
++/// **(A)** Bytes after the terminating chunk, counted in `Content-Length`, are refused `400
++/// InvalidRequest` and the key is not written: absent stays absent, a prior object stays.
++#[tokio::test]
++async fn bytes_after_the_terminating_chunk_are_refused_and_nothing_is_written() {
++    let (addr, _dir) = start_gateway().await;
++    let prior = object(1, 300);
++    put_whole(addr, "/wyrd-bucket/a-held", &prior).await;
++
++    for (path, before) in [
++        ("/wyrd-bucket/a-fresh", None),
++        ("/wyrd-bucket/a-held", Some(prior.as_slice())),
++    ] {
++        let (headers, mut framed) = chunked_put(addr, path, &object(2, 1000));
++        framed.extend_from_slice(b"extra");
++        let reply = exchange(
++            addr,
++            &head("PUT", path, addr, &headers, framed.len()),
++            &framed,
++        )
++        .await;
++        assert_eq!(
++            (reply.status, reply.code.as_deref()),
++            (400, Some("InvalidRequest")),
++            "{path}: five bytes after the terminator must be refused: {:?}",
++            String::from_utf8_lossy(&reply.body)
++        );
++        assert_unwritten(addr, path, before, "bytes after the terminator").await;
++    }
++}
++
++/// **(B)** A body 10 bytes shorter than its `Content-Length`: while the client holds its
++/// connection open after the terminator, no answer arrives and nothing is published; once it
++/// shuts down its write half the PUT is refused `400 IncompleteBody` and the key is not
++/// written.
++#[tokio::test]
++async fn a_body_short_of_its_content_length_waits_then_is_refused_incomplete() {
++    let (addr, _dir) = start_gateway().await;
++    let prior = object(3, 300);
++    put_whole(addr, "/wyrd-bucket/b-held", &prior).await;
++
++    for (path, before) in [
++        ("/wyrd-bucket/b-fresh", None),
++        ("/wyrd-bucket/b-held", Some(prior.as_slice())),
++    ] {
++        let (headers, framed) = chunked_put(addr, path, &object(4, 1000));
++        let mut stream = TcpStream::connect(addr).await.expect("connect");
++        stream
++            .write_all(&head("PUT", path, addr, &headers, framed.len() + 10))
++            .await
++            .expect("write head");
++        stream.write_all(&framed).await.expect("write framing");
++        stream.flush().await.expect("flush");
++
++        // Held open for 1 s: no answer, and nothing published meanwhile.
++        let mut first = [0u8; 1];
++        let early = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut first)).await;
++        assert!(
++            early.is_err(),
++            "{path}: the PUT must not be answered while its declared bytes have not arrived \
++             (read {early:?})"
++        );
++        assert_unwritten(
++            addr,
++            path,
++            before,
++            "while the body is short and the client waits",
++        )
++        .await;
++
++        // The client stops sending: the body did not arrive whole.
++        stream.shutdown().await.expect("shut down the write half");
++        let mut raw = Vec::new();
++        tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut raw))
++            .await
++            .expect("an answer within 10 s of the shutdown")
++            .expect("read response");
++        let reply = parse_response(&raw);
++        assert_eq!(
++            (reply.status, reply.code.as_deref()),
++            (400, Some("IncompleteBody")),
++            "{path}: a body short of its Content-Length must be refused: {:?}",
++            String::from_utf8_lossy(&reply.body)
++        );
++        assert_unwritten(addr, path, before, "after the short body was refused").await;
++    }
++}
++
++/// **(C)** Guard: the same PutObject with `Content-Length` exactly its framing answers `200`
++/// within 5 s and GET returns its bytes. A fix that waited for bytes the `Content-Length` says
++/// are not coming would fail here.
++#[tokio::test]
++async fn a_well_formed_body_is_still_accepted_promptly() {
++    let (addr, _dir) = start_gateway().await;
++    let path = "/wyrd-bucket/c-whole";
++    let body = object(5, 1000);
++    let (headers, framed) = chunked_put(addr, path, &body);
++    let reply = tokio::time::timeout(
++        Duration::from_secs(5),
++        exchange(
++            addr,
++            &head("PUT", path, addr, &headers, framed.len()),
++            &framed,
++        ),
++    )
++    .await
++    .expect("a well-formed PUT is answered within 5 s");
++    assert_eq!(
++        reply.status,
++        200,
++        "{:?}",
++        String::from_utf8_lossy(&reply.body)
++    );
++    let got = get(addr, path).await;
++    assert_eq!(got.status, 200);
++    assert_eq!(got.body, body, "the object must round-trip byte-identical");
++}
++
++/// A decoder context for the decoder-level legs: signed, no trailer.
++fn decoder_ctx(decoded_content_length: u64) -> (StreamingContext, ChunkSigner) {
++    let signer = ChunkSigner {
++        signing_key: signing_key_for(SECRET_KEY, "20261211", REGION, "s3"),
++        date_time: "20261211T000000Z".to_string(),
++        scope: format!("20261211/{REGION}/s3/aws4_request"),
++    };
++    let ctx = StreamingContext {
++        seed_signature: "a".repeat(64),
++        signing_key: signer.signing_key,
++        date_time: signer.date_time.clone(),
++        scope: signer.scope.clone(),
++        signed: true,
++        trailer: None,
++        decoded_content_length: Some(decoded_content_length),
++    };
++    (ctx, signer)
++}
++
++/// Sets its flag when dropped: proof that whatever held it let it go.
++struct DropFlag(Arc<AtomicBool>);
++
++impl Drop for DropFlag {
++    fn drop(&mut self) {
++        self.0.store(true, Ordering::SeqCst);
++    }
++}
++
++/// **(D)** The reader stops with its consumer: a source that yields part of a chunk and then
++/// stays pending is dropped within 1 s of the decoded stream being dropped.
++#[tokio::test]
++async fn dropping_the_decoded_stream_releases_a_source_that_sends_nothing() {
++    let (ctx, _) = decoder_ctx(16);
++    let dropped = Arc::new(AtomicBool::new(false));
++    let flag = DropFlag(Arc::clone(&dropped));
++    let source =
++        futures_util::stream::iter([Ok::<Bytes, BoxError>(Bytes::from_static(b"10;chunk-sig"))])
++            .chain(futures_util::stream::pending())
++            .map(move |item| {
++                let _held = &flag;
++                item
++            });
++    let mut decoded = decode(Box::pin(source), ctx);
++
++    let first = tokio::time::timeout(Duration::from_millis(100), decoded.next()).await;
++    assert!(
++        first.is_err(),
++        "nothing to yield from half a chunk header: {first:?}"
++    );
++    assert!(
++        !dropped.load(Ordering::SeqCst),
++        "the source is held while the stream is"
++    );
++    drop(decoded);
++
++    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
++    while !dropped.load(Ordering::SeqCst) {
++        assert!(
++            tokio::time::Instant::now() < deadline,
++            "the reader still holds the source 1 s after its decoded stream was dropped"
++        );
++        tokio::time::sleep(Duration::from_millis(5)).await;
++    }
++}
++
++/// How the test releases the source in leg E.
++enum Release {
++    End,
++    Error,
++}
++
++/// **(E)** After the terminator the decoder waits for the transport: it yields neither an end
++/// nor an error while the source is pending, ends cleanly when the source ends, and fails
++/// when the source fails.
++#[tokio::test]
++async fn the_decoded_stream_ends_only_when_its_transport_does() {
++    for release in [Release::End, Release::Error] {
++        let body = object(6, 300);
++        let (ctx, signer) = decoder_ctx(body.len() as u64);
++        let framed = signer.frame(&ctx.seed_signature, &body, 128);
++        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, BoxError>>();
++        tx.send(Ok(Bytes::from(framed))).expect("queue the framing");
++        let source = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
++        let mut decoded = decode(Box::pin(source), ctx);
++
++        let mut got = Vec::new();
++        while got.len() < body.len() {
++            let item = tokio::time::timeout(Duration::from_secs(5), decoded.next())
++                .await
++                .expect("the decoded bytes arrive")
++                .expect("the stream has not ended before its bytes")
++                .expect("the decoded bytes are not an error");
++            got.extend_from_slice(&item);
++        }
++        assert_eq!(got, body);
++
++        let waiting = tokio::time::timeout(Duration::from_millis(500), decoded.next()).await;
++        assert!(
++            waiting.is_err(),
++            "the decoded stream must neither end nor fail while its transport is still open \
++             after the terminator: {:?}",
++            waiting.map(|item| item.map(|r| r.map(|b| b.len())))
++        );
++
++        match release {
++            Release::End => {
++                drop(tx);
++                let last = tokio::time::timeout(Duration::from_secs(5), decoded.next())
++                    .await
++                    .expect("the stream ends once its transport does");
++                assert!(
++                    last.is_none(),
++                    "a clean end, not {:?}",
++                    last.map(|r| r.is_ok())
++                );
++            }
++            Release::Error => {
++                let fault: BoxError = Box::new(std::io::Error::new(
++                    std::io::ErrorKind::UnexpectedEof,
++                    "the connection closed short of its Content-Length",
++                ));
++                tx.send(Err(fault)).expect("queue the transport fault");
++                drop(tx);
++                let last = tokio::time::timeout(Duration::from_secs(5), decoded.next())
++                    .await
++                    .expect("the stream reports its transport's failure");
++                assert!(
++                    matches!(last, Some(Err(_))),
++                    "a transport that fails after the terminator must fail the stream, never \
++                     end it cleanly: {:?}",
++                    last.map(|r| r.is_ok())
++                );
++            }
++        }
++    }
++}
+diff --git a/docs/design/architecture/05-building-block-view.md b/docs/design/architecture/05-building-block-view.md
+index a1897d1..2dda4d8 100644
+--- a/docs/design/architecture/05-building-block-view.md
++++ b/docs/design/architecture/05-building-block-view.md
+@@ -134,7 +134,7 @@ Stateless protocol translators. They hold no durable state, scale horizontally,
+ | WebDAV / Drive | Rust | The consumer Drive surface: sync, sharing links, web UI |
+ | Native SDK | gRPC + prost | The real interface; streaming reads, atomic commit, append, CAS |
+ 
+-The S3 gateway names no concrete backend. `gateway-s3` is generic over the gateway seam in `gateway-core`, and `wyrd-server`'s `Gateway` implements that seam at the composition root (ADR-0010). The seam is `ObjectGateway` (streaming object PUT, GET and ranged GET, HEAD, DELETE) plus narrow companion traits for what that trait deliberately leaves out (ADR-0046 decision 6): `ContainerGateway` lists a container, and `MultipartGateway` carries the six multipart-upload verbs (create, upload part, complete, abort, list parts, list uploads) in container/object vocabulary. Every multipart answer is a typed value, success or a refusal such as `NoSuchUpload`, and none names an HTTP status; the S3 crate maps them onto the wire. `Gateway` serves two of them, create and abort, over core's Create and Abort (#668; section 6.7); the other four still answer "not implemented" until #669 and #670 wire them. `Gateway` holds its metadata store in shared ownership so that each multipart call runs on a task of its own, which a dropped request detaches and never cancels: a commit once sent is always settled or reported. A PUT carries its **declared object length** across the seam: the S3 crate reads it from the headers (`Content-Length`, or `x-amz-decoded-content-length` for `aws-chunked`; a PUT that declares none is refused `411 MissingContentLength`), and the implementer refuses a length past the single-PUT ceiling, `MAX_MAP_CHUNKS × chunk size` from `wyrd_core::multipart::max_single_put_bytes`, with `GatewayError::EntityTooLarge` (`400 EntityTooLarge`) before it reads the body, then holds the body to the declared length (`GatewayError::LengthMismatch`). The buffered `Gateway::put_object` applies the same ceiling (#671).
++The S3 gateway names no concrete backend. `gateway-s3` is generic over the gateway seam in `gateway-core`, and `wyrd-server`'s `Gateway` implements that seam at the composition root (ADR-0010). The seam is `ObjectGateway` (streaming object PUT, GET and ranged GET, HEAD, DELETE) plus narrow companion traits for what that trait deliberately leaves out (ADR-0046 decision 6): `ContainerGateway` lists a container, and `MultipartGateway` carries the six multipart-upload verbs (create, upload part, complete, abort, list parts, list uploads) in container/object vocabulary. Every multipart answer is a typed value, success or a refusal such as `NoSuchUpload`, and none names an HTTP status; the S3 crate maps them onto the wire. `Gateway` serves two of them, create and abort, over core's Create and Abort (#668; section 6.7); the other four still answer "not implemented" until #669 and #670 wire them. `Gateway` holds its metadata store in shared ownership so that each multipart call runs on a task of its own, which a dropped request detaches and never cancels: a commit once sent is always settled or reported. A PUT carries its **declared object length** across the seam: the S3 crate reads it from the headers (`Content-Length`, or `x-amz-decoded-content-length` for `aws-chunked`; a PUT that declares none is refused `411 MissingContentLength`), and the implementer refuses a length past the single-PUT ceiling, `MAX_MAP_CHUNKS × chunk size` from `wyrd_core::multipart::max_single_put_bytes`, with `GatewayError::EntityTooLarge` (`400 EntityTooLarge`) before it reads the body, then holds the body to the declared length (`GatewayError::LengthMismatch`). The buffered `Gateway::put_object` applies the same ceiling (#671). An `aws-chunked` body, decoded in the S3 crate before it crosses the seam, is accepted only when its transport has delivered exactly what its framing describes (#1192): a byte after the terminating chunk is refused `400 InvalidRequest`, and a transport that ends or fails short of its `Content-Length` is refused `400 IncompleteBody`, so neither is ever handed to the implementer as a clean end. The decoded stream owns the task that reads the body, so dropping it stops that read.
+ 
+ **S3 multipart routing (#667).** The S3 crate decodes the query once, as SigV4 does, and every route chooses by those decoded keys, so no spelling of `uploads`, `uploadId` or `partNumber` reaches a plain object verb or a listing. A listing's own parameters (`prefix`, `list-type`, `max-keys` and the rest) are still matched on the raw key, so an encoded one such as `list%2Dtype=3` is ignored, not honoured. A well-formed CreateMultipartUpload or AbortMultipartUpload is served (#668) once it passes one gate, the same point every multipart verb will pass: unless the deployment declares its multipart reaper (`WYRD_S3_MULTIPART_REAPER_DEPLOYED=true`, section 6.7), it is refused `503 ServiceUnavailable` naming the variable, before the gateway is asked anything. A well-formed request for one of the other four verbs still answers `501 NotImplemented` naming the operation, declared or not, and so does the part-ranged `GET` or `HEAD /b/k?partNumber=N`, which is a form of GetObject this gateway does not implement. An ill-formed shape answers `400 InvalidArgument`: a key missing or repeated, a `partNumber` that is not canonical decimal digits, or a method and path no multipart operation takes (`GET /b?uploadId=U`). A multipart request whose decoded bucket contains `/` answers `400 InvalidBucketName`. A denylisted subresource wins over any multipart key beside it and is refused `501` in any spelling, on the object route as on the bucket route. The bulk-delete marker is matched on the same decoded keys, so `POST /b?d%65lete` is a DeleteObjects like `POST /b?delete`, and it refuses a multipart or denylisted key beside it with `501`.
+ 

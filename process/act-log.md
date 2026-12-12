@@ -2965,3 +2965,63 @@ here) and two wyrd follow-ups.**
   "cargo-llvm-cov not installed".
 - **Size budget:** after Eduard Ralph's change, a brief with `Size budget: accepted` and no
   extra rounds produces no size NEEDS-HUMAN item at Check.
+
+# Act review — 2026-12-12 — model escalation moves from Do to Plan (no new frozen cycles; decided by Eduard Ralph in session)
+
+> Out-of-band Act: a configuration decision, applied in getwyrd/wyrd-pdca#328. No frozen
+> bundle is re-read for its disposition and no contribution is re-decided. The numbers below
+> come from the 101 bundles whose `loop-telemetry.json` records the model per attempt, and from
+> the archived briefs (`iteration-v*/brief.md`) across the 215 bundles in the record.
+
+## What the records exposed
+
+- **The fable builder tier did not close the bundles it took over.** The ladder moved the
+  builder to fable/xhigh at attempt 5, decided by attempt number alone. 25 bundles reached it;
+  6 closed on the first fable attempt, the rest took 2 to 7 (mean 6.6 attempts in all, against
+  2.6 for the 76 bundles that stayed on opus). Reviewer FAIL counts did not fall after the
+  switch, and in 742, 939, 776 and 768 a fable round brought findings back after clean opus
+  rounds. Many late rounds had no reviewer FAIL at all and still rebuilt: they were driven by
+  advisory lenses and NEEDS-HUMAN items, which a stronger builder cannot remove. Every bundle
+  that reached attempt 5 switched, so the record holds no comparison.
+- **The 2026-09-28 targets were missed.** 25 of 26 opus/medium-first bundles escalated
+  (target: at most 5 of 10) and the mean was 4.7 attempts (target: 3 or fewer).
+- **The trouble sat in the brief.** 11 of 215 bundles needed 3 or more plan rounds. 1083, 937
+  and 927 among them were also three of the longest fable builder runs, and all three were split.
+
+## Process deltas
+
+- Gates / leaves: **builder ladder is two tiers** — opus/medium on attempt 1, opus/xhigh from
+  attempt 2 on. The fable tier (attempt 5 on) is removed; the `fable` first-attempt pin stays.
+  (`pdca.toml` `[[leaves.builder_escalation]]`)
+- Gates / leaves: **planner starts at opus/high** (was opus/xhigh). Intended ladder by plan
+  round: opus/high on round 1, opus/xhigh on rounds 2–3, fable/high from round 4. The harness
+  cannot pick the planner by plan round yet (eduralph/pdca-harness#1150), so the planner prompt
+  counts the round (1 + archived `iteration-v*/brief.md`) and, from round 2, asks the human to
+  type the `/model` / `/effort` the ladder calls for.   (`pdca.toml` `[leaves.planner]`,
+  `agents/planner.md`, `.claude/agents/planner.md`)
+- Upstream: eduralph/pdca-harness#1150 — planner model and effort by plan round.
+- Direction (decided in the same session, not yet applied): the attempt count stops deciding
+  rebuilds and escalation. The next step comes from what the round's findings are — a model
+  sorts them by kind and by whether they threaten the core, fixed code routes the round (defect
+  → iterate-do, design error → iterate-plan, design question → the human then Plan, too big →
+  split, minor only → accept with follow-up issues, red gate → never accept), and the human keeps
+  the final decision. Prototype and evidence: getwyrd/wyrd-pdca#329
+  (`scripts/disposition-backtest/`); driver support: eduralph/pdca-harness#1151. The classifier is
+  not calibrated yet: four prompt versions on 40 rounds swung from mostly Plan to mostly accept,
+  and the human's marking of finding kinds is the measure, not agreement with past decisions.
+
+## How effectiveness will be judged
+
+- **Opus holds past attempt 4.** Over the next ten bundles that reach attempt 5, the mean
+  total attempt count is at or below 6.6 (the fable-era figure) and no more than 3 of the ten
+  end split or discontinued (fable era: 3 of 25 split). If opus does clearly worse, the fable
+  tier was earning its place and comes back.
+- **The planner at high does not raise re-planning.** Over the next twenty bundles that reach
+  sign-off, at most 29% go back through `iterate-plan` (the record: 62 of 215 had 2 or more
+  plan rounds). If the rate rises, round 1 goes back to xhigh.
+- **The planner names the tier.** On every re-plan session in that window, the planner's first
+  message states the round and the tier. A session where it does not, or names the wrong tier,
+  is recorded by the human as a §10 Act candidate; none is the target.
+- **Known gap:** the record has no token or cost field per attempt and does not store the
+  planner's model, so cost is judged by attempt and round counts only. Worth raising upstream if
+  the comparison above turns out to need it.

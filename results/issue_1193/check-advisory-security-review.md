@@ -1,0 +1,10 @@
+Assets: metadata/namespace (bucket membership, multipart session IDs, keys and creation times); boundaries: Internet → S3 gateway (L1), gateway → zonal metadata (L4), and bucket namespace isolation.
+
+No security findings. The new read-only listing does not weaken the reviewed defences.
+
+- Authentication still precedes routing (`crates/gateway-s3/src/dispatch.rs:49`); the listing passes the reaper gate and bounded body-integrity check before reaching metadata (`crates/gateway-s3/src/multipart.rs:217`). These preserve §14.2's gateway boundary and §14.5 External-principal impersonation protections.
+- The adapter validates session keys and records, filters by root parent and the bucket name followed by `/`, and propagates errors instead of returning partial success (`crates/server/src/multipart.rs:226`). Bucket separation and malformed-record refusal have explicit regression assertions (`crates/server/tests/s3_multipart_uploads_listing.rs:902`, `crates/server/tests/s3_multipart_uploads_listing.rs:1005`), consistent with §14.5 Cross-tenant read / traversal's namespace defence and §14.6–§14.7's abuse-test posture. These assertions establish bucket separation, not full multi-tenant authorization.
+- Query cardinality and page sizes are checked, and response values are escaped or refused when XML cannot represent them (`crates/gateway-s3/src/multipart_listing.rs:100`, `crates/gateway-s3/src/multipart_listing.rs:178`, `crates/gateway-s3/src/multipart_listing.rs:317`). Internal failures retain the generic client error mapping (`crates/gateway-s3/src/error.rs:161`), preserving §14.4 Gateway tampering/information-disclosure protections. No dependencies, CI actions, TLS, encryption, GC or fencing mechanisms change.
+
+Reading review only; no builds or tests run. Frozen evidence reports CI passing and all 11 listing tests green, with all 11 failing before the fix. Diff coverage was not measured because the patch did not apply to the gate's `origin/main` base.
+<!-- pdca:leaf-complete -->

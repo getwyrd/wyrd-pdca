@@ -1,0 +1,11 @@
+Assets: stored object data, metadata/namespace and commit-point integrity (§14.1); boundaries: Internet → S3 gateway (L1) and gateway → storage write path (§14.2).
+
+No diff-scoped security findings. The patch strengthens body validation and resource ownership; no weakened defence or new disclosure was identified.
+
+- `crates/gateway-s3/src/streaming.rs:478` requires transport completion after the signed terminator; `crates/gateway-s3/src/streaming.rs:626` rejects trailing bytes. Transport failures remain errors, and the write path propagates them before committing (`crates/server/src/lib.rs:450`). This strengthens §14.5 “Torn write / half-commit observable.” Signature verification, chunk limits and cumulative trailer limits remain intact.
+- `crates/gateway-s3/src/streaming.rs:258` makes the decoder own its source without a detached reader, so consumer drop releases the body; `:268` also preserves safe polling after completion. This strengthens §14.5 “Write-path DoS / resource exhaustion.” The request-body deadline remains explicitly deferred to #1191 (`crates/gateway-s3/src/streaming.rs:49`), not a new finding.
+- `crates/gateway-s3/src/error.rs:263` returns a fixed `IncompleteBody` message while retaining the transport cause for existing operator logging (§14.4 information disclosure). The manifest/lockfile changes only remove the gateway's `tokio-stream` dependency (`crates/gateway-s3/Cargo.toml:39`, `Cargo.lock:5038`); they do not widen the supply chain (§14.5 “Supply-chain compromise”).
+- Abuse-case assertions cover rejection without creating or replacing objects (`crates/server/tests/s3_aws_chunked_body_end.rs:341`, `:373`), source release, failed transport completion, and 256 seeded delivery/completion/drop cases (`:502`, `:578`, `:686`, `:809`), supporting §14.6–§14.7. Frozen C4 evidence records all seven tests passing with the fix, six assertion failures on the base, and the existing decoder, trailer, wire and ceiling suites passing. The living runtime description is updated (`docs/design/architecture/06-runtime-view.md:24`); no new threat-model mismatch was identified.
+
+Read-only review of the supplied diff/evidence and target source; no builds or tests were run.
+<!-- pdca:leaf-complete -->
