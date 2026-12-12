@@ -524,43 +524,6 @@ class Run(_Bundle):
         t = json.loads((self.d / ft.JSON).read_text(encoding="utf-8"))
         self.assertEqual(t["routing"]["route"], ft.REBUILD)
 
-    def test_a_resumed_auto_decision_gets_its_triage_before_it_is_applied(self) -> None:
-        from pdca_harness import flow
-        self.cfg.auto_iterate = True
-        (self.d / ft.PENDING).write_text("1\n", encoding="utf-8")
-        with mock.patch.object(flow.state, "state", return_value=flow.state.AWAITING_SIGNOFF), \
-                mock.patch.object(flow.leaves, "signoff_decision", return_value="iterate-do"), \
-                mock.patch.object(flow, "_shadow_triage") as shadow, \
-                contextlib.redirect_stderr(io.StringIO()):
-            self.assertFalse(flow._maybe_auto_iterate(self.cfg, self.d, by="t", today="d",
-                                                      apply_now=False))
-        shadow.assert_called_once_with(self.cfg, self.d, spent=1)
-
-    def test_a_failed_decision_leaves_no_marker(self) -> None:
-        from pdca_harness import flow
-        self.cfg.auto_iterate = True
-        self.cfg.finding_triage_mode = "stub"
-        with mock.patch.object(flow.state, "state", return_value=flow.state.AWAITING_SIGNOFF), \
-                mock.patch.object(flow.leaves, "signoff_decision", return_value=""), \
-                mock.patch.object(flow.assemble, "collect_needs_human", return_value=[]), \
-                mock.patch.object(flow.autoiterate, "eligible", return_value=True), \
-                mock.patch.object(flow.autoiterate, "count", return_value=0), \
-                mock.patch.object(flow.autoiterate, "write_decision",
-                                  side_effect=flow.autoiterate.DeferredLedgerUnreadable("x")), \
-                contextlib.redirect_stderr(io.StringIO()):
-            self.assertFalse(flow._maybe_auto_iterate(self.cfg, self.d, by="t", today="d",
-                                                      apply_now=False))
-        self.assertFalse((self.d / ft.PENDING).exists())
-
-    def test_the_marker_is_removed_once_the_triage_is_in_summary(self) -> None:
-        from pdca_harness import flow
-        self.cfg.finding_triage_mode = "stub"
-        (self.d / ft.PENDING).write_text("2\n", encoding="utf-8")
-        with mock.patch.object(ft, "run") as run:
-            flow._shadow_triage(self.cfg, self.d, spent=2)
-        run.assert_called_once_with(self.d, self.cfg, today=ft.REBUILD, spent=2)
-        self.assertFalse((self.d / ft.PENDING).exists())
-
     def test_a_human_decision_is_not_triaged_as_an_auto_one(self) -> None:
         from pdca_harness import flow
         self.cfg.auto_iterate = True
@@ -604,6 +567,45 @@ class Run(_Bundle):
             ft.run(self.d, self.cfg)
         self.assertEqual(ask.call_count, 1)
         self.assertNotIn("error", json.loads((self.d / ft.JSON).read_text(encoding="utf-8")))
+
+    def test_a_resumed_auto_decision_gets_its_triage_before_it_is_applied(self) -> None:
+        from pdca_harness import flow, leaves
+        self.cfg.auto_iterate = True
+        (self.d / leaves.SIGNOFF_DECISION).write_text("iterate-do\nAuto-iterate…\n", encoding="utf-8")
+        ft.write_pending(self.d, 1)
+        with mock.patch.object(flow.state, "state", return_value=flow.state.AWAITING_SIGNOFF), \
+                mock.patch.object(flow, "_shadow_triage") as shadow, \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(flow._maybe_auto_iterate(self.cfg, self.d, by="t", today="d",
+                                                      apply_now=False))
+        shadow.assert_called_once_with(self.cfg, self.d, spent=1)
+
+    def test_a_marker_beside_a_different_decision_is_ignored(self) -> None:
+        from pdca_harness import leaves
+        (self.d / leaves.SIGNOFF_DECISION).write_text("iterate-do\nAuto-iterate…\n", encoding="utf-8")
+        ft.write_pending(self.d, 1)
+        (self.d / leaves.SIGNOFF_DECISION).write_text("accept\nthe human's call\n", encoding="utf-8")
+        self.assertIsNone(ft.pending_for_decision(self.d))
+
+    def test_the_marker_is_written_atomically_never_through_a_symlink(self) -> None:
+        from pdca_harness import leaves
+        victim = self.tmp / "victim.txt"
+        victim.write_text("precious\n", encoding="utf-8")
+        (self.d / ft.PENDING).symlink_to(victim)
+        (self.d / leaves.SIGNOFF_DECISION).write_text("iterate-do\n", encoding="utf-8")
+        ft.write_pending(self.d, 0)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "precious\n")
+
+    def test_the_marker_spans_the_triage_and_is_removed_after(self) -> None:
+        from pdca_harness import flow, leaves
+        self.cfg.finding_triage_mode = "stub"
+        (self.d / leaves.SIGNOFF_DECISION).write_text("iterate-do\n", encoding="utf-8")
+        seen = []
+        with mock.patch.object(ft, "run",
+                               side_effect=lambda *a, **k: seen.append(ft.pending_for_decision(self.d))):
+            flow._shadow_triage(self.cfg, self.d, spent=2)
+        self.assertEqual(seen, [2])
+        self.assertFalse((self.d / ft.PENDING).exists())
 
     def test_a_marker_that_cannot_be_removed_never_stops_auto_iterate(self) -> None:
         from pdca_harness import flow

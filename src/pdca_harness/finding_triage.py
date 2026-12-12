@@ -278,7 +278,9 @@ def _from_current_t4(d: Path, p: Path) -> bool:
             patch = d / "patch.diff"
             return patch.is_file() and p.stat().st_mtime >= patch.stat().st_mtime
         end, took = log.stat().st_mtime, float(row.get("duration_secs") or 0)
-        return end - took - 5 <= p.stat().st_mtime <= end + 5
+        # No slack at the start: a report from before this run (one a quick retry did not
+        # rewrite) must fall outside. The run's own timing brackets the report it writes.
+        return end - took <= p.stat().st_mtime <= end + 5
     except (OSError, ValueError, AttributeError, StopIteration, TypeError):
         return False
 
@@ -429,9 +431,37 @@ def _atomic_write(p: Path, text: str) -> None:
 
 
 #: Written by flow right after auto-iterate records its decision, removed once the shadow
-#: triage of that round is in SUMMARY. Driver-owned proof, for a resumed run, that a
-#: recorded decision is auto-iterate's own; it holds the budget that decision was made on.
+#: triage of that round is in SUMMARY. Driver-owned proof, for a resumed run, that the
+#: recorded decision is auto-iterate's own: it holds a hash of that decision file and the
+#: budget the decision was made on.
 PENDING = "finding-triage-pending"
+
+
+def _decision_hash(d: Path) -> str:
+    from . import leaves
+    return hashlib.sha256((d / leaves.SIGNOFF_DECISION).read_bytes()).hexdigest()
+
+
+def write_pending(d: Path, spent: int) -> None:
+    """Write the :data:`PENDING` marker for the decision auto-iterate has just written:
+    the budget it decided on, and a hash of that decision file. Atomic (never through a
+    symlink); best effort."""
+    try:
+        _atomic_write(d / PENDING, json.dumps({"spent": spent, "decision": _decision_hash(d)}))
+    except (OSError, UnicodeError) as exc:
+        print(f"finding-triage: {d.name} — could not write {PENDING} ({exc})", file=sys.stderr)
+
+
+def pending_for_decision(d: Path) -> int | None:
+    """The budget recorded in a :data:`PENDING` marker that names the decision now on disk,
+    else None. A marker beside any other decision (a human's, written later) is ignored."""
+    try:
+        m = json.loads((d / PENDING).read_text(encoding="utf-8"))
+        if isinstance(m, dict) and m.get("decision") == _decision_hash(d):
+            return int(m["spent"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
 
 
 def drop_pending(d: Path) -> None:

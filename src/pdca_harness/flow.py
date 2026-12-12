@@ -318,13 +318,13 @@ def _auto_iterate_or_settle(
 
 def _shadow_triage(cfg: Config, d: Path, *, spent: int) -> None:
     """Triage a round auto-iterate has decided to rebuild and put it in SUMMARY §5 (see the
-    call site), then remove the :data:`finding_triage.PENDING` marker written just before
-    the decision, so a run interrupted in between finishes it on resume. Nothing routes on
-    it."""
-    pending = d / finding_triage.PENDING
+    call site). A :data:`finding_triage.PENDING` marker, bound to the decision just
+    written, spans the step, so a run interrupted inside it finishes it on resume. Nothing
+    routes on it."""
     if not finding_triage.enabled(cfg):
         finding_triage.drop_pending(d)
         return
+    finding_triage.write_pending(d, spent)
     finding_triage.run(d, cfg, today=finding_triage.REBUILD, spent=spent)
     finding_triage.refresh_summary(d, cfg)
     finding_triage.drop_pending(d)
@@ -362,15 +362,11 @@ def _maybe_auto_iterate(
     # it — would be silently replaced by an `iterate-do` the human never gave. Declining also
     # spends no budget on a bundle that is already decided: the sign-off paths apply it.
     recorded = leaves.signoff_decision(d)
-    pending = d / finding_triage.PENDING
-    if recorded and pending.is_file():
-        # Auto-iterate's own decision (the marker is written only by the call below), from
-        # a run interrupted before its shadow triage finished: finish it before the sign-off
-        # path applies and archives the round, on the budget the decision was made on.
-        try:
-            spent_then = int(pending.read_text(encoding="utf-8").strip() or 0)
-        except (OSError, ValueError):
-            spent_then = max(autoiterate.count(d) - 1, 0)
+    spent_then = finding_triage.pending_for_decision(d) if recorded else None
+    if spent_then is not None:
+        # Auto-iterate's own decision (the marker names it by hash), from a run interrupted
+        # before its shadow triage finished: finish it before the sign-off path applies and
+        # archives the round, on the budget the decision was made on.
         _shadow_triage(cfg, d, spent=spent_then)
     if recorded:
         print(f"flow: {d.name} — not auto-iterating: a '{recorded}' sign-off decision is "
@@ -405,18 +401,8 @@ def _maybe_auto_iterate(
         print(f"flow: {d.name} — auto-iterate budget spent ({spent}/{cfg.max_auto_iters}); "
               f"handing the implementation findings to the human", file=sys.stderr)
         return False
-    pending = d / finding_triage.PENDING
-    if finding_triage.enabled(cfg):
-        try:
-            pending.write_text(f"{spent}\n", encoding="utf-8")  # before the decision exists
-        except OSError:
-            pass  # only a resume after a crash would miss the shadow triage
     try:
-        try:
-            autoiterate.write_decision(d, items)
-        except BaseException:
-            finding_triage.drop_pending(d)  # no decision of ours: the marker goes with it
-            raise
+        autoiterate.write_decision(d, items)
     except autoiterate.DeferredLedgerUnreadable as exc:
         # Raised before any budget is spent or decision written. Rebuilding now would
         # archive this SUMMARY while the ledger could not record its HUMAN findings, so hand
