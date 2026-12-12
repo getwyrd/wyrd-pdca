@@ -234,6 +234,32 @@ class Run(_Bundle):
                 mock.patch("pdca_harness.autoiterate.ledger_problem", return_value="bad"):
             self.assertIn("unreadable", ft._today(self.d, self.cfg))
 
+    def test_a_non_object_cache_is_a_miss_not_a_crash(self) -> None:
+        self.cfg.finding_triage_mode = "stub"
+        ft.run(self.d, self.cfg)
+        for junk in ("null", "[]", "3"):
+            (self.d / ft.JSON).write_text(junk, encoding="utf-8")
+            ft.run(self.d, self.cfg)
+            self.assertIsInstance(json.loads((self.d / ft.JSON).read_text()), dict)
+
+    def test_html_in_model_text_is_escaped(self) -> None:
+        self.assertNotIn("<!--", ft._inert("hide <!-- the rest"))
+
+    def test_a_newer_brief_makes_the_triage_stale(self) -> None:
+        self.cfg.finding_triage_mode = "api"
+        answer = {"findings": [], "criterion_met": True, "notes": ""}
+        with mock.patch.object(ft, "_ask_model", return_value=answer) as ask:
+            ft.run(self.d, self.cfg)
+            later = (self.d / ft.JSON).stat().st_mtime + 10
+            os.utime(self.d / "brief.md", (later, later))
+            ft.run(self.d, self.cfg)
+        self.assertEqual(ask.call_count, 2)
+
+    def test_the_live_settle_marker_is_not_shown_as_an_interruption(self) -> None:
+        from pdca_harness import settle
+        (self.d / settle.MARKER).write_text("{}", encoding="utf-8")
+        self.assertNotIn("INTERRUPTED", ft._open_items(self.d, self.cfg))
+
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)
         self.assertIn(ft.MD, state.DOWNSTREAM_OF_BRIEF)

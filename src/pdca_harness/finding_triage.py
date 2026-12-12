@@ -23,6 +23,7 @@ PR-review triage of published PRs (#316).
 
 from __future__ import annotations
 
+import html
 import json
 import os
 import sys
@@ -156,15 +157,21 @@ def _today(d: Path, cfg: Config) -> str:
         return f"unknown ({type(exc).__name__})"
 
 
-def _evidence(d: Path) -> list[Path]:
-    """The Check outputs a triage judges. Any of them newer than the triage makes it stale:
-    settled rows (Pass B) rewrite check-gates.json and may re-run the reviewer."""
-    names = ["check-gates.json", "check-review.md"]
-    return [d / n for n in names] + sorted(d.glob("check-advisory-*.md"))
+def _evidence(d: Path, cfg: Config) -> list[Path]:
+    """Everything a triage judges. Any of it newer than the triage makes it stale: settled
+    rows (Pass B) rewrite check-gates.json and may re-run the reviewer; a corrected brief or
+    rubric changes what the findings are judged against."""
+    names = ["brief.md", "check-gates.json", "check-review.md"]
+    return ([d / n for n in names] + sorted(d.glob("check-advisory-*.md"))
+            + [cfg.root / RUBRIC])
 
 
-def _evidence_mtime(d: Path) -> float:
-    return max((p.stat().st_mtime for p in _evidence(d) if p.is_file()), default=0.0)
+def _evidence_mtime(d: Path, cfg: Config) -> float:
+    return max((p.stat().st_mtime for p in _evidence(d, cfg) if p.is_file()), default=0.0)
+
+
+#: Start of the §6 item ``assemble.collect_needs_human`` adds while ``settle.MARKER`` exists.
+_SETTLE_MARKER_ITEM = "settled round INTERRUPTED"
 
 
 def _open_items(d: Path, cfg: Config) -> str:
@@ -175,7 +182,11 @@ def _open_items(d: Path, cfg: Config) -> str:
         items = assemble.collect_needs_human(d, cfg)
     except Exception:  # noqa: BLE001 — best effort; the documents still follow
         return ""
-    lines = [f"- [{i.kind}] {i.text}" for i in items]
+    # The Pass B marker is present while settle() triages, just before it finishes and
+    # removes it; here it would read as an interrupted round, which it is not. (A genuinely
+    # interrupted round is resumed through settle() before any triage runs.)
+    lines = [f"- [{i.kind}] {i.text}" for i in items
+             if not i.text.startswith(_SETTLE_MARKER_ITEM)]
     return ('<document name="open-items (the driver\'s §6 list)">\n'
             + ("\n".join(lines) or "(none)") + "\n</document>")
 
@@ -228,7 +239,9 @@ def _inert(text: object) -> str:
     leading Markdown. Every line of the block then starts with text this module writes, so
     nothing a model returns can open a heading (a fake §9 sign-off) or a ``- [ ]`` §6 item."""
     s = " ".join(str(text or "").split())
-    return s.replace("|", "/").lstrip("#>-*+[ ")
+    # HTML escaped too: an unclosed "<!--" would hide the rest of the rendered SUMMARY,
+    # §6 included, from the human (the C6 parser reads the raw text either way).
+    return html.escape(s.replace("|", "/").lstrip("#>-*+[ "), quote=False)
 
 
 def render(t: dict) -> str:
@@ -267,9 +280,9 @@ def run(d: Path, cfg: Config) -> None:
     out, md = d / JSON, d / MD
     try:
         if out.is_file() and md.is_file() and min(out.stat().st_mtime, md.stat().st_mtime) \
-                >= _evidence_mtime(d):
+                >= _evidence_mtime(d, cfg):
             cached = json.loads(out.read_text(encoding="utf-8"))
-            if cached.get("mode") == cfg.finding_triage_mode and not cached.get("error"):
+            if isinstance(cached, dict) and cached.get("mode") == cfg.finding_triage_mode and not cached.get("error"):
                 return  # already triaged on this evidence (a resumed Check re-enters here)
     except (OSError, ValueError):
         pass  # unreadable cache: triage again
