@@ -383,10 +383,10 @@ def _maybe_auto_iterate(
         return False
     # The round is about to be archived: make sure its shadow triage exists (a no-op when
     # Check already triaged this input; needed when settled rows deferred it), and that the
-    # SUMMARY archived with it shows it in §5. Re-assembly is pure code over the same
-    # inputs, so §6 (and `items` above) is unchanged.
+    # SUMMARY archived with it shows the current block in §5. Only that block is swapped:
+    # re-assembling would reset §6 boxes the human may already have ticked.
     if finding_triage.run(d, cfg):
-        assemble.assemble_summary(d, cfg)
+        finding_triage.refresh_summary(d, cfg)
     try:
         autoiterate.write_decision(d, items)
     except autoiterate.DeferredLedgerUnreadable as exc:

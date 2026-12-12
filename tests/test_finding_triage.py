@@ -325,8 +325,8 @@ class Run(_Bundle):
                 mock.patch.object(flow.autoiterate, "eligible", return_value=True), \
                 mock.patch.object(flow.autoiterate, "count", return_value=0), \
                 mock.patch.object(ft, "run", side_effect=lambda *a: order.append("triage") or True), \
-                mock.patch.object(flow.assemble, "assemble_summary",
-                                  side_effect=lambda *a: order.append("assemble")), \
+                mock.patch.object(ft, "refresh_summary",
+                                  side_effect=lambda *a: order.append("refresh")), \
                 mock.patch.object(flow.autoiterate, "write_decision",
                                   side_effect=lambda *a: order.append("decision")), \
                 mock.patch.object(flow.autoiterate, "deferrable", return_value=[]), \
@@ -335,7 +335,7 @@ class Run(_Bundle):
                 flow._maybe_auto_iterate(self.cfg, self.d, by="t", today="d", apply_now=False)
             except Exception:  # noqa: BLE001 — only the order up to the decision matters
                 pass
-        self.assertEqual(order[:3], ["triage", "assemble", "decision"])
+        self.assertEqual(order[:3], ["triage", "refresh", "decision"])
 
     def test_a_failed_triage_is_not_retried_in_the_same_process(self) -> None:
         self.cfg.finding_triage_mode = "api"
@@ -349,6 +349,36 @@ class Run(_Bundle):
         with mock.patch.object(ft, "_ask_model", return_value=answer) as ask:
             self.assertTrue(ft.run(self.d, self.cfg))
             self.assertFalse(ft.run(self.d, self.cfg))   # cached: nothing new written
+
+    def test_refresh_swaps_only_the_triage_block_and_keeps_ticked_boxes(self) -> None:
+        self.cfg.finding_triage_mode = "stub"
+        self.cfg.auto_iterate = True
+        ft.run(self.d, self.cfg)
+        assemble.assemble_summary(self.d, self.cfg)
+        p = self.d / "SUMMARY.md"
+        ticked = p.read_text(encoding="utf-8").replace("- [ ]", "- [x]")
+        p.write_text(ticked, encoding="utf-8")
+        self.cfg.auto_iterate = False            # today's line now reads differently
+        self.assertTrue(ft.run(self.d, self.cfg))
+        ft.refresh_summary(self.d, self.cfg)
+        after = p.read_text(encoding="utf-8")
+        self.assertIn("auto-iterate is off", after)
+        self.assertEqual(after.split("## 6.")[1], ticked.split("## 6.")[1])
+        self.assertEqual(after.split("## 5.")[0], ticked.split("## 5.")[0])
+        self.assertEqual(after.count(ft._HEADING), 1)
+        ft.refresh_summary(self.d, self.cfg)     # idempotent
+        self.assertEqual(p.read_text(encoding="utf-8"), after)
+
+    def test_refresh_inserts_the_block_when_assembly_had_none(self) -> None:
+        assemble.assemble_summary(self.d, self.cfg)   # triage off: no block
+        before = (self.d / "SUMMARY.md").read_text(encoding="utf-8")
+        self.cfg.finding_triage_mode = "stub"
+        ft.run(self.d, self.cfg)
+        ft.refresh_summary(self.d, self.cfg)
+        refreshed = (self.d / "SUMMARY.md").read_text(encoding="utf-8")
+        self.assertNotEqual(before, refreshed)
+        assemble.assemble_summary(self.d, self.cfg)   # what assembly itself writes
+        self.assertEqual(refreshed, (self.d / "SUMMARY.md").read_text(encoding="utf-8"))
 
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)

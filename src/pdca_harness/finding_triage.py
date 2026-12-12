@@ -312,8 +312,9 @@ _FAILED: set[tuple[str, str]] = set()
 
 def run(d: Path, cfg: Config) -> bool:
     """Triage this round before assembly; the model is asked once per distinct input. Never
-    raises. True iff it wrote a new classification (so a caller holding an assembled
-    SUMMARY knows §5 is out of date)."""
+    raises. True iff the rendered block changed (a new classification, or a cached one whose
+    routing or today's-rule line now reads differently), so a caller holding an assembled
+    SUMMARY knows §5 is out of date (:func:`refresh_summary`)."""
     if not enabled(cfg):
         return False
     out, md = d / JSON, d / MD
@@ -331,13 +332,10 @@ def run(d: Path, cfg: Config) -> bool:
             # rule depends on driver state (auto-iterate, budget, a recorded decision).
             result = {k: cached[k] for k in ("findings", "criterion_met", "notes", "usage")
                       if k in cached}
-            fresh = False
         elif cfg.finding_triage_mode == "stub":
             result = {"findings": [], "criterion_met": True, "notes": "stub triage (offline)"}
-            fresh = True
         else:
             result = _ask_model(cfg, request)
-            fresh = True
         from . import autoiterate
         result["routing"] = route(result["findings"], _gating_red(d),
                                   cap_spent=autoiterate.count(d) >= cfg.max_auto_iters)
@@ -348,10 +346,13 @@ def run(d: Path, cfg: Config) -> bool:
     except Exception as exc:  # noqa: BLE001 — shadow mode must never stop a round
         result = {"error": f"{type(exc).__name__}: {exc}"}
         text = render(result)
-        fresh = True
         if key:
             _FAILED.add((str(d), key))
         print(f"finding-triage: {d.name} — unavailable ({result['error']})", file=sys.stderr)
+    try:
+        before = md.read_text(encoding="utf-8") if md.is_file() else None
+    except (OSError, UnicodeError):
+        before = None
     try:
         # The JSON last: it is what marks the triage as done (see the cache check above).
         md.write_text(text + "\n", encoding="utf-8")
@@ -359,7 +360,34 @@ def run(d: Path, cfg: Config) -> bool:
     except (OSError, UnicodeError) as exc:
         print(f"finding-triage: {d.name} — could not write the triage ({exc})", file=sys.stderr)
         return False
-    return fresh
+    return before != text + "\n"
+
+
+_HEADING = "### Finding triage — shadow mode"
+_SECTION6 = "\n## 6. NEEDS-HUMAN"
+
+
+def refresh_summary(d: Path, cfg: Config) -> None:
+    """Swap the triage block in an assembled SUMMARY for the current one, touching nothing
+    else. For a caller that must not re-assemble: that would reset §6 boxes the human has
+    already ticked. Never raises."""
+    p = d / "SUMMARY.md"
+    try:
+        text = p.read_text(encoding="utf-8")
+        i5 = text.find("\n## 5.")
+        i6 = text.find(_SECTION6, max(i5, 0))
+        if i5 < 0 or i6 < 0:
+            return
+        start = text.find("\n" + _HEADING, i5, i6)
+        # Laid out exactly as assembly lays it out (block, blank line, §6), so a refreshed
+        # SUMMARY is byte for byte what assembly would write there.
+        pre = text[:start] if start >= 0 else text[:i6]
+        block = section(d, cfg)
+        new = pre + (block + "\n" if block else "") + text[i6:]
+        if new != text:
+            p.write_text(new, encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        print(f"finding-triage: {d.name} — could not update SUMMARY §5 ({exc})", file=sys.stderr)
 
 
 def section(d: Path, cfg: Config) -> str:
@@ -371,5 +399,4 @@ def section(d: Path, cfg: Config) -> str:
         body = (d / MD).read_text(encoding="utf-8").strip()
     except (OSError, UnicodeDecodeError):
         return ""
-    return ("\n### Finding triage — shadow mode, does not route (docs/finding-triage.md)\n\n"
-            + body)
+    return f"\n{_HEADING}, does not route (docs/finding-triage.md)\n\n" + body
