@@ -595,6 +595,20 @@ class Run(_Bundle):
         self.assertIn(old, after)
         self.assertIn(ft.section(self.d, self.cfg).strip("\n"), after)
 
+    def test_markdown_links_and_images_in_model_text_are_inert(self) -> None:
+        s = ft._inert("see ![x](https://evil.example/p.png) and [y](https://evil.example)")
+        self.assertNotIn("![x](", s)
+        self.assertNotIn("[y](", s)
+        self.assertIn("evil.example", s)                 # the text stays readable
+
+    def test_gate_logs_are_read_only_from_gate_logs(self) -> None:
+        self.cfg.finding_triage_gate_logs = True
+        (self.d / "build-notes.md").write_text("PRIVATE NOTES\n", encoding="utf-8")
+        rec = {"rows": [{"check": "x", "result": "fail", "gating": True,
+                         "log": "build-notes.md"}]}
+        (self.d / "check-gates.json").write_text(json.dumps(rec), encoding="utf-8")
+        self.assertEqual(ft._gate_log_tails(self.d), [])
+
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)
         self.assertIn(ft.MD, state.DOWNSTREAM_OF_BRIEF)

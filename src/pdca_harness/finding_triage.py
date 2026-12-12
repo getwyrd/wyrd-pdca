@@ -302,8 +302,9 @@ def _gate_log_tails(d: Path) -> list[str]:
         if r.get("result") in ("pass", "none") and not r.get("flaky"):
             continue
         p = _inside(d, str(r["log"]))
-        if p is None:
-            continue  # only logs inside this bundle
+        logs = (d / "gate-logs").resolve()
+        if p is None or not p.is_relative_to(logs):
+            continue  # gate logs only: the option authorizes nothing else in the bundle
         want = min(_LOG_TAIL, budget)
         try:
             with p.open("rb") as fh:   # read only the tail: a timed-out log can be huge
@@ -377,6 +378,9 @@ def _call_model(cfg: Config, request: tuple[str, str]) -> dict:
     return result
 
 
+_MD_SPECIAL = re.compile(r"[\\`*_\[\]()!{}~]")
+
+
 def _inert(text: object) -> str:
     """Model or error text made safe to splice into SUMMARY: one line, no table breaks, no
     leading Markdown. Every line of the block then starts with text this module writes, so
@@ -386,7 +390,10 @@ def _inert(text: object) -> str:
     s = " ".join(str(text or "").encode("utf-8", "replace").decode("utf-8").split())
     # HTML escaped too: an unclosed "<!--" would hide the rest of the rendered SUMMARY,
     # §6 included, from the human (the C6 parser reads the raw text either way).
-    return html.escape(s.replace("|", "/").lstrip("#>-*+[ "), quote=False)
+    s = html.escape(s.replace("|", "/").lstrip("#>-*+[ "), quote=False)
+    # Markdown escaped as well: links and images render as literal text, so opening
+    # SUMMARY in a preview never fetches anything a model wrote.
+    return _MD_SPECIAL.sub(r"\\\g<0>", s)
 
 
 def render(t: dict) -> str:
