@@ -230,7 +230,40 @@ def _documents(d: Path, cfg: Config) -> str:
         p = d / n
         if p.is_file():
             parts.append(_wrap(n, p.read_text(encoding="utf-8", errors="replace")))
+    parts += _gate_log_tails(d)
     return "\n\n".join(parts)
+
+
+#: Per log and in total: the end of a log is where a gate reports its failures.
+_LOG_TAIL, _LOGS_TOTAL = 8_000, 40_000
+
+
+def _gate_log_tails(d: Path) -> list[str]:
+    """The tail of every gate log whose row did not plainly pass (failed, flaky, deferred,
+    unverifiable…): the gate table keeps one line, a gate may report several findings."""
+    try:
+        rows = json.loads((d / "check-gates.json").read_text(encoding="utf-8")).get("rows", [])
+    except (OSError, ValueError, AttributeError):
+        return []
+    out, budget, root = [], _LOGS_TOTAL, d.resolve()
+    for r in rows:
+        if not isinstance(r, dict) or not r.get("log") or budget <= 0:
+            continue
+        if r.get("result") in ("pass", "none") and not r.get("flaky"):
+            continue
+        p = (d / str(r["log"])).resolve()
+        if not p.is_relative_to(root) or not p.is_file():
+            continue  # only logs inside this bundle
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        tail = text[-min(_LOG_TAIL, budget):]
+        budget -= len(tail)
+        cut = "[…start of log omitted…]\n" if len(tail) < len(text) else ""
+        out.append(_wrap(f"gate log {r['log']} ({r.get('check', '?')}: {r.get('result')})",
+                         cut + tail))
+    return out
 
 
 def _key(cfg: Config) -> str | None:
@@ -367,6 +400,10 @@ def run(d: Path, cfg: Config) -> bool:
 
 _HEADING = "### Finding triage — shadow mode"
 _SECTION6 = "\n## 6. NEEDS-HUMAN"
+#: Bound the generated block. Model text is HTML-escaped, so it can never contain these;
+#: reviewer text quoted in §5 might, so a block is replaced only when it is complete and
+#: sits right before §6 (where assembly always puts it).
+_BEGIN, _END = "<!-- finding-triage:begin -->", "<!-- finding-triage:end -->"
 
 
 def refresh_summary(d: Path, cfg: Config) -> None:
@@ -382,14 +419,20 @@ def refresh_summary(d: Path, cfg: Config) -> None:
         i6 = text.rfind(_SECTION6)
         if i5 < 0 or i6 < i5:
             return
-        start = text.rfind("\n" + _HEADING, i5, i6)
+        start = text.rfind("\n\n" + _BEGIN, i5, i6)
+        end = text.rfind(_END, i5, i6)
+        own = start >= 0 and end > start and not text[end + len(_END):i6].strip()
         # Laid out exactly as assembly lays it out (block, blank line, §6), so a refreshed
         # SUMMARY is byte for byte what assembly would write there.
-        pre = text[:start] if start >= 0 else text[:i6]
+        pre = text[:start + 1] if own else text[:i6]
         block = section(d, cfg)
         new = pre + (block + "\n" if block else "") + text[i6:]
         if new != text:
-            p.write_text(new, encoding="utf-8")
+            # Atomic: SUMMARY holds the human's §6 ticks; a failed write must leave the old
+            # file whole.
+            tmp = p.with_name(p.name + ".triage-tmp")
+            tmp.write_text(new, encoding="utf-8")
+            os.replace(tmp, p)
     except (OSError, UnicodeError) as exc:
         print(f"finding-triage: {d.name} — could not update SUMMARY §5 ({exc})", file=sys.stderr)
 
@@ -403,4 +446,5 @@ def section(d: Path, cfg: Config) -> str:
         body = (d / MD).read_text(encoding="utf-8").strip()
     except (OSError, UnicodeDecodeError):
         return ""
-    return f"\n{_HEADING}, does not route (docs/finding-triage.md)\n\n" + body
+    return (f"\n{_BEGIN}\n{_HEADING}, does not route (docs/finding-triage.md)\n\n"
+            + body + f"\n{_END}")

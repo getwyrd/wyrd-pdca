@@ -403,6 +403,48 @@ class Run(_Bundle):
         self.assertEqual(refreshed, (self.d / "SUMMARY.md").read_text(encoding="utf-8"))
         self.assertNotEqual(refreshed, assembled)
 
+    def test_a_quoted_triage_heading_in_section5_is_never_deleted(self) -> None:
+        (self.d / "check-review.md").write_text(
+            "### Finding triage — shadow mode, quoted\n\nKEEP THIS FINDING\n",
+            encoding="utf-8")
+        assemble.assemble_summary(self.d, self.cfg)          # triage off: no block
+        self.cfg.finding_triage_mode = "stub"
+        ft.run(self.d, self.cfg)
+        ft.refresh_summary(self.d, self.cfg)
+        refreshed = (self.d / "SUMMARY.md").read_text(encoding="utf-8")
+        self.assertIn("KEEP THIS FINDING", refreshed)
+        assemble.assemble_summary(self.d, self.cfg)
+        self.assertEqual(refreshed, (self.d / "SUMMARY.md").read_text(encoding="utf-8"))
+
+    def test_a_failed_refresh_write_leaves_summary_whole(self) -> None:
+        self.cfg.finding_triage_mode = "stub"
+        assemble.assemble_summary(self.d, self.cfg)
+        p = self.d / "SUMMARY.md"
+        before = p.read_text(encoding="utf-8")
+        self.cfg.auto_iterate = not self.cfg.auto_iterate
+        ft.run(self.d, self.cfg)
+        with mock.patch.object(ft.os, "replace", side_effect=OSError("disk full")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            ft.refresh_summary(self.d, self.cfg)
+        self.assertEqual(p.read_text(encoding="utf-8"), before)
+
+    def test_failed_gate_logs_reach_the_model_bounded_and_inside_the_bundle(self) -> None:
+        logs = self.d / "gate-logs"
+        logs.mkdir(exist_ok=True)
+        (logs / "C4-ci.log").write_text("x" * 20_000 + "\nFAIL: second finding\n",
+                                        encoding="utf-8")
+        (logs / "ok.log").write_text("all green\n", encoding="utf-8")
+        rec = {"rows": [
+            {"check": "C4 ci", "result": "fail", "gating": True, "log": "gate-logs/C4-ci.log"},
+            {"check": "ok", "result": "pass", "gating": True, "log": "gate-logs/ok.log"},
+            {"check": "evil", "result": "fail", "gating": True, "log": "../../../etc/passwd"}]}
+        (self.d / "check-gates.json").write_text(json.dumps(rec), encoding="utf-8")
+        docs = ft._documents(self.d, self.cfg)
+        self.assertIn("second finding", docs)
+        self.assertNotIn("all green", docs)
+        self.assertNotIn("root:", docs)
+        self.assertLess(docs.count("x"), ft._LOG_TAIL + 100)
+
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)
         self.assertIn(ft.MD, state.DOWNSTREAM_OF_BRIEF)
