@@ -364,6 +364,9 @@ class Config:
     finding_triage_model: str = "claude-opus-5-5"
     finding_triage_effort: str = "high"
     finding_triage_key_file: str = "~/.config/pdca/anthropic-api-key"
+    # Send the tails of non-passing gate logs to the API too. Off by default: raw gate
+    # output can carry anything a failing test printed, so it needs its own opt-in.
+    finding_triage_gate_logs: bool = False
     # The per-bundle cap on those automatic rounds; on exhaustion the bundle halts at
     # AWAITING_SIGNOFF for the human. Clamped below ``max_passes``
     # (``max_auto_iters = min(max_auto_iters, max(1, max_passes - 1))``, ``config.py:686``)
@@ -979,6 +982,7 @@ class Config:
             finding_triage_model=str(ft_cfg.get("model", "claude-opus-5-5")),
             finding_triage_effort=str(ft_cfg.get("effort", "high")),
             finding_triage_key_file=str(ft_cfg.get("key_file", "~/.config/pdca/anthropic-api-key")),
+            finding_triage_gate_logs=bool(ft_cfg.get("gate_logs", False)),
             check_leaf_concurrency=check_leaf_concurrency,
             max_auto_iters=max_auto_iters,
             worktree=worktree,

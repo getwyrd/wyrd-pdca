@@ -441,6 +441,8 @@ class Run(_Bundle):
             {"check": "ok", "result": "pass", "gating": True, "log": "gate-logs/ok.log"},
             {"check": "evil", "result": "fail", "gating": True, "log": "../../../etc/passwd"}]}
         (self.d / "check-gates.json").write_text(json.dumps(rec), encoding="utf-8")
+        self.assertNotIn("second finding", ft._documents(self.d, self.cfg))  # opt-in only
+        self.cfg.finding_triage_gate_logs = True
         docs = ft._documents(self.d, self.cfg)
         self.assertIn("second finding", docs)
         self.assertNotIn("all green", docs)
@@ -498,6 +500,32 @@ class Run(_Bundle):
             ft.run(self.d, self.cfg, today=ft.REBUILD, spent=2)
         t = json.loads((self.d / ft.JSON).read_text(encoding="utf-8"))
         self.assertEqual(t["routing"]["route"], ft.REBUILD)
+
+    def test_a_resumed_auto_decision_gets_its_triage_before_it_is_applied(self) -> None:
+        from pdca_harness import flow
+        self.cfg.auto_iterate = True
+        self.cfg.finding_triage_mode = "stub"
+        with mock.patch.object(flow.state, "state", return_value=flow.state.AWAITING_SIGNOFF), \
+                mock.patch.object(flow.leaves, "signoff_decision", return_value="iterate-do"), \
+                mock.patch.object(flow.leaves, "signoff_rationale",
+                                  return_value="Auto-iterate (round 2): rebuilding for …"), \
+                mock.patch.object(flow.autoiterate, "count", return_value=2), \
+                mock.patch.object(flow, "_shadow_triage") as shadow, \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(flow._maybe_auto_iterate(self.cfg, self.d, by="t", today="d",
+                                                      apply_now=False))
+        shadow.assert_called_once_with(self.cfg, self.d, spent=1)
+
+    def test_a_human_decision_is_not_triaged_as_an_auto_one(self) -> None:
+        from pdca_harness import flow
+        self.cfg.auto_iterate = True
+        with mock.patch.object(flow.state, "state", return_value=flow.state.AWAITING_SIGNOFF), \
+                mock.patch.object(flow.leaves, "signoff_decision", return_value="iterate-do"), \
+                mock.patch.object(flow.leaves, "signoff_rationale", return_value="human why"), \
+                mock.patch.object(flow, "_shadow_triage") as shadow, \
+                contextlib.redirect_stderr(io.StringIO()):
+            flow._maybe_auto_iterate(self.cfg, self.d, by="t", today="d", apply_now=False)
+        shadow.assert_not_called()
 
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)

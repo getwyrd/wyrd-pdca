@@ -316,6 +316,14 @@ def _auto_iterate_or_settle(
     return False
 
 
+def _shadow_triage(cfg: Config, d: Path, *, spent: int) -> None:
+    """Triage a round auto-iterate has decided to rebuild and put it in SUMMARY §5 (see the
+    call site). Never raises; nothing routes on it."""
+    if finding_triage.enabled(cfg):
+        finding_triage.run(d, cfg, today=finding_triage.REBUILD, spent=spent)
+        finding_triage.refresh_summary(d, cfg)
+
+
 def _maybe_auto_iterate(
     cfg: Config, d: Path, *, by: str, today: str, apply_now: bool
 ) -> bool:
@@ -348,6 +356,12 @@ def _maybe_auto_iterate(
     # it — would be silently replaced by an `iterate-do` the human never gave. Declining also
     # spends no budget on a bundle that is already decided: the sign-off paths apply it.
     recorded = leaves.signoff_decision(d)
+    if recorded and leaves.signoff_rationale(d).startswith("Auto-iterate (round"):
+        # Our own decision, from a run interrupted between writing it and applying it
+        # (possibly inside the shadow triage below): finish that triage before the sign-off
+        # path applies and archives the round. Its budget is already spent (bump), so the
+        # round was decided on one fewer.
+        _shadow_triage(cfg, d, spent=max(autoiterate.count(d) - 1, 0))
     if recorded:
         print(f"flow: {d.name} — not auto-iterating: a '{recorded}' sign-off decision is "
               f"already recorded in the bundle, waiting to be applied", file=sys.stderr)
@@ -405,9 +419,7 @@ def _maybe_auto_iterate(
     # SUMMARY still carries the triage in §5 (needed when settled rows deferred it). Only
     # that block is swapped: re-assembling would reset §6 boxes the human may have ticked.
     # Refreshed even on a cache hit; a no-op when SUMMARY already carries this block.
-    if finding_triage.enabled(cfg):
-        finding_triage.run(d, cfg, today=finding_triage.REBUILD, spent=spent)
-        finding_triage.refresh_summary(d, cfg)
+    _shadow_triage(cfg, d, spent=spent)
     return _apply_decision(cfg, d, by="auto-iterate", today=today,
                            apply_now=apply_now) == "iterate-do"
 

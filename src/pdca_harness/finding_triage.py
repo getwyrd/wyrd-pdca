@@ -236,7 +236,8 @@ def _documents(d: Path, cfg: Config) -> str:
             parts.append(_wrap(n, p.read_text(encoding="utf-8", errors="replace")))
         except OSError:
             continue
-    parts += _gate_log_tails(d)
+    if cfg.finding_triage_gate_logs:
+        parts += _gate_log_tails(d)
     return "\n\n".join(parts)
 
 
