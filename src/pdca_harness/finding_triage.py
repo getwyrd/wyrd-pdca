@@ -270,34 +270,17 @@ def _inside(d: Path, rel: str) -> Path | None:
 
 def _from_current_t4(d: Path, p: Path) -> bool:
     """True if ``p`` (review-batch.md) was written by THIS Check's T4 batch-review run: its
-    time falls inside that row's run, ending at the row's log and lasting its duration. A
-    report the run did not rewrite (it stopped early, or this round has no T4 row, as a
-    close round) is an older attempt's and is left out."""
+    time falls between the row's recorded start (``started_at``, set by the gate runner)
+    and that start plus the row's duration. A report the run did not rewrite (it stopped
+    early), or one from a round with no such row (a close round), is left out."""
     try:
         rows = json.loads((d / "check-gates.json").read_text(encoding="utf-8")).get("rows", [])
         row = next(r for r in rows if isinstance(r, dict)
                    and "batch-review" in str(r.get("rule_id", "")))
-        log = _inside(d, str(row["log"])) if row.get("log") else None
-        if log is None:
-            # The row's log could not be saved (log_error). The rows listed before it ran
-            # before it in this Check, so their newest log is a lower bound; with none, there
-            # is no proof the report is this Check's, and it is left out.
-            earlier = [q.stat().st_mtime for r in rows[:rows.index(row)]
-                       if isinstance(r, dict) and r.get("log")
-                       and (q := _inside(d, str(r["log"]))) is not None]
-            return bool(earlier) and p.stat().st_mtime >= max(earlier)
-        end = log.stat().st_mtime
-        # Rows run one after another and each log is saved as its row ends, so the newest
-        # other log saved before T4's marks a moment before T4 started (no duration
-        # arithmetic, which a delay in saving the log would skew). Logs saved after T4's
-        # (Pass B's settled rows) do not count. No earlier log: this attempt's patch.diff.
-        before = [q.stat().st_mtime for r in rows if isinstance(r, dict) and r is not row
-                  and r.get("log") and (q := _inside(d, str(r["log"]))) is not None
-                  and q.stat().st_mtime <= end]
-        patch = d / "patch.diff"
-        start = max(before) if before else (patch.stat().st_mtime if patch.is_file() else end)
+        start = float(row["started_at"])
+        end = start + float(row.get("duration_secs") or 0)
         return start <= p.stat().st_mtime <= end + 5
-    except (OSError, ValueError, AttributeError, StopIteration, TypeError):
+    except (OSError, ValueError, AttributeError, StopIteration, TypeError, KeyError):
         return False
 
 
@@ -503,6 +486,11 @@ def run(d: Path, cfg: Config, *, today: str | None = None,
         before = md.read_text(encoding="utf-8") if md.is_file() else None
     except (OSError, UnicodeError):
         before = None
+    # The block assembly may already have put into SUMMARY from the record being replaced,
+    # so refresh_summary can recognise it as ours.
+    replaces = _block_digest(section(d, cfg))
+    if replaces:
+        result["replaces"] = replaces
     try:
         # The JSON last: it is what marks the triage as done (see the cache check above).
         _atomic_write(md, text + "\n")
@@ -542,9 +530,13 @@ def refresh_summary(d: Path, cfg: Config) -> None:
             # Ours only if the body still hashes to what its begin marker says: a quoted
             # pair in reviewer text (or an edited block) is left alone and the new block is
             # inserted after it.
+            # ...and only a block this module put there: the current record's, or the one
+            # its latest run() replaced. A reviewer quoting an earlier round's intact block
+            # matches neither, and is kept.
             m = _BEGIN_RE.match(text, start + 2)
             body = text[m.end():end].rstrip("\n") if m else None
-            own = body is not None and hashlib.sha256(body.encode()).hexdigest() == m.group(1)
+            own = (body is not None and hashlib.sha256(body.encode()).hexdigest() == m.group(1)
+                   and m.group(1) in _own_digests(d, cfg))
         # Laid out exactly as assembly lays it out (block, blank line, §6), so a refreshed
         # SUMMARY is byte for byte what assembly would write there.
         pre = text[:start + 1] if own else text[:i6]
@@ -556,6 +548,24 @@ def refresh_summary(d: Path, cfg: Config) -> None:
             _atomic_write(p, new)
     except (OSError, UnicodeError) as exc:
         print(f"finding-triage: {d.name} — could not update SUMMARY §5 ({exc})", file=sys.stderr)
+
+
+def _block_digest(block: str) -> str | None:
+    m = _BEGIN_RE.search(block)
+    return m.group(1) if m else None
+
+
+def _own_digests(d: Path, cfg: Config) -> set[str]:
+    """Digests of blocks this module wrote into SUMMARY for this round: the current
+    record's, and the one the latest :func:`run` replaced (``replaces``)."""
+    own = {x for x in (_block_digest(section(d, cfg)),) if x}
+    try:
+        prev = json.loads((d / JSON).read_text(encoding="utf-8")).get("replaces")
+        if isinstance(prev, str):
+            own.add(prev)
+    except (OSError, ValueError, AttributeError):
+        pass
+    return own
 
 
 def section(d: Path, cfg: Config) -> str:

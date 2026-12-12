@@ -660,6 +660,10 @@ def _run_one(chk: dict, *, cfg: Config, cwd: Path, bundle: Path | None, runner: 
                                          result=result, timeout=bound,
                                          attempts=attempts, flaky=flaky)
         row["duration_secs"] = duration  # additive keys — existing consumers unchanged
+        # When the row started (epoch seconds): lets a reader tell whether a file the
+        # gate writes (T4's review-batch.md) came from THIS run (finding triage, #331).
+        if attempts[0].get("started_epoch") is not None:
+            row["started_at"] = round(attempts[0]["started_epoch"], 3)
         if log_error is None:
             row["log"] = rel             # bundle-relative
         else:
@@ -681,6 +685,7 @@ def _attempt(cmd: str, *, cwd: Path, env: dict | None, label: str, bound: int | 
     Returns ``{rc, output, result, evidence, started, duration}``. ``rc`` is ``None``
     when the command raised before producing an exit code."""
     started = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    started_epoch = time.time()
     t0 = time.monotonic()
     rc: int | None = None
     output = ""
@@ -704,7 +709,8 @@ def _attempt(cmd: str, *, cwd: Path, env: dict | None, label: str, bound: int | 
         result, evidence = "fail", [str(exc)]
         output = f"{exc}\n"  # the exception IS the run's whole output — log it (#370)
     return {"rc": rc, "output": output, "result": result, "evidence": evidence,
-            "started": started, "duration": round(time.monotonic() - t0, 2)}
+            "started": started, "started_epoch": started_epoch,
+            "duration": round(time.monotonic() - t0, 2)}
 
 
 def _attempt_outcome(a: dict) -> str:

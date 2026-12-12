@@ -460,50 +460,6 @@ class Run(_Bundle):
         (self.d / "check-advisory-evil.md").symlink_to(secret)
         self.assertNotIn("TOP SECRET", ft._documents(self.d, self.cfg))
 
-    def test_a_batch_report_counts_when_its_t4_log_was_not_saved(self) -> None:
-        rec = {"rows": [{"check": "T4 batch", "rule_id": "T4-batch-review", "result": "pass",
-                         "gating": True, "log_error": "disk full", "duration_secs": 100}]}
-        gj = self.d / "check-gates.json"
-        gj.write_text(json.dumps(rec), encoding="utf-8")
-        rb = self.d / "review-batch.md"
-        rb.write_text("- blocker\n", encoding="utf-8")
-        self.assertNotIn("blocker", ft._documents(self.d, self.cfg))  # nothing ran before T4
-        logs = self.d / "gate-logs"
-        logs.mkdir(exist_ok=True)
-        prev = logs / "C4-ci.log"
-        prev.write_text("ok\n", encoding="utf-8")
-        rec["rows"].insert(0, {"check": "C4", "rule_id": "C4-ci", "result": "pass",
-                               "log": "gate-logs/C4-ci.log"})
-        gj.write_text(json.dumps(rec), encoding="utf-8")
-        ran = prev.stat().st_mtime
-        os.utime(rb, (ran + 60, ran + 60))           # written after C4, in this Check
-        self.assertIn("blocker", ft._documents(self.d, self.cfg))
-        os.utime(rb, (ran - 60, ran - 60))           # an earlier Check's report
-        self.assertNotIn("blocker", ft._documents(self.d, self.cfg))
-
-    def test_only_a_batch_report_from_this_t4_run_is_used(self) -> None:
-        logs = self.d / "gate-logs"
-        logs.mkdir(exist_ok=True)
-        log = logs / "T4-batch-review.log"
-        log.write_text("done\n", encoding="utf-8")
-        rec = {"rows": [{"check": "T4 batch", "rule_id": "T4-batch-review", "result": "pass",
-                         "gating": True, "log": "gate-logs/T4-batch-review.log",
-                         "duration_secs": 100}]}
-        (self.d / "check-gates.json").write_text(json.dumps(rec), encoding="utf-8")
-        prev = logs / "C4-ci.log"                    # the row before T4
-        prev.write_text("ok\n", encoding="utf-8")
-        rec["rows"].insert(0, {"check": "C4", "rule_id": "C4-ci", "result": "pass",
-                               "log": "gate-logs/C4-ci.log"})
-        (self.d / "check-gates.json").write_text(json.dumps(rec), encoding="utf-8")
-        rb = self.d / "review-batch.md"
-        rb.write_text("- blocker\n", encoding="utf-8")
-        end = log.stat().st_mtime
-        os.utime(prev, (end - 300, end - 300))       # C4 ended long before T4's log was saved
-        os.utime(rb, (end - 250, end - 250))         # inside T4, whatever its duration says
-        self.assertIn("blocker", ft._documents(self.d, self.cfg))
-        os.utime(rb, (end - 1000, end - 1000))       # an earlier Check's report
-        self.assertNotIn("blocker", ft._documents(self.d, self.cfg))
-
     def test_a_link_out_of_the_bundle_makes_the_round_unavailable(self) -> None:
         self.cfg.finding_triage_mode = "api"
         secret = self.tmp / "secret.txt"
@@ -593,6 +549,51 @@ class Run(_Bundle):
         self.cfg.finding_triage_mode = "stub"
         ft.refresh_summary(self.d, self.cfg)
         self.assertIn("QUOTED", (self.d / "SUMMARY.md").read_text(encoding="utf-8"))
+
+    def test_only_a_batch_report_written_during_this_t4_run_is_used(self) -> None:
+        rb = self.d / "review-batch.md"
+        rb.write_text("- blocker\n", encoding="utf-8")
+        now = rb.stat().st_mtime
+        def rows(started, *, log=True):
+            row = {"check": "T4 batch", "rule_id": "T4-batch-review", "result": "pass",
+                   "duration_secs": 100, "started_at": started}
+            if log:
+                row["log"] = "gate-logs/T4-batch-review.log"
+            (self.d / "check-gates.json").write_text(json.dumps({"rows": [row]}),
+                                                      encoding="utf-8")
+        rows(now - 50)                                  # written mid-run
+        self.assertIn("blocker", ft._documents(self.d, self.cfg))
+        rows(now - 50, log=False)                       # same, though the log was not saved
+        self.assertIn("blocker", ft._documents(self.d, self.cfg))
+        rows(now + 10)                                  # this run started after it: stale
+        self.assertNotIn("blocker", ft._documents(self.d, self.cfg))
+        (self.d / "check-gates.json").write_text(json.dumps({"rows": [
+            {"check": "T4 batch", "rule_id": "T4-batch-review", "result": "pass"}]}),
+            encoding="utf-8")                           # no start recorded: no proof
+        self.assertNotIn("blocker", ft._documents(self.d, self.cfg))
+
+    def test_the_gate_runner_records_each_rows_start(self) -> None:
+        rec = json.loads((self.d / "check-gates.json").read_text(encoding="utf-8"))
+        row = next(r for r in rec["rows"] if r.get("rule_id") == "ok")
+        self.assertIsInstance(row.get("started_at"), float)
+
+    def test_an_intact_quoted_block_from_an_earlier_round_is_never_replaced(self) -> None:
+        self.cfg.finding_triage_mode = "stub"
+        ft.run(self.d, self.cfg)
+        old = ft.section(self.d, self.cfg).strip("\n")   # an unchanged earlier block
+        (self.d / ft.JSON).unlink()
+        (self.d / ft.MD).unlink()
+        (self.d / "check-advisory-x.md").write_text("review text\n\n" + old + "\n",
+                                                    encoding="utf-8")
+        self.cfg.finding_triage_mode = "off"
+        assemble.assemble_summary(self.d, self.cfg)        # no block of ours this round
+        self.cfg.finding_triage_mode = "stub"
+        self.cfg.auto_iterate = not self.cfg.auto_iterate  # the new block differs
+        ft.run(self.d, self.cfg)
+        ft.refresh_summary(self.d, self.cfg)
+        after = (self.d / "SUMMARY.md").read_text(encoding="utf-8")
+        self.assertIn(old, after)
+        self.assertIn(ft.section(self.d, self.cfg).strip("\n"), after)
 
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)
