@@ -54,6 +54,12 @@ class Route(unittest.TestCase):
         self.assertEqual(len(r["follow_ups"]), 1)
         self.assertEqual(len(r["ai_decided"]), 2)
 
+    def test_a_spent_rebuild_cap_turns_rebuild_into_stop(self) -> None:
+        r = ft.route([_f("IMPL", "P1")], [], cap_spent=True)
+        self.assertEqual(r["route"], ft.STOP)
+        self.assertIn("cap", r["reason"])
+        self.assertEqual(ft.route([_f("DESIGN", "P2")], [], cap_spent=True)["route"], ft.READY)
+
     def test_nothing_open_is_ready_never_accepted(self) -> None:
         self.assertEqual(ft.route([], [])["route"], ft.READY)
 
@@ -301,6 +307,11 @@ class Run(_Bundle):
                                                encoding="utf-8")
         docs = ft._documents(self.d, self.cfg)
         self.assertEqual(docs.count("</document>"), docs.count("<document "))
+
+    def test_deferred_human_findings_reach_the_model(self) -> None:
+        with mock.patch.object(assemble, "_deferred_needs_human",
+                               return_value=["scope call parked by round 1"]):
+            self.assertIn("scope call parked by round 1", ft._open_items(self.d, self.cfg))
 
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)

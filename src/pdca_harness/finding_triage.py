@@ -109,8 +109,10 @@ def _gating_red(d: Path) -> list[str]:
     return [r.get("check", "?") for r in rows if r.get("gating") and r.get("result") == "fail"]
 
 
-def route(findings: list[dict], gating_red: list[str]) -> dict:
-    """The routing table of ``docs/finding-triage.md``, in its order. Pure."""
+def route(findings: list[dict], gating_red: list[str], *, cap_spent: bool = False) -> dict:
+    """The routing table of ``docs/finding-triage.md``, in its order. Pure. ``cap_spent``:
+    ``[driver].max_auto_iters`` is used up, so a rebuild becomes a stop (the doc keeps the
+    cap as a backstop)."""
     def pick(t: str, prios: tuple[str, ...]) -> list[dict]:
         return [f for f in findings if f["type"] == t and f["priority"] in prios]
 
@@ -131,6 +133,9 @@ def route(findings: list[dict], gating_red: list[str]) -> dict:
         red = f"; gating gate red: {', '.join(gating_red)}" if gating_red else ""
         held = f"; {len(human)} HUMAN finding(s) held for the handover" if human else ""
         out["route"], out["reason"] = REBUILD, f"{n} IMPL P0-P2 finding(s){red}{held}"
+        if cap_spent:
+            out["route"] = STOP
+            out["reason"] += "; but the rebuild cap (max_auto_iters) is spent"
     elif human:
         out["route"], out["reason"] = STOP, f"{len(human)} HUMAN finding(s)"
     else:
@@ -197,6 +202,13 @@ def _open_items(d: Path, cfg: Config) -> str:
     # interrupted round is resumed through settle() before any triage runs.)
     lines = [f"- [{i.kind}] {i.text}" for i in items
              if not i.text.startswith(_SETTLE_MARKER_ITEM)]
+    # …plus the HUMAN findings an earlier auto-iterate round deferred (#409): assembly adds
+    # them to §6 from the ledger, and a clean rebuild may not raise them again.
+    try:
+        lines += [f"- [HUMAN, deferred from an earlier round] {t}"
+                  for t in assemble._deferred_needs_human(d, [i.text for i in items])]
+    except Exception:  # noqa: BLE001 — best effort, like the list above
+        pass
     return _wrap("open-items (the driver's §6 list)", "\n".join(lines) or "(none)")
 
 
@@ -314,7 +326,9 @@ def run(d: Path, cfg: Config) -> None:
             result = {"findings": [], "criterion_met": True, "notes": "stub triage (offline)"}
         else:
             result = _ask_model(cfg, request)
-        result["routing"] = route(result["findings"], _gating_red(d))
+        from . import autoiterate
+        result["routing"] = route(result["findings"], _gating_red(d),
+                                  cap_spent=autoiterate.count(d) >= cfg.max_auto_iters)
         result["today"] = _today(d, cfg)
         result["mode"] = cfg.finding_triage_mode
         result["input_key"] = key
