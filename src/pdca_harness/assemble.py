@@ -559,7 +559,7 @@ def assemble_summary(d: Path, cfg: Config) -> None:
             advisory_block,
             # Shadow-mode finding triage (#1151 prototype): §5 only, never a §6 item. Spliced
             # in only when present, so with the triage off SUMMARY is byte-for-byte as before.
-            *([finding_triage.section(d)] if finding_triage.section(d) else []),
+            *([triage_block] if (triage_block := finding_triage.section(d, cfg)) else []),
             "",
             "## 6. NEEDS-HUMAN — items the human must clear before sign-off",
             _needs_human_block(needs_human),

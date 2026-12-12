@@ -136,11 +136,18 @@ def route(findings: list[dict], gating_red: list[str]) -> dict:
 
 
 def _today(d: Path, cfg: Config) -> str:
-    """What today's rule (IMPL/HUMAN tags, ``autoiterate.eligible``) would decide."""
+    """What today's rule decides, with the same conditions as ``flow._maybe_auto_iterate``:
+    auto-iterate on, the §6 items eligible (``autoiterate.eligible``), budget left."""
     try:
         from . import assemble, autoiterate
-        items = assemble.collect_needs_human(d, cfg)
-        return REBUILD if autoiterate.eligible(items) else STOP
+        if not cfg.auto_iterate:
+            return f"{STOP} (auto-iterate is off)"
+        if not autoiterate.eligible(assemble.collect_needs_human(d, cfg)):
+            return STOP
+        spent = autoiterate.count(d)
+        if spent >= cfg.max_auto_iters:
+            return f"{STOP} (auto-iterate budget spent, {spent}/{cfg.max_auto_iters})"
+        return REBUILD
     except Exception as exc:  # noqa: BLE001 — shadow comparison only, never fatal
         return f"unknown ({type(exc).__name__})"
 
@@ -196,14 +203,23 @@ def _ask_model(d: Path, cfg: Config) -> dict:
     return result
 
 
+def _inert(text: object) -> str:
+    """Model or error text made safe to splice into SUMMARY: one line, no table breaks, no
+    leading Markdown. Every line of the block then starts with text this module writes, so
+    nothing a model returns can open a heading (a fake §9 sign-off) or a ``- [ ]`` §6 item."""
+    s = " ".join(str(text or "").split())
+    return s.replace("|", "/").lstrip("#>-*+[ ")
+
+
 def render(t: dict) -> str:
-    """The §5 block. Plain prose and tables only: nothing here may parse as a §6 item."""
+    """The §5 block. Plain prose and tables only: nothing here may parse as a heading or a
+    §6 item, whatever the model wrote (:func:`_inert`)."""
     if t.get("error"):
-        return f"Triage unavailable this round: {t['error']}"
+        return f"Triage unavailable this round: {_inert(t['error'])}"
     r = t["routing"]
     lines = [
-        f"**Would:** {r['route']} — {r['reason']}.  ",
-        f"**Today's rule decides:** {t.get('today', '?')}.  ",
+        f"**Would:** {r['route']} — {_inert(r['reason'])}.  ",
+        f"**Today's rule decides:** {_inert(t.get('today', '?'))}.  ",
         f"**Success criterion met (model's view):** {'yes' if t.get('criterion_met') else 'no'}.",
         "",
         "| Type | Prio | Finding | Where | Source |",
@@ -211,16 +227,16 @@ def render(t: dict) -> str:
     ]
     order = {k: i for i, k in enumerate(TYPES)}
     for f in sorted(t["findings"], key=lambda f: (f["priority"], order[f["type"]])):
-        lines.append(f"| {f['type']} | {f['priority']} | {f['summary'].replace('|', '/')} "
-                     f"| {f['path_line'] or '—'} | {f['source']} |")
+        lines.append(f"| {f['type']} | {f['priority']} | {_inert(f['summary'])} "
+                     f"| {_inert(f['path_line']) or '—'} | {_inert(f['source'])} |")
     if r["ai_decided"]:
         lines += ["", "AI-decided (DESIGN P2/P3):", ""]
-        lines += [f"* {f['summary']} → {f['decision']}" for f in r["ai_decided"]]
+        lines += [f"* {_inert(f['summary'])} → {_inert(f['decision'])}" for f in r["ai_decided"]]
     if r["follow_ups"]:
         lines += ["", "Proposed follow-up issues (IMPL P3):", ""]
-        lines += [f"* {f['follow_up_title'] or f['summary']}" for f in r["follow_ups"]]
+        lines += [f"* {_inert(f['follow_up_title'] or f['summary'])}" for f in r["follow_ups"]]
     if t.get("notes"):
-        lines += ["", f"Notes: {t['notes']}"]
+        lines += ["", f"Notes: {_inert(t['notes'])}"]
     return "\n".join(lines)
 
 
@@ -228,9 +244,13 @@ def run(d: Path, cfg: Config) -> None:
     """Triage this round once, before assembly. Never raises."""
     if not enabled(cfg):
         return
-    out = d / JSON
-    if out.is_file() and out.stat().st_mtime >= _evidence_mtime(d):
-        return  # already triaged on this evidence (a resumed Check re-enters here)
+    out, md = d / JSON, d / MD
+    try:
+        if out.is_file() and md.is_file() and min(out.stat().st_mtime, md.stat().st_mtime) \
+                >= _evidence_mtime(d):
+            return  # already triaged on this evidence (a resumed Check re-enters here)
+    except OSError:
+        pass  # unreadable cache: triage again
     try:
         if cfg.finding_triage_mode == "stub":
             result = {"findings": [], "criterion_met": True, "notes": "stub triage (offline)"}
@@ -238,17 +258,27 @@ def run(d: Path, cfg: Config) -> None:
             result = _ask_model(d, cfg)
         result["routing"] = route(result["findings"], _gating_red(d))
         result["today"] = _today(d, cfg)
+        text = render(result)
     except Exception as exc:  # noqa: BLE001 — shadow mode must never stop a round
         result = {"error": f"{type(exc).__name__}: {exc}"}
+        text = render(result)
         print(f"finding-triage: {d.name} — unavailable ({result['error']})", file=sys.stderr)
-    out.write_text(json.dumps(result, indent=1), encoding="utf-8")
-    (d / MD).write_text(render(result) + "\n", encoding="utf-8")
+    try:
+        # The JSON last: it is what marks the triage as done (see the cache check above).
+        md.write_text(text + "\n", encoding="utf-8")
+        out.write_text(json.dumps(result, indent=1), encoding="utf-8")
+    except OSError as exc:
+        print(f"finding-triage: {d.name} — could not write the triage ({exc})", file=sys.stderr)
 
 
-def section(d: Path) -> str:
-    """The §5 sub-section assembly appends, or "" when this round has no triage."""
-    p = d / MD
-    if not p.is_file():
+def section(d: Path, cfg: Config) -> str:
+    """The §5 sub-section assembly appends, or "" when the triage is off or this round has
+    none. Never raises: assembly must not fail on a shadow artifact."""
+    if not enabled(cfg):
+        return ""  # switched off: an old finding-triage.md stays out of SUMMARY
+    try:
+        body = (d / MD).read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
         return ""
     return ("\n### Finding triage — shadow mode, does not route (docs/finding-triage.md)\n\n"
-            + p.read_text(encoding="utf-8").strip())
+            + body)
