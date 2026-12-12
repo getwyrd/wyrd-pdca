@@ -3000,9 +3000,15 @@ here) and two wyrd follow-ups.**
   type the `/model` / `/effort` the ladder calls for.   (`pdca.toml` `[leaves.planner]`,
   `agents/planner.md`, `.claude/agents/planner.md`)
 - Upstream: eduralph/pdca-harness#1150 — planner model and effort by plan round.
-- *Not decided here:* what triggers a rebuild. Late rounds are re-triggered by Check findings
-  rather than by build quality; how escalation and the rebuild loop should be decided overall
-  is open for the next Act review.
+- Direction (decided in the same session, not yet applied): the attempt count stops deciding
+  rebuilds and escalation. The next step comes from what the round's findings are — a model
+  sorts them by kind and by whether they threaten the core, fixed code routes the round (defect
+  → iterate-do, design error → iterate-plan, design question → the human then Plan, too big →
+  split, minor only → accept with follow-up issues, red gate → never accept), and the human keeps
+  the final decision. Prototype and evidence: getwyrd/wyrd-pdca#329
+  (`scripts/disposition-backtest/`); driver support: eduralph/pdca-harness#1151. The classifier is
+  not calibrated yet: four prompt versions on 40 rounds swung from mostly Plan to mostly accept,
+  and the human's marking of finding kinds is the measure, not agreement with past decisions.
 
 ## How effectiveness will be judged
 
