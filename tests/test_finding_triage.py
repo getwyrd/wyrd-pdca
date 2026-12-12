@@ -338,8 +338,8 @@ class Run(_Bundle):
             self.assertTrue(flow._maybe_auto_iterate(self.cfg, self.d, by="t", today="d",
                                                      apply_now=False))
         # Refreshed even when run() reports no change (a cache hit after an interruption).
-        self.assertEqual(order, ["decision", ("triage", {"today": ft.REBUILD}), "refresh",
-                                 "apply"])
+        self.assertEqual(order, ["decision", ("triage", {"today": ft.REBUILD, "spent": 0}),
+                                 "refresh", "apply"])
 
     def test_a_failed_triage_is_not_retried_in_the_same_process(self) -> None:
         self.cfg.finding_triage_mode = "api"
@@ -477,6 +477,27 @@ class Run(_Bundle):
         (self.d / "review-batch.md").write_text("- old blocker\n", encoding="utf-8")
         (self.d / "patch.diff").unlink()
         self.assertNotIn("old blocker", ft._documents(self.d, self.cfg))
+
+    def test_outputs_that_are_symlinks_are_replaced_not_written_through(self) -> None:
+        victim = self.tmp / "victim.txt"
+        victim.write_text("precious\n", encoding="utf-8")
+        (self.d / ft.MD).symlink_to(victim)
+        (self.d / ft.JSON).symlink_to(victim)
+        self.cfg.finding_triage_mode = "stub"
+        with contextlib.redirect_stderr(io.StringIO()):
+            ft.run(self.d, self.cfg)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "precious\n")
+        self.assertFalse((self.d / ft.MD).is_symlink())
+
+    def test_the_pre_decision_budget_is_used_for_the_shadow_route(self) -> None:
+        self.cfg.finding_triage_mode = "api"
+        self.cfg.max_auto_iters = 3
+        answer = {"findings": [_f("IMPL", "P1")], "criterion_met": False, "notes": ""}
+        with mock.patch.object(ft, "_ask_model", return_value=answer), \
+                mock.patch("pdca_harness.autoiterate.count", return_value=3):
+            ft.run(self.d, self.cfg, today=ft.REBUILD, spent=2)
+        t = json.loads((self.d / ft.JSON).read_text(encoding="utf-8"))
+        self.assertEqual(t["routing"]["route"], ft.REBUILD)
 
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)

@@ -406,7 +406,7 @@ def _maybe_auto_iterate(
     # that block is swapped: re-assembling would reset §6 boxes the human may have ticked.
     # Refreshed even on a cache hit; a no-op when SUMMARY already carries this block.
     if finding_triage.enabled(cfg):
-        finding_triage.run(d, cfg, today=finding_triage.REBUILD)
+        finding_triage.run(d, cfg, today=finding_triage.REBUILD, spent=spent)
         finding_triage.refresh_summary(d, cfg)
     return _apply_decision(cfg, d, by="auto-iterate", today=today,
                            apply_now=apply_now) == "iterate-do"

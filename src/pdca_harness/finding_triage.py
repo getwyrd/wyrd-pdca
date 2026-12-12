@@ -290,13 +290,16 @@ def _gate_log_tails(d: Path) -> list[str]:
         p = _inside(d, str(r["log"]))
         if p is None:
             continue  # only logs inside this bundle
+        want = min(_LOG_TAIL, budget)
         try:
-            text = p.read_text(encoding="utf-8", errors="replace")
+            with p.open("rb") as fh:   # read only the tail: a timed-out log can be huge
+                size = fh.seek(0, os.SEEK_END)
+                fh.seek(max(0, size - want))
+                tail = fh.read(want).decode("utf-8", errors="replace")
         except OSError:
             continue
-        tail = text[-min(_LOG_TAIL, budget):]
         budget -= len(tail)
-        cut = "[…start of log omitted…]\n" if len(tail) < len(text) else ""
+        cut = "[…start of log omitted…]\n" if size > want else ""
         out.append(_wrap(f"gate log {r['log']} ({r.get('check', '?')}: {r.get('result')})",
                          cut + tail))
     return out
@@ -376,18 +379,30 @@ def render(t: dict) -> str:
     return "\n".join(lines)
 
 
+def _atomic_write(p: Path, text: str) -> None:
+    """Write a fresh temp file and rename it over ``p``. The rename replaces the directory
+    entry, so a ``p`` that is a symlink is replaced, never written through; and a failed
+    write leaves the old file whole."""
+    tmp = p.with_name(p.name + ".triage-tmp")
+    tmp.unlink(missing_ok=True)
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, p)
+
+
 #: Inputs whose triage failed in THIS process: not retried until the next invocation, so an
 #: outage costs one timeout per round, not one per call site (Check, Pass B, auto-iterate).
 _FAILED: set[tuple[str, str]] = set()
 
 
-def run(d: Path, cfg: Config, *, today: str | None = None) -> bool:
+def run(d: Path, cfg: Config, *, today: str | None = None,
+        spent: int | None = None) -> bool:
     """Triage this round before assembly; the model is asked once per distinct input. Never
     raises. True iff the rendered block changed (a new classification, or a cached one whose
     routing or today's-rule line now reads differently), so a caller holding an assembled
     SUMMARY knows §5 is out of date (:func:`refresh_summary`). ``today``: what today's rule
     decided, from a caller that has just decided it (auto-iterate, whose own decision file
-    would otherwise read as someone else's)."""
+    would otherwise read as someone else's), with ``spent``, the rebuild budget it decided on
+    (its own decision has already spent the next round by the time it calls)."""
     if not enabled(cfg):
         return False
     out, md = d / JSON, d / MD
@@ -411,8 +426,9 @@ def run(d: Path, cfg: Config, *, today: str | None = None) -> bool:
         else:
             result = _ask_model(cfg, request)
         from . import autoiterate
+        used = autoiterate.count(d) if spent is None else spent
         result["routing"] = route(result["findings"], _gating_red(d),
-                                  cap_spent=autoiterate.count(d) >= cfg.max_auto_iters)
+                                  cap_spent=used >= cfg.max_auto_iters)
         result["today"] = today or _today(d, cfg)
         result["mode"] = cfg.finding_triage_mode
         result["input_key"] = key
@@ -429,8 +445,8 @@ def run(d: Path, cfg: Config, *, today: str | None = None) -> bool:
         before = None
     try:
         # The JSON last: it is what marks the triage as done (see the cache check above).
-        md.write_text(text + "\n", encoding="utf-8")
-        out.write_text(json.dumps(result, indent=1), encoding="utf-8")
+        _atomic_write(md, text + "\n")
+        _atomic_write(out, json.dumps(result, indent=1))
     except (OSError, UnicodeError) as exc:
         print(f"finding-triage: {d.name} — could not write the triage ({exc})", file=sys.stderr)
         return False
@@ -469,9 +485,7 @@ def refresh_summary(d: Path, cfg: Config) -> None:
         if new != text:
             # Atomic: SUMMARY holds the human's §6 ticks; a failed write must leave the old
             # file whole.
-            tmp = p.with_name(p.name + ".triage-tmp")
-            tmp.write_text(new, encoding="utf-8")
-            os.replace(tmp, p)
+            _atomic_write(p, new)
     except (OSError, UnicodeError) as exc:
         print(f"finding-triage: {d.name} — could not update SUMMARY §5 ({exc})", file=sys.stderr)
 
