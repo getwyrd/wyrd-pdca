@@ -530,18 +530,6 @@ class Run(_Bundle):
         t = json.loads((self.d / ft.JSON).read_text(encoding="utf-8"))
         self.assertEqual(t["routing"]["route"], ft.REBUILD)
 
-    def test_a_human_decision_is_not_triaged_as_an_auto_one(self) -> None:
-        from pdca_harness import flow
-        self.cfg.auto_iterate = True
-        with mock.patch.object(flow.state, "state", return_value=flow.state.AWAITING_SIGNOFF), \
-                mock.patch.object(flow.leaves, "signoff_decision", return_value="iterate-do"), \
-                mock.patch.object(flow.leaves, "signoff_rationale",
-                                  return_value="Auto-iterate (round 1): a human's own words"), \
-                mock.patch.object(flow, "_shadow_triage") as shadow, \
-                contextlib.redirect_stderr(io.StringIO()):
-            flow._maybe_auto_iterate(self.cfg, self.d, by="t", today="d", apply_now=False)
-        shadow.assert_not_called()
-
     def test_the_model_call_has_a_wall_clock_deadline(self) -> None:
         import threading
         release = threading.Event()
@@ -574,55 +562,6 @@ class Run(_Bundle):
         self.assertEqual(ask.call_count, 1)
         self.assertNotIn("error", json.loads((self.d / ft.JSON).read_text(encoding="utf-8")))
 
-    def test_a_resumed_auto_decision_gets_its_triage_before_it_is_applied(self) -> None:
-        from pdca_harness import flow, leaves
-        self.cfg.auto_iterate = True
-        self.cfg.finding_triage_mode = "stub"
-        (self.d / leaves.SIGNOFF_DECISION).write_text("iterate-do\nAuto-iterate…\n", encoding="utf-8")
-        ft.write_pending(self.d, 1)
-        with mock.patch.object(flow.state, "state", return_value=flow.state.AWAITING_SIGNOFF), \
-                mock.patch.object(flow, "_shadow_triage") as shadow, \
-                contextlib.redirect_stderr(io.StringIO()):
-            self.assertFalse(flow._maybe_auto_iterate(self.cfg, self.d, by="t", today="d",
-                                                      apply_now=False))
-        shadow.assert_called_once_with(self.cfg, self.d, spent=1)
-
-    def test_a_marker_beside_a_different_decision_is_ignored(self) -> None:
-        from pdca_harness import leaves
-        (self.d / leaves.SIGNOFF_DECISION).write_text("iterate-do\nAuto-iterate…\n", encoding="utf-8")
-        ft.write_pending(self.d, 1)
-        (self.d / leaves.SIGNOFF_DECISION).write_text("accept\nthe human's call\n", encoding="utf-8")
-        self.assertIsNone(ft.pending_for_decision(self.d))
-
-    def test_the_marker_is_written_atomically_never_through_a_symlink(self) -> None:
-        from pdca_harness import leaves
-        victim = self.tmp / "victim.txt"
-        victim.write_text("precious\n", encoding="utf-8")
-        (self.d / ft.PENDING).symlink_to(victim)
-        (self.d / leaves.SIGNOFF_DECISION).write_text("iterate-do\n", encoding="utf-8")
-        ft.write_pending(self.d, 0)
-        self.assertEqual(victim.read_text(encoding="utf-8"), "precious\n")
-
-    def test_the_marker_spans_the_triage_and_is_removed_after(self) -> None:
-        from pdca_harness import flow, leaves
-        self.cfg.finding_triage_mode = "stub"
-        (self.d / leaves.SIGNOFF_DECISION).write_text("iterate-do\n", encoding="utf-8")
-        seen = []
-        with mock.patch.object(ft, "run",
-                               side_effect=lambda *a, **k: seen.append(ft.pending_for_decision(self.d))):
-            flow._shadow_triage(self.cfg, self.d, spent=2)
-        self.assertEqual(seen, [2])
-        self.assertFalse((self.d / ft.PENDING).exists())
-
-    def test_a_damaged_marker_is_ignored(self) -> None:
-        from pdca_harness import leaves
-        (self.d / leaves.SIGNOFF_DECISION).write_text("iterate-do\n", encoding="utf-8")
-        h = ft._decision_hash(self.d)
-        for spent in ("1e309", "-1", "true", '"2"', "2.5"):
-            (self.d / ft.PENDING).write_text(f'{{"spent": {spent}, "decision": "{h}"}}',
-                                             encoding="utf-8")
-            self.assertIsNone(ft.pending_for_decision(self.d), spent)
-
     def test_the_standing_validation_row_is_not_sent_as_a_finding(self) -> None:
         rows = [mock.Mock(kind=assemble.STANDING, text="Validation — fitness-to-purpose"),
                 mock.Mock(kind=assemble.HUMAN, text="a real scope call")]
@@ -632,14 +571,17 @@ class Run(_Bundle):
         self.assertIn("a real scope call", items)
         self.assertNotIn("fitness-to-purpose", items)
 
-    def test_a_marker_that_cannot_be_removed_never_stops_auto_iterate(self) -> None:
-        from pdca_harness import flow
+    def test_a_quoted_marker_pair_in_reviewer_text_is_never_deleted(self) -> None:
         self.cfg.finding_triage_mode = "stub"
-        (self.d / ft.PENDING).mkdir()               # unlink() raises on a directory
-        with mock.patch.object(ft, "run"), contextlib.redirect_stderr(io.StringIO()):
-            flow._shadow_triage(self.cfg, self.d, spent=0)   # must not raise
-            self.cfg.finding_triage_mode = "off"
-            flow._shadow_triage(self.cfg, self.d, spent=0)
+        ft.run(self.d, self.cfg)
+        forged = ft.section(self.d, self.cfg).strip("\n").replace("stub triage", "QUOTED")
+        (self.d / "check-advisory-x.md").write_text("review text\n\n" + forged + "\n",
+                                                    encoding="utf-8")
+        self.cfg.finding_triage_mode = "off"
+        assemble.assemble_summary(self.d, self.cfg)          # no block of ours yet
+        self.cfg.finding_triage_mode = "stub"
+        ft.refresh_summary(self.d, self.cfg)
+        self.assertIn("QUOTED", (self.d / "SUMMARY.md").read_text(encoding="utf-8"))
 
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)

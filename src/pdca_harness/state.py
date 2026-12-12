@@ -129,7 +129,6 @@ DOWNSTREAM_OF_BRIEF = [
     # attempt's findings, so an iterate archives it and the rebuild is triaged fresh.
     "finding-triage.json",
     "finding-triage.md",
-    "finding-triage-pending",
     # The rubric snapshot (#314): a Do/Check-era artifact, so an iterate archives it and
     # the rebuild takes a fresh one — a rubric that changed between attempts SHOULD apply
     # to the next.

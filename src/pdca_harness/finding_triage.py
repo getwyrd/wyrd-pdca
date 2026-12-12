@@ -27,6 +27,7 @@ import hashlib
 import html
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -441,51 +442,6 @@ def _atomic_write(p: Path, text: str) -> None:
     os.replace(tmp, p)
 
 
-#: Written by flow right after auto-iterate records its decision, removed once the shadow
-#: triage of that round is in SUMMARY. Driver-owned proof, for a resumed run, that the
-#: recorded decision is auto-iterate's own: it holds a hash of that decision file and the
-#: budget the decision was made on.
-PENDING = "finding-triage-pending"
-
-
-def _decision_hash(d: Path) -> str:
-    from . import leaves
-    return hashlib.sha256((d / leaves.SIGNOFF_DECISION).read_bytes()).hexdigest()
-
-
-def write_pending(d: Path, spent: int) -> None:
-    """Write the :data:`PENDING` marker for the decision auto-iterate has just written:
-    the budget it decided on, and a hash of that decision file. Atomic (never through a
-    symlink); best effort."""
-    try:
-        _atomic_write(d / PENDING, json.dumps({"spent": spent, "decision": _decision_hash(d)}))
-    except (OSError, UnicodeError) as exc:
-        print(f"finding-triage: {d.name} — could not write {PENDING} ({exc})", file=sys.stderr)
-
-
-def pending_for_decision(d: Path) -> int | None:
-    """The budget recorded in a :data:`PENDING` marker that names the decision now on disk,
-    else None. A marker beside any other decision (a human's, written later) is ignored."""
-    try:
-        m = json.loads((d / PENDING).read_text(encoding="utf-8"))
-        spent = m.get("spent") if isinstance(m, dict) else None
-        if (isinstance(spent, int) and not isinstance(spent, bool) and spent >= 0
-                and m.get("decision") == _decision_hash(d)):
-            return spent
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    return None
-
-
-def drop_pending(d: Path) -> None:
-    """Remove the :data:`PENDING` marker, best effort: a shadow artifact must never stop
-    auto-iterate, whatever is at that path."""
-    try:
-        (d / PENDING).unlink(missing_ok=True)
-    except OSError as exc:
-        print(f"finding-triage: {d.name} — could not remove {PENDING} ({exc})", file=sys.stderr)
-
-
 #: Inputs whose triage failed in THIS process: not retried until the next invocation, so an
 #: outage costs one timeout per round, not one per call site (Check, Pass B, auto-iterate).
 _FAILED: set[tuple[str, str]] = set()
@@ -558,7 +514,8 @@ _SECTION6 = "\n## 6. NEEDS-HUMAN"
 #: Bound the generated block. Model text is HTML-escaped, so it can never contain these;
 #: reviewer text quoted in §5 might, so a block is replaced only when it is complete and
 #: sits right before §6 (where assembly always puts it).
-_BEGIN, _END = "<!-- finding-triage:begin -->", "<!-- finding-triage:end -->"
+_BEGIN, _END = "<!-- finding-triage:begin", "<!-- finding-triage:end -->"
+_BEGIN_RE = re.compile(r"<!-- finding-triage:begin sha256=([0-9a-f]{64}) -->\n")
 
 
 def refresh_summary(d: Path, cfg: Config) -> None:
@@ -577,6 +534,13 @@ def refresh_summary(d: Path, cfg: Config) -> None:
         start = text.rfind("\n\n" + _BEGIN, i5, i6)
         end = text.rfind(_END, i5, i6)
         own = start >= 0 and end > start and not text[end + len(_END):i6].strip()
+        if own:
+            # Ours only if the body still hashes to what its begin marker says: a quoted
+            # pair in reviewer text (or an edited block) is left alone and the new block is
+            # inserted after it.
+            m = _BEGIN_RE.match(text, start + 2)
+            body = text[m.end():end].rstrip("\n") if m else None
+            own = body is not None and hashlib.sha256(body.encode()).hexdigest() == m.group(1)
         # Laid out exactly as assembly lays it out (block, blank line, §6), so a refreshed
         # SUMMARY is byte for byte what assembly would write there.
         pre = text[:start + 1] if own else text[:i6]
@@ -602,8 +566,9 @@ def section(d: Path, cfg: Config) -> str:
         body = render(_validated(t))
     except Exception:  # noqa: BLE001 — a damaged record shows nothing, never breaks assembly
         return ""
-    return (f"\n{_BEGIN}\n{_HEADING}, does not route (docs/finding-triage.md)\n\n"
-            + body + f"\n{_END}")
+    inner = f"{_HEADING}, does not route (docs/finding-triage.md)\n\n{body}"
+    digest = hashlib.sha256(inner.encode()).hexdigest()
+    return f"\n{_BEGIN} sha256={digest} -->\n{inner}\n{_END}"
 
 
 def _validated(t: object) -> dict:
