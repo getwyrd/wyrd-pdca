@@ -19,3 +19,22 @@ and of core vs follow-up.
 
 Open from tune4: 7–13 follow-ups per accepted round is too many; `risk_acceptance` is used as a
 catch-all (86 follow-ups); red gating gates were judged follow-ups (now overridden in code).
+
+## Brief contamination (found in review, fixed after these runs)
+
+The brief shown for a round was the next archived brief or the current one, with later
+carry-forward sections stripped. In-place edits made after the round (for example the
+"iteration-12 amendment" inside `results/issue_257/brief.md:246`, shown to round 9) were not
+stripped, so some rounds were judged against requirements written later. The record cannot
+always recover the brief in force: the driver archives a brief only on iterate-plan, and git
+holds only each bundle's final state.
+
+Each round now carries `brief_status`: `exact` (archived at the end of that round, or the final
+round), `later-edits` (the brief body names a later round), or `inexact` (no later reference
+seen, but unnumbered edits would not show). `later-edits` rounds are excluded by default
+(`--include-later-edits` to keep them). Of the 554 human-decided rounds: 270 exact, 189 inexact,
+81 later-edits.
+
+In these runs, 6 of the 40 tuning rounds were `later-edits` and 6 `inexact`. On tune4, agreement
+was 14/26 on exact briefs, 1/6 on inexact and 0/6 on later-edits: the contamination mattered, and
+future scoring should lead with the exact rounds.

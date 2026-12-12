@@ -200,6 +200,24 @@ def brief_for_round(text: str, n: int) -> str:
     return CF_RE.sub(lambda m: "" if int(m.group(1)) >= n else m.group(0), text)
 
 
+LATER_REF = re.compile(r"(?i)\b(?:iteration|round|attempt)[ -]?(\d+)\b|\bv(\d+)\b")
+
+
+def brief_status(r: dict) -> str:
+    """How far the brief shown for this round can be trusted to be the one in force then.
+    exact: archived at the end of this round (iterate-plan), or the bundle's final round.
+    later-edits: the body (outside carry-forward sections) names a later round, i.e. it was
+    edited in place after this round. inexact: no such reference seen, but in-place edits
+    without a round number would not show, so it may still contain later requirements."""
+    if r["final"] or (r["brief"] and Path(r["brief"]).parent.name == f"iteration-v{r['round']}"):
+        return "exact"
+    if not r["brief"]:
+        return "inexact"
+    body = CF_RE.sub("", Path(r["brief"]).read_text(errors="replace"))
+    later = any(int(m.group(1) or m.group(2)) >= r["round"] for m in LATER_REF.finditer(body))
+    return "later-edits" if later else "inexact"
+
+
 def rounds() -> list[dict]:
     out = []
     for bdir in sorted(RESULTS.glob("issue_*")):
@@ -247,6 +265,7 @@ def rounds() -> list[dict]:
             r["rounds_after"] = len(later)
             r["later_plan"] = any(x["label"] == "iterate-plan" for x in later)
             r["bundle_end"] = bl[-1]["label"] if bl[-1]["final"] else "open"
+            r["brief_status"] = brief_status(r)
         out += bl
     return out
 
@@ -329,6 +348,8 @@ def cmd_pilot(args) -> None:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     rs = rounds()
+    if not args.include_later_edits:
+        rs = [r for r in rs if r["brief_status"] != "later-edits"]
     if args.name == "pilot":
         sel = pick(rs, args.n, args.seed)
     else:
@@ -359,6 +380,7 @@ def cmd_pilot(args) -> None:
             rec = {"id": r["id"], "label": r["label"], "decided_by": r["decided_by"],
                    "date": r["date"], "rounds_after": r["rounds_after"],
                    "later_plan": r["later_plan"], "bundle_end": r["bundle_end"],
+                   "brief_status": r["brief_status"],
                    "stop_reason": resp.stop_reason, "input_tokens": u.input_tokens,
                    "output_tokens": u.output_tokens, "usd": round(usd, 4)}
             if resp.stop_reason == "end_turn":
@@ -393,6 +415,13 @@ def cmd_score(args) -> None:
           f"total ${sum(r['usd'] for r in recs):.2f}")
     print("confusion (human -> routed):", dict(Counter((r["label"], _rec(r)[0]) for r in ok)))
     print("escalated:", sum(_rec(r)[1] for r in ok), "of", len(ok))
+    by_id = {x["id"]: x for x in rounds()}
+    for r in ok:
+        r.setdefault("brief_status", by_id[r["id"]]["brief_status"] if r["id"] in by_id else "?")
+    for st in ("exact", "inexact", "later-edits"):
+        g = [r for r in ok if r["brief_status"] == st]
+        if g:
+            print(f"brief {st}: {sum(_rec(r)[0] == r['label'] for r in g)}/{len(g)} agree")
     if any("routed" in r for r in ok):
         fs = [f for r in ok for f in r["result"]["findings"]]
         core = [f for f in fs if f.get("threatens_core", f.get("blocking"))]
@@ -443,6 +472,8 @@ def main() -> None:
     p.add_argument("--out", required=True)
     p.add_argument("--max-usd", type=float, default=5.0)
     p.add_argument("--jobs", type=int, default=8)
+    p.add_argument("--include-later-edits", action="store_true",
+                   help="also use rounds whose brief was visibly edited after the round")
     p.add_argument("--name", default="pilot", help="run name; anything but 'pilot' builds the tuning set")
     p.set_defaults(fn=cmd_pilot)
     s = sub.add_parser("score")
