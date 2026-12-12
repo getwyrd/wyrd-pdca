@@ -132,18 +132,20 @@ def route(findings: list[dict], gating_red: list[str], *, cap_spent: bool = Fals
     }
     if design_human:
         out["route"], out["reason"] = STOP, f"{len(design_human)} DESIGN P0/P1 finding(s) for the human"
-    elif impl_rebuild or gating_red:
+    elif impl_rebuild or out["ai_decided"] or gating_red:
         n = len(impl_rebuild)
+        ai = (f"; {len(out['ai_decided'])} AI-decided DESIGN P2/P3 to build"
+              if out["ai_decided"] else "")
         red = f"; gating gate red: {', '.join(gating_red)}" if gating_red else ""
         held = f"; {len(human)} HUMAN finding(s) held for the handover" if human else ""
-        out["route"], out["reason"] = REBUILD, f"{n} IMPL P0-P2 finding(s){red}{held}"
+        out["route"], out["reason"] = REBUILD, f"{n} IMPL P0-P2 finding(s){ai}{red}{held}"
         if cap_spent:
             out["route"] = STOP
             out["reason"] += "; but the rebuild cap (max_auto_iters) is spent"
     elif human:
         out["route"], out["reason"] = STOP, f"{len(human)} HUMAN finding(s)"
     else:
-        out["route"], out["reason"] = READY, "only follow-ups and AI-decided items remain"
+        out["route"], out["reason"] = READY, "only follow-up issues remain"
     return out
 
 
@@ -277,11 +279,13 @@ def _from_current_t4(d: Path, p: Path) -> bool:
                    and "batch-review" in str(r.get("rule_id", "")))
         log = _inside(d, str(row["log"])) if row.get("log") else None
         if log is None:
-            # The row's log could not be saved (log_error). check-gates.json is no anchor
-            # (Pass B rewrites it without re-running T4), so fall back to the attempt: a
-            # report newer than this attempt's patch.diff.
-            patch = d / "patch.diff"
-            return patch.is_file() and p.stat().st_mtime >= patch.stat().st_mtime
+            # The row's log could not be saved (log_error). The rows listed before it ran
+            # before it in this Check, so their newest log is a lower bound; with none, there
+            # is no proof the report is this Check's, and it is left out.
+            earlier = [q.stat().st_mtime for r in rows[:rows.index(row)]
+                       if isinstance(r, dict) and r.get("log")
+                       and (q := _inside(d, str(r["log"]))) is not None]
+            return bool(earlier) and p.stat().st_mtime >= max(earlier)
         end = log.stat().st_mtime
         # Rows run one after another and each log is saved as its row ends, so the newest
         # other log saved before T4's marks a moment before T4 started (no duration

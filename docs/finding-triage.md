@@ -53,10 +53,14 @@ In this order:
 
 1. Any **DESIGN P0/P1** → stop for the human (rebuilding against a brief with an open
    P0/P1 design issue wastes a round).
-2. Any **IMPL P0–P2**, or a red gating gate → the engine rebuilds. HUMAN findings beside it
-   are held for the handover, as today (#409).
+2. Any **IMPL P0–P2**, any **DESIGN P2/P3** (its AI decision goes into the brief), or a red
+   gating gate → the engine rebuilds. HUMAN findings beside it are held for the handover, as
+   today (#409).
 3. Any **HUMAN** finding → stop for the human.
-4. Otherwise → ready for the human's accept, with the IMPL P3 follow-ups and the AI-decided
-   DESIGN P2/P3 items listed. The engine never accepts on its own (C6).
+4. Otherwise → ready for the human's accept, with the IMPL P3 follow-ups listed and every
+   earlier AI decision in §6 for overrule. The engine never accepts on its own (C6).
+
+A DESIGN P2/P3 choice the patch already makes, defensibly, is not an open finding: only a
+choice the patch has not made (or made indefensibly) is listed, so it always means a rebuild.
 
 `[driver].max_auto_iters` stays as a backstop on rebuilds, not as their trigger.

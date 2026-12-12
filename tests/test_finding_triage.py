@@ -47,18 +47,22 @@ class Route(unittest.TestCase):
         for p in ft.PRIORITIES:
             self.assertEqual(ft.route([_f("HUMAN", p)], [])["route"], ft.STOP, p)
 
-    def test_follow_ups_and_ai_decisions_leave_the_round_ready(self) -> None:
-        r = ft.route([_f("IMPL", "P3", follow_up_title="Tidy"),
-                      _f("DESIGN", "P2", decision="pick A"), _f("DESIGN", "P3")], [])
+    def test_follow_ups_alone_leave_the_round_ready(self) -> None:
+        r = ft.route([_f("IMPL", "P3", follow_up_title="Tidy")], [])
         self.assertEqual(r["route"], ft.READY)
         self.assertEqual(len(r["follow_ups"]), 1)
+
+    def test_an_ai_decided_design_finding_is_built_by_a_rebuild(self) -> None:
+        r = ft.route([_f("IMPL", "P3"), _f("DESIGN", "P2", decision="pick A"),
+                      _f("DESIGN", "P3")], [])
+        self.assertEqual(r["route"], ft.REBUILD)
         self.assertEqual(len(r["ai_decided"]), 2)
 
     def test_a_spent_rebuild_cap_turns_rebuild_into_stop(self) -> None:
         r = ft.route([_f("IMPL", "P1")], [], cap_spent=True)
         self.assertEqual(r["route"], ft.STOP)
         self.assertIn("cap", r["reason"])
-        self.assertEqual(ft.route([_f("DESIGN", "P2")], [], cap_spent=True)["route"], ft.READY)
+        self.assertEqual(ft.route([_f("IMPL", "P3")], [], cap_spent=True)["route"], ft.READY)
 
     def test_nothing_open_is_ready_never_accepted(self) -> None:
         self.assertEqual(ft.route([], [])["route"], ft.READY)
@@ -463,11 +467,18 @@ class Run(_Bundle):
         gj.write_text(json.dumps(rec), encoding="utf-8")
         rb = self.d / "review-batch.md"
         rb.write_text("- blocker\n", encoding="utf-8")
-        patch = (self.d / "patch.diff").stat().st_mtime
-        os.utime(rb, (patch + 3600, patch + 3600))   # this attempt, however long Pass B waited
-        os.utime(gj, (patch + 99999, patch + 99999))
+        self.assertNotIn("blocker", ft._documents(self.d, self.cfg))  # nothing ran before T4
+        logs = self.d / "gate-logs"
+        logs.mkdir(exist_ok=True)
+        prev = logs / "C4-ci.log"
+        prev.write_text("ok\n", encoding="utf-8")
+        rec["rows"].insert(0, {"check": "C4", "rule_id": "C4-ci", "result": "pass",
+                               "log": "gate-logs/C4-ci.log"})
+        gj.write_text(json.dumps(rec), encoding="utf-8")
+        ran = prev.stat().st_mtime
+        os.utime(rb, (ran + 60, ran + 60))           # written after C4, in this Check
         self.assertIn("blocker", ft._documents(self.d, self.cfg))
-        os.utime(rb, (patch - 10, patch - 10))       # an earlier attempt's report
+        os.utime(rb, (ran - 60, ran - 60))           # an earlier Check's report
         self.assertNotIn("blocker", ft._documents(self.d, self.cfg))
 
     def test_only_a_batch_report_from_this_t4_run_is_used(self) -> None:
