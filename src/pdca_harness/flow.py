@@ -390,6 +390,13 @@ def _maybe_auto_iterate(
     if finding_triage.enabled(cfg):
         finding_triage.run(d, cfg)
         finding_triage.refresh_summary(d, cfg)
+        # The triage may have waited on the network: a human may have signed off, or the
+        # bundle moved on, meanwhile. Re-check, so the shadow step never lets a stale
+        # decision overwrite theirs.
+        if state.state(d) != state.AWAITING_SIGNOFF or leaves.signoff_decision(d):
+            print(f"flow: {d.name} — not auto-iterating: the bundle changed while the "
+                  "finding triage ran", file=sys.stderr)
+            return False
     try:
         autoiterate.write_decision(d, items)
     except autoiterate.DeferredLedgerUnreadable as exc:

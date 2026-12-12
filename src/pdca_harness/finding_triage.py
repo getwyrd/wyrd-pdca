@@ -227,11 +227,36 @@ def _documents(d: Path, cfg: Config) -> str:
     names += ["build-notes.md", "size-signal.json"]
     parts = [_open_items(d, cfg)]
     for n in names:
-        p = d / n
-        if p.is_file():
+        p = _inside(d, n)
+        if p is None:
+            continue
+        if n == "review-batch.md" and not _newer_than_patch(d, p):
+            continue  # a rejected attempt's report: the T4 row did not rewrite it this round
+        try:
             parts.append(_wrap(n, p.read_text(encoding="utf-8", errors="replace")))
+        except OSError:
+            continue
     parts += _gate_log_tails(d)
     return "\n\n".join(parts)
+
+
+def _inside(d: Path, rel: str) -> Path | None:
+    """``d / rel`` if it is a file that resolves inside the bundle, else None. Everything
+    the model reads goes to the API: a symlink must not carry a file from elsewhere."""
+    try:
+        p = (d / rel).resolve()
+        return p if p.is_relative_to(d.resolve()) and p.is_file() else None
+    except (OSError, ValueError):
+        return None
+
+
+def _newer_than_patch(d: Path, p: Path) -> bool:
+    """True if ``p`` was written after this attempt's patch.diff (or there is none)."""
+    try:
+        patch = d / "patch.diff"
+        return not patch.is_file() or p.stat().st_mtime >= patch.stat().st_mtime
+    except OSError:
+        return False
 
 
 #: Per log and in total: the end of a log is where a gate reports its failures.
@@ -245,14 +270,14 @@ def _gate_log_tails(d: Path) -> list[str]:
         rows = json.loads((d / "check-gates.json").read_text(encoding="utf-8")).get("rows", [])
     except (OSError, ValueError, AttributeError):
         return []
-    out, budget, root = [], _LOGS_TOTAL, d.resolve()
+    out, budget = [], _LOGS_TOTAL
     for r in rows:
         if not isinstance(r, dict) or not r.get("log") or budget <= 0:
             continue
         if r.get("result") in ("pass", "none") and not r.get("flaky"):
             continue
-        p = (d / str(r["log"])).resolve()
-        if not p.is_relative_to(root) or not p.is_file():
+        p = _inside(d, str(r["log"]))
+        if p is None:
             continue  # only logs inside this bundle
         try:
             text = p.read_text(encoding="utf-8", errors="replace")

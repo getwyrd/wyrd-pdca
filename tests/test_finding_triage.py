@@ -339,6 +339,25 @@ class Run(_Bundle):
         # Refreshed even when run() reports no change (a cache hit after an interruption).
         self.assertEqual(order[:3], ["triage", "refresh", "decision"])
 
+    def test_a_decision_recorded_during_the_triage_wins(self) -> None:
+        from pdca_harness import flow
+        self.cfg.auto_iterate = True
+        self.cfg.finding_triage_mode = "stub"
+        decisions = iter(["", "accept"])     # none before the triage, the human's after
+        with mock.patch.object(flow.state, "state", return_value=flow.state.AWAITING_SIGNOFF), \
+                mock.patch.object(flow.leaves, "signoff_decision",
+                                  side_effect=lambda d: next(decisions)), \
+                mock.patch.object(flow.assemble, "collect_needs_human", return_value=[]), \
+                mock.patch.object(flow.autoiterate, "eligible", return_value=True), \
+                mock.patch.object(flow.autoiterate, "count", return_value=0), \
+                mock.patch.object(ft, "run", return_value=True), \
+                mock.patch.object(ft, "refresh_summary"), \
+                mock.patch.object(flow.autoiterate, "write_decision") as write, \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(flow._maybe_auto_iterate(self.cfg, self.d, by="t", today="d",
+                                                      apply_now=False))
+        write.assert_not_called()
+
     def test_a_failed_triage_is_not_retried_in_the_same_process(self) -> None:
         self.cfg.finding_triage_mode = "api"
         with mock.patch.object(ft, "_ask_model", side_effect=TimeoutError("slow")) as ask, \
@@ -444,6 +463,21 @@ class Run(_Bundle):
         self.assertNotIn("all green", docs)
         self.assertNotIn("root:", docs)
         self.assertLess(docs.count("x"), ft._LOG_TAIL + 100)
+
+    def test_a_symlink_out_of_the_bundle_is_never_read(self) -> None:
+        secret = self.tmp / "secret.txt"
+        secret.write_text("TOP SECRET\n", encoding="utf-8")
+        (self.d / "check-advisory-evil.md").symlink_to(secret)
+        self.assertNotIn("TOP SECRET", ft._documents(self.d, self.cfg))
+
+    def test_a_batch_report_older_than_the_patch_is_left_out(self) -> None:
+        rb = self.d / "review-batch.md"
+        rb.write_text("- stale blocker from the rejected attempt\n", encoding="utf-8")
+        later = rb.stat().st_mtime + 10
+        os.utime(self.d / "patch.diff", (later, later))
+        self.assertNotIn("stale blocker", ft._documents(self.d, self.cfg))
+        os.utime(rb, (later + 5, later + 5))
+        self.assertIn("stale blocker", ft._documents(self.d, self.cfg))
 
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)
