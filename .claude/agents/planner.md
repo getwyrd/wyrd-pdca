@@ -152,7 +152,7 @@ faster than Do could close them; it lifts by itself as sign-offs land.
   edge-case density to the deterministic gates, since a single scalar mixing the two would
   mis-route a high-edge-case but low-blast bundle. Since 2026-09-20 this signal routes
   NOTHING at Do or Check: the builder tier is the attempt ladder (opus/medium first since
-  2026-09-28, opus/xhigh for attempts 2 to 4, fable/xhigh from attempt 5) and the adversary
+  2026-09-28, opus/xhigh from attempt 2; no fable tier since 2026-12-12) and the adversary
   and code-review lenses run on every bundle. It still feeds the size estimate. So a brief
   you rate `high` gets no stronger first build from the rating alone — **pin one with
   `- **Do model:** <name>`**: `opus` for a hard slice (opus at xhigh, tier 2 from the start),
