@@ -15,7 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
-from . import brief, doctor, settle, size_signal, state
+from . import brief, doctor, finding_triage, settle, size_signal, state
 from .config import Config
 from .gates import canonical_elements
 
@@ -557,6 +557,9 @@ def assemble_summary(d: Path, cfg: Config) -> None:
             "",
             review_text.strip(),
             advisory_block,
+            # Shadow-mode finding triage (#1151 prototype): §5 only, never a §6 item. Spliced
+            # in only when present, so with the triage off SUMMARY is byte-for-byte as before.
+            *([finding_triage.section(d)] if finding_triage.section(d) else []),
             "",
             "## 6. NEEDS-HUMAN — items the human must clear before sign-off",
             _needs_human_block(needs_human),

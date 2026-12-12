@@ -357,6 +357,13 @@ class Config:
     # once the bundle is about to stop for the human (:mod:`settle`). ``pdca flow`` sets it
     # iff auto-iterate is on — the only path that rebuilds without a human.
     defer_settled_rows: bool = False
+    # Finding triage, shadow mode (getwyrd/wyrd-pdca prototype, eduralph/pdca-harness#1151;
+    # :mod:`finding_triage`). ``[finding_triage]`` in pdca.toml. "off" (the default) ⇒ today's
+    # behaviour, byte for byte; "stub" writes an empty offline triage; "api" calls the model.
+    finding_triage_mode: str = "off"
+    finding_triage_model: str = "claude-opus-5-5"
+    finding_triage_effort: str = "high"
+    finding_triage_key_file: str = "~/.config/pdca/anthropic-api-key"
     # The per-bundle cap on those automatic rounds; on exhaustion the bundle halts at
     # AWAITING_SIGNOFF for the human. Clamped below ``max_passes``
     # (``max_auto_iters = min(max_auto_iters, max(1, max_passes - 1))``, ``config.py:686``)
@@ -691,6 +698,13 @@ class Config:
         # Claude/TTY) even when the shipped config wires the leaves to "command".
         mode_override = os.environ.get("PDCA_LEAVES_MODE") or None
 
+        ft_cfg = data.get("finding_triage", {})
+        finding_triage_mode = str(ft_cfg.get("mode", "off"))
+        if finding_triage_mode not in ("off", "stub", "api"):
+            raise ValueError(f"[finding_triage].mode must be off, stub or api, not {finding_triage_mode!r}")
+        if mode_override == "stub" and finding_triage_mode != "off":
+            finding_triage_mode = "stub"   # CI / `make` stay offline, as for every leaf
+
         def leaf(name: str) -> LeafConfig:
             d = leaves.get(name, {})
             return LeafConfig(
@@ -961,6 +975,10 @@ class Config:
             lanes=lanes,
             max_passes=max_passes,
             auto_iterate=auto_iterate,
+            finding_triage_mode=finding_triage_mode,
+            finding_triage_model=str(ft_cfg.get("model", "claude-opus-5-5")),
+            finding_triage_effort=str(ft_cfg.get("effort", "high")),
+            finding_triage_key_file=str(ft_cfg.get("key_file", "~/.config/pdca/anthropic-api-key")),
             check_leaf_concurrency=check_leaf_concurrency,
             max_auto_iters=max_auto_iters,
             worktree=worktree,

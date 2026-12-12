@@ -85,7 +85,13 @@ if [ "$CHECK_ONLY" = 0 ]; then
       curl -fsSL https://bootstrap.pypa.io/get-pip.py | "$ROOT/.venv/bin/python"
     fi
   fi
-  "$ROOT/.venv/bin/pip" install -q -e "$ROOT"
+  # The finding triage's SDK (getwyrd/wyrd-pdca, #1151 prototype) only when pdca.toml asks
+  # for it: [finding_triage].mode = "api". Off/stub need nothing extra.
+  EXTRAS=""
+  if "$PYTHON" -c 'import sys, tomllib; d = tomllib.load(open(sys.argv[1], "rb")); sys.exit(0 if d.get("finding_triage", {}).get("mode") == "api" else 1)' "$ROOT/pdca.toml" 2>/dev/null; then
+    EXTRAS="[triage]"
+  fi
+  "$ROOT/.venv/bin/pip" install -q -e "$ROOT$EXTRAS"
   say INSTALLED "console script" "(.venv/bin — see pyproject [project.scripts])"
 fi
 
