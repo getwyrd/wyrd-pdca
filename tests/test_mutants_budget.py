@@ -6,6 +6,7 @@ budget (MUTANTS_BUDGET) has to stop it. The verdict must come from what finished
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import signal
@@ -26,6 +27,22 @@ echo "caught   src/a.rs:1:1: replace f -> u8 with 0"
 echo "unviable src/a.rs:3:1: replace h with ()"
 {tail}
 """
+
+
+def _pid_alive(pid: int) -> bool:
+    """Zombie-aware liveness, as in tests/test_progress.py: a killed process adopted by a
+    non-reaping init stays a zombie, which a bare ``kill(pid, 0)`` reads as alive."""
+    if Path("/proc").is_dir():
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace")
+        except OSError:
+            return False
+        return stat.rpartition(")")[2].split()[0] not in ("Z", "X")
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 @unittest.skipUnless(shutil.which("timeout") and shutil.which("bash"), "needs coreutils timeout")
@@ -73,6 +90,16 @@ class Budget(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("PARTIAL", r.stdout)
 
+    def test_a_kill_just_before_the_budget_is_not_a_partial_pass(self) -> None:
+        # #369 review: $SECONDS counts whole seconds, so a kill ~0.7 s into a 1 s budget can
+        # read as 1 s elapsed. Only MORE than the budget makes a 137 the deadline.
+        self._install("sleep 0.7; kill -KILL $$")
+        for _ in range(3):
+            r = subprocess.run(["bash", str(SCRIPT)], env=self._env("1"), capture_output=True,
+                               text=True, timeout=240)
+            self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertNotIn("PARTIAL", r.stdout)
+
     def test_the_driver_cleanup_reaches_the_mutation_run(self) -> None:
         # #370: the driver starts a gate in its own session and kills that process group on
         # cancel or timeout_secs (progress.py). A non-foreground `timeout` moved itself and
@@ -91,13 +118,12 @@ class Budget(unittest.TestCase):
             os.killpg(proc.pid, signal.SIGKILL)
             proc.wait(timeout=10)
             for _ in range(100):
-                try:
-                    os.kill(fake, 0)
-                except ProcessLookupError:
+                if not _pid_alive(fake):
                     break
                 time.sleep(0.05)
             else:
-                os.kill(fake, signal.SIGKILL)
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(fake, signal.SIGKILL)
                 self.fail("the mutation run survived the driver's process-group kill")
         finally:
             if proc.poll() is None:
