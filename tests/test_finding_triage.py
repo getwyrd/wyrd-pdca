@@ -562,6 +562,19 @@ class Run(_Bundle):
             ft.run(self.d, self.cfg)
         ask.assert_not_called()
 
+    def test_the_driver_never_assembles_over_a_change_made_during_the_triage(self) -> None:
+        from pdca_harness import driver
+        self.cfg.finding_triage_mode = "stub"
+        fps = iter([("a",), ("b",)])
+        with mock.patch.object(driver.state, "state", return_value=driver.state.CHECKED), \
+                mock.patch.object(driver, "_resume_interrupted_check"), \
+                mock.patch.object(ft, "fingerprint", side_effect=lambda d: next(fps)), \
+                mock.patch.object(ft, "run"), \
+                mock.patch.object(driver.assemble, "assemble_summary") as asm, \
+                contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            driver.advance(self.d, self.cfg)
+        asm.assert_not_called()
+
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)
         self.assertIn(ft.MD, state.DOWNSTREAM_OF_BRIEF)

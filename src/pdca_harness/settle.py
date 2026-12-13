@@ -151,9 +151,8 @@ def settle(d: Path, cfg: Config) -> bool:
         # over it (the wider Pass B window predates the triage: wyrd-pdca#335).
         driver._say(f"→ {d.name}: a sign-off was recorded during the triage; "
                     "SUMMARY left as it is")
-        if finding_triage.fingerprint(d)[-1:] == before[-1:]:
-            marker.unlink(missing_ok=True)   # same attempt: this round's marker
-        # A new attempt (iterate) may already hold its own marker: never remove that one.
+        # The marker stays: final assembly has not happened, so a later run must still
+        # be able to settle (and a new attempt's marker is never this round's to remove).
         return True
     assemble.assemble_summary(d, cfg)
     marker.unlink(missing_ok=True)

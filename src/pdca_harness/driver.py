@@ -132,7 +132,14 @@ def advance(d: Path, cfg: Config) -> None:
         # settled rows pending this triages Pass A's provisional evidence and Pass B
         # triages again: a handed-over settled round pays twice (~$0.18), the price of
         # keeping the triage out of auto-iterate's decide-and-archive window.
+        before = finding_triage.fingerprint(d)
         finding_triage.run(d, cfg)
+        if finding_triage.enabled(cfg) and finding_triage.fingerprint(d) != before:
+            # Another writer (a second driver, a sign-off) moved the bundle while the model
+            # was asked: assembling now would overwrite what it recorded.
+            _say(f"→ {d.name}: the bundle changed during the finding triage; "
+                 "SUMMARY left as it is")
+            return
         _say(f"→ {d.name}: assembling SUMMARY…")
         assemble.assemble_summary(d, cfg)  # pure code → SUMMARY.md §1–8
     elif s == state.ITERATE_DO:
