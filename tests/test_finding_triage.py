@@ -64,6 +64,11 @@ class Route(unittest.TestCase):
         self.assertIn("cap", r["reason"])
         self.assertEqual(ft.route([_f("IMPL", "P3")], [], cap_spent=True)["route"], ft.READY)
 
+    def test_a_failed_criterion_without_findings_is_never_ready(self) -> None:
+        r = ft.route([_f("IMPL", "P3")], [], criterion_met=False)
+        self.assertEqual(r["route"], ft.STOP)
+        self.assertIn("inconsistent", r["reason"])
+
     def test_nothing_open_is_ready_never_accepted(self) -> None:
         self.assertEqual(ft.route([], [])["route"], ft.READY)
 

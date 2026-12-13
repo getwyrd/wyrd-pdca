@@ -84,7 +84,9 @@ defines them. Do not decide what the round does next: fixed code routes it from 
 The reviewer's "Validation — fitness-to-purpose" NEEDS-HUMAN row is a standing reminder that \
 the human validates every round; it is not a finding, so leave it out unless it states a \
 concrete objection, which is then a finding like any other. A gate row whose result is \
-"pending" is a settled check the engine runs later in this round: not a finding.
+"pending" is a settled check the engine runs later in this round, and one whose result is \
+"deferred" is deliberately postponed to publish (the contribution check): neither is a \
+finding. A row whose result is "unverifiable" (the check could not run) is a finding.
 
 For each finding: summary and why in one sentence each; path_line where the documents give \
 one; source = the gate or reviewer it came from. For DESIGN P2/P3, put in decision the choice \
@@ -114,7 +116,8 @@ def _gating_red(d: Path) -> list[str]:
     return [r.get("check", "?") for r in rows if r.get("gating") and r.get("result") == "fail"]
 
 
-def route(findings: list[dict], gating_red: list[str], *, cap_spent: bool = False) -> dict:
+def route(findings: list[dict], gating_red: list[str], *, cap_spent: bool = False,
+          criterion_met: bool = True) -> dict:
     """The routing table of ``docs/finding-triage.md``, in its order. Pure. ``cap_spent``:
     ``[driver].max_auto_iters`` is used up, so a rebuild becomes a stop (the doc keeps the
     cap as a backstop)."""
@@ -145,6 +148,11 @@ def route(findings: list[dict], gating_red: list[str], *, cap_spent: bool = Fals
             out["reason"] += "; but the rebuild cap (max_auto_iters) is spent"
     elif human:
         out["route"], out["reason"] = STOP, f"{len(human)} HUMAN finding(s)"
+    elif not criterion_met:
+        # A failed success criterion is P0 by the rubric; with no blocking finding listed
+        # the answer contradicts itself, so never recommend accepting it.
+        out["route"], out["reason"] = STOP, ("inconsistent answer: the success criterion is "
+                                             "not met, yet no blocking finding was listed")
     else:
         out["route"], out["reason"] = READY, "only follow-up issues remain"
     return out
@@ -482,6 +490,7 @@ def run(d: Path, cfg: Config) -> bool:
             result = _ask_model(cfg, request)
         from . import autoiterate
         result["routing"] = route(result["findings"], _gating_red(d),
+                                  criterion_met=bool(result.get("criterion_met")),
                                   cap_spent=autoiterate.count(d) >= cfg.max_auto_iters)
         result["today"] = _today(d, cfg)
         result["mode"] = cfg.finding_triage_mode
@@ -546,7 +555,8 @@ def _validated(t: object) -> dict:
     fs = [{"type": f["type"], "priority": f["priority"],
            **{k: str(f.get(k) or "") for k in keep}} for f in fs]
     r = t.get("routing") if isinstance(t.get("routing"), dict) else {}
-    routing = route(fs, [str(x) for x in r.get("gating_red", []) if isinstance(x, str)])
+    routing = route(fs, [str(x) for x in r.get("gating_red", []) if isinstance(x, str)],
+                    criterion_met=bool(t.get("criterion_met")))
     if r.get("route") in (REBUILD, STOP, READY):
         routing["route"], routing["reason"] = r["route"], str(r.get("reason", ""))
     return {"findings": fs, "routing": routing, "today": str(t.get("today", "?")),
