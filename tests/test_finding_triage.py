@@ -530,6 +530,26 @@ class Run(_Bundle):
         sent = sum(len(x.split("\n", 1)[1].encode("utf-8")) for x in ft._gate_log_tails(self.d))
         self.assertLessEqual(sent, ft._LOGS_TOTAL + 8 * 200)  # headers/markers aside
 
+    def test_a_sign_off_during_the_call_discards_the_result(self) -> None:
+        self.cfg.finding_triage_mode = "api"
+        answer = {"findings": [], "criterion_met": True, "notes": "x"}
+        def ask(cfg, request):
+            (self.d / "signoff-decision").write_text("accept\n", encoding="utf-8")
+            return answer
+        with mock.patch.object(ft, "_ask_model", side_effect=ask), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(ft.run(self.d, self.cfg))
+        self.assertFalse((self.d / ft.JSON).exists())
+
+    def test_one_failed_call_per_attempt_even_when_the_evidence_changes(self) -> None:
+        self.cfg.finding_triage_mode = "api"
+        with mock.patch.object(ft, "_ask_model", side_effect=TimeoutError("slow")) as ask, \
+                contextlib.redirect_stderr(io.StringIO()):
+            ft.run(self.d, self.cfg)
+            (self.d / "check-review.md").write_text("settled evidence\n", encoding="utf-8")
+            ft.run(self.d, self.cfg)                    # Pass B: new evidence, same attempt
+        self.assertEqual(ask.call_count, 1)
+
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)
         self.assertIn(ft.MD, state.DOWNSTREAM_OF_BRIEF)

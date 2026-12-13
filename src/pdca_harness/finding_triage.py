@@ -453,7 +453,27 @@ def _atomic_write(p: Path, text: str) -> None:
 
 #: Inputs whose triage failed in THIS process: not retried until the next invocation, so an
 #: outage costs one timeout per round, not one per call site (Check, Pass B, auto-iterate).
-_FAILED: set[tuple[str, str]] = set()
+_FAILED: set[tuple[str, int]] = set()
+
+
+def _attempt(d: Path) -> int:
+    """Which attempt of the bundle this is: one more per archived iterate or replan."""
+    from . import state
+    return len(state.iteration_archives(d)) + len(state.replan_archives(d))
+
+
+def fingerprint(d: Path) -> tuple:
+    """What a human acting on the bundle changes: its state, the recorded decision, the
+    attempt. Equal before and after a triage means nobody signed off meanwhile."""
+    try:
+        decision = (d / "signoff-decision").read_bytes()
+    except OSError:
+        decision = None
+    from . import state
+    try:
+        return (state.state(d), decision, _attempt(d))
+    except Exception:  # noqa: BLE001 — unreadable: never equal to a readable one
+        return (object(),)
 
 
 def run(d: Path, cfg: Config) -> bool:
@@ -463,12 +483,19 @@ def run(d: Path, cfg: Config) -> bool:
         return False
     out, md = d / JSON, d / MD
     key = ""
+    before_fp = fingerprint(d)
+    # One failure per attempt, not per input: Pass B changes the evidence, and must not
+    # wait out the deadline again after Pass A's call failed in the same round.
     try:
+        attempt: tuple[str, int] | None = (str(d), _attempt(d))
+    except Exception:  # noqa: BLE001
+        attempt = None
+    try:
+        if attempt in _FAILED:
+            return False
         _refuse_outside_links(d)
         request = _request(d, cfg)
         key = _input_key(d, cfg, request)
-        if (str(d), key) in _FAILED:
-            return False
         try:
             cached = json.loads(out.read_text(encoding="utf-8")) if out.is_file() else None
         except (OSError, ValueError):
@@ -499,9 +526,15 @@ def run(d: Path, cfg: Config) -> bool:
     except Exception as exc:  # noqa: BLE001 — shadow mode must never stop a round
         result = {"error": f"{type(exc).__name__}: {exc}"}
         text = render(result)
-        if key:
-            _FAILED.add((str(d), key))
+        if attempt is not None:
+            _FAILED.add(attempt)
         print(f"finding-triage: {d.name} — unavailable ({result['error']})", file=sys.stderr)
+    if fingerprint(d) != before_fp:
+        # A human signed off (or the bundle moved on) while the model was asked: this
+        # result belongs to evidence they have already acted on. Write nothing.
+        print(f"finding-triage: {d.name} — bundle changed during the triage; discarded",
+              file=sys.stderr)
+        return False
     try:
         before = md.read_text(encoding="utf-8") if md.is_file() else None
     except (OSError, UnicodeError):

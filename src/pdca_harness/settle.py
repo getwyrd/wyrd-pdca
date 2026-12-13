@@ -144,7 +144,15 @@ def settle(d: Path, cfg: Config) -> bool:
     driver._size_backstop(d, cfg)
     # Pass B changed the evidence (settled rows, maybe a re-review): triage it again so the
     # shadow triage describes the round actually handed over or rebuilt (#331 review).
+    before = finding_triage.fingerprint(d)
     finding_triage.run(d, cfg)
+    if finding_triage.fingerprint(d) != before:
+        # A sign-off landed while the model was asked (up to 120 s): never re-assemble
+        # over it (the wider Pass B window predates the triage: wyrd-pdca#335).
+        driver._say(f"→ {d.name}: a sign-off was recorded during the triage; "
+                    "SUMMARY left as it is")
+        marker.unlink(missing_ok=True)
+        return True
     assemble.assemble_summary(d, cfg)
     marker.unlink(missing_ok=True)
     return True
