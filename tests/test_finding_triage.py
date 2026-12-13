@@ -632,6 +632,22 @@ class Live(_Bundle):
         self.cfg.finding_triage_route = "live"
         self.assertIsNotNone(ft.live_record(self.d, self.cfg))
 
+    def test_the_live_route_is_worked_out_again_not_read_from_the_file(self) -> None:
+        self._triage([_f("DESIGN", "P1")])
+        self.cfg.finding_triage_route = "live"
+        rec = json.loads((self.d / ft.JSON).read_text(encoding="utf-8"))
+        rec["routing"]["route"] = ft.REBUILD                  # forged / inconsistent
+        (self.d / ft.JSON).write_text(json.dumps(rec), encoding="utf-8")
+        self.assertEqual(ft.live_record(self.d, self.cfg)["routing"]["route"], ft.STOP)
+
+    def test_raising_the_cap_after_check_is_honoured(self) -> None:
+        self.cfg.max_auto_iters = 0
+        self._triage([_f("IMPL", "P1")])
+        self.cfg.finding_triage_route = "live"
+        self.assertEqual(ft.live_record(self.d, self.cfg)["routing"]["route"], ft.STOP)
+        self.cfg.max_auto_iters = 3
+        self.assertEqual(ft.live_record(self.d, self.cfg)["routing"]["route"], ft.REBUILD)
+
     def test_a_stub_classifier_never_steers_a_round(self) -> None:
         self.cfg.finding_triage_mode = "stub"
         self.cfg.finding_triage_route = "live"

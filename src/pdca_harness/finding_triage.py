@@ -588,7 +588,15 @@ def live_record(d: Path, cfg: Config) -> dict | None:
         if t.get("input_key") != _input_key(d, cfg, _request(d, cfg)):
             return None   # stale: made on other evidence
         v = _validated(t)
-        return v if not v.get("error") else None
+        if v.get("error"):
+            return None
+        # Only the classifications are reused. The route is worked out again from them,
+        # the gates as they stand and the budget as it stands, never taken from the file.
+        from . import autoiterate
+        v["routing"] = route(v["findings"], _gating_red(d),
+                             cap_spent=autoiterate.count(d) >= cfg.max_auto_iters,
+                             criterion_met=v["criterion_met"])
+        return v
     except Exception:  # noqa: BLE001 — unreadable means "no live record", never a crash
         return None
 
