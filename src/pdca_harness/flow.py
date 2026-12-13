@@ -28,8 +28,8 @@ from collections.abc import Collection, Mapping
 from pathlib import Path
 
 from . import (act, assemble, autoiterate, brief, drive_claim, driver, gates, integrate, lane,
-               leaves, merge, merged, preflight, publish, queue, signoff, size_signal, sources,
-               settle, split, state, sweep, waves)
+               finding_triage, leaves, merge, merged, preflight, publish, queue, signoff,
+               size_signal, sources, settle, split, state, sweep, waves)
 from .config import Config
 
 
@@ -362,6 +362,13 @@ def _maybe_auto_iterate(
         print(f"flow: {d.name} — cannot classify Check findings ({type(exc).__name__}: {exc}); "
               f"not auto-iterating", file=sys.stderr)
         return False
+    if finding_triage.live(cfg):
+        record = finding_triage.live_record(d, cfg)
+        if record is not None:
+            return _triage_iterate(cfg, d, items, record, by=by, today=today,
+                                   apply_now=apply_now)
+        print(f"flow: {d.name} — finding triage is live but has no usable record for this "
+              "round (unavailable or stale); using today's rule", file=sys.stderr)
     if not autoiterate.eligible(items):
         # The loop has exactly two stops while implementation work remains (#409): the size
         # backstop here and the hard cap below. Say WHY when it was the size backstop
@@ -399,6 +406,37 @@ def _maybe_auto_iterate(
                  "re-run" if rerun else "")
     print(f"flow: {d.name} — auto-iterate {spent + 1}/{cfg.max_auto_iters}: rebuilding for "
           f"{impl} implementation-level finding(s){deferred}{rechecked}", file=sys.stderr)
+    return _apply_decision(cfg, d, by="auto-iterate", today=today,
+                           apply_now=apply_now) == "iterate-do"
+
+
+def _triage_iterate(cfg: Config, d: Path, items: list, record: dict, *, by: str, today: str,
+                    apply_now: bool) -> bool:
+    """Live finding triage (docs/finding-triage.md): rebuild iff the stored triage routes
+    ``rebuild``; ``stop-for-human`` and ``ready-for-accept`` both leave the bundle at
+    AWAITING_SIGNOFF for the human — the engine never accepts. The size backstop and the
+    per-bundle budget still stop the loop, exactly as under today's rule."""
+    for item in items:
+        if size_signal.is_size_item(item.text):
+            print(f"flow: {d.name} — not auto-iterating: {item.text}", file=sys.stderr)
+            return False
+    routing = record["routing"]
+    if routing["route"] != finding_triage.REBUILD:
+        print(f"flow: {d.name} — finding triage: {routing['route']} ({routing['reason']}); "
+              "handing over", file=sys.stderr)
+        return False
+    spent = autoiterate.count(d)
+    if spent >= cfg.max_auto_iters:
+        print(f"flow: {d.name} — auto-iterate budget spent ({spent}/{cfg.max_auto_iters}); "
+              f"handing the findings to the human", file=sys.stderr)
+        return False
+    try:
+        finding_triage.write_live_decision(d, items, record)
+    except autoiterate.DeferredLedgerUnreadable as exc:
+        print(f"flow: {d.name} — not auto-iterating: {exc}", file=sys.stderr)
+        return False
+    print(f"flow: {d.name} — auto-iterate {spent + 1}/{cfg.max_auto_iters} (finding triage): "
+          f"rebuilding — {routing['reason']}", file=sys.stderr)
     return _apply_decision(cfg, d, by="auto-iterate", today=today,
                            apply_now=apply_now) == "iterate-do"
 

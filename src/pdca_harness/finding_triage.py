@@ -226,9 +226,12 @@ def _open_items(d: Path, cfg: Config) -> str:
              and _PENDING_ROW_ITEM not in i.text]
     # …plus the HUMAN findings an earlier auto-iterate round deferred (#409): assembly adds
     # them to §6 from the ledger, and a clean rebuild may not raise them again.
+    # AI-decided DESIGN entries (live mode) are the triage's own decisions, awaiting the
+    # human's tick: not findings to classify again.
     try:
         lines += [f"- [HUMAN, deferred from an earlier round] {t}"
-                  for t in assemble._deferred_needs_human(d, [i.text for i in items])]
+                  for t in assemble._deferred_needs_human(d, [i.text for i in items])
+                  if not t.startswith(AI_DECIDED)]
     except Exception:  # noqa: BLE001 — best effort, like the list above
         pass
     return _wrap("open-items (the driver's §6 list)", "\n".join(lines) or "(none)")
@@ -561,6 +564,81 @@ def run(d: Path, cfg: Config) -> bool:
 _HEADING = "### Finding triage — shadow mode"
 
 
+def live(cfg: Config) -> bool:
+    """True when the triage steers auto-iterate (``route = "live"``)."""
+    return (getattr(cfg, "finding_triage_route", "shadow") == "live"
+            and getattr(cfg, "finding_triage_mode", "off") != "off" and enabled(cfg))
+
+
+#: Prefix of a §6 / ledger entry recording a DESIGN P2/P3 the triage decided (live mode).
+AI_DECIDED = "AI-decided DESIGN"
+
+
+def live_record(d: Path, cfg: Config) -> dict | None:
+    """The stored triage, validated and routed, if live mode is on and it was made on this
+    round's evidence; else None (the caller falls back to today's rule). Reads files only:
+    the model was asked in Check, so deciding here waits on nothing."""
+    if not live(cfg):
+        return None
+    try:
+        t = json.loads((d / JSON).read_text(encoding="utf-8"))
+        if not isinstance(t, dict) or t.get("error"):
+            return None
+        if t.get("input_key") != _input_key(d, cfg, _request(d, cfg)):
+            return None   # stale: made on other evidence
+        v = _validated(t)
+        return v if not v.get("error") else None
+    except Exception:  # noqa: BLE001 — unreadable means "no live record", never a crash
+        return None
+
+
+def _plain(text: object, limit: int = 300) -> str:
+    """Model text for the brief's carry-forward: one line, bounded."""
+    s = " ".join(str(text).split())
+    return s if len(s) <= limit else s[:limit - 1] + "…"
+
+
+def live_rationale(t: dict, *, attempt: int) -> str:
+    """The iterate-do rationale in live mode. It becomes the brief's carry-forward, so the
+    AI-decided DESIGN choices are written into the brief, marked as such, for the build."""
+    r = t["routing"]
+    fix = [f for f in t["findings"] if f["type"] == "IMPL" and f["priority"] in ("P0", "P1", "P2")]
+    parts = [f"{f['priority']}: {_plain(f['summary'])}"
+             + (f" ({_plain(f['path_line'], 120)})" if f.get("path_line") else "") for f in fix]
+    line = f"Finding triage (round {attempt}): rebuilding for — " + ("; ".join(parts) or "—")
+    if r.get("gating_red"):
+        line += f". Red gating gates: {', '.join(_plain(g, 80) for g in r['gating_red'])}"
+    if r["ai_decided"]:
+        line += (f". {AI_DECIDED} (apply these in this build; the human may overrule): "
+                 + "; ".join(f"{f['priority']}: {_plain(f['summary'])} → "
+                             f"{_plain(f['decision'] or 'use your judgment, state the choice')}"
+                             for f in r["ai_decided"]))
+    return line
+
+
+def write_live_decision(d: Path, items: list, t: dict) -> None:
+    """Live mode's counterpart of ``autoiterate.write_decision``: hold today's HUMAN
+    findings in the ledger, add one §6 entry per AI-decided DESIGN choice (the human ticks
+    it to keep it, or overrules with iterate-plan), spend one round, write ``iterate-do``.
+    Only ever a rebuild: anything else is refused, so this can never accept."""
+    from . import autoiterate
+    if t["routing"]["route"] != REBUILD:
+        raise ValueError("finding triage: refusing to write a decision for a non-rebuild route")
+    autoiterate.defer(d, items)   # raises DeferredLedgerUnreadable before anything is spent
+    ai = [f"{AI_DECIDED} {f['priority']}: {_plain(f['summary'])} — decided: "
+          f"{_plain(f['decision'] or 'left to the builder')} (tick to keep; to overrule, "
+          "record iterate-plan with your choice)" for f in t["routing"]["ai_decided"]]
+    if ai:
+        ledger = autoiterate.deferred(d)
+        seen = {autoiterate._norm(x) for x in ledger}
+        new = [x for x in ai if autoiterate._norm(x) not in seen]
+        if new:
+            autoiterate._write_ledger(d, ledger + new)
+    attempt = autoiterate.bump(d)
+    (d / "signoff-decision").write_text(
+        f"iterate-do\n{live_rationale(t, attempt=attempt)}\n", encoding="utf-8")
+
+
 def section(d: Path, cfg: Config) -> str:
     """The §5 sub-section assembly appends, or "" when the triage is off or this round has
     none. Rendered from the structured record through :func:`render`, never copied from
@@ -578,7 +656,9 @@ def section(d: Path, cfg: Config) -> str:
         body = render(_validated(t))
     except Exception:  # noqa: BLE001 — a damaged record shows nothing, never breaks assembly
         return ""
-    return f"\n{_HEADING}, does not route (docs/finding-triage.md)\n\n{body}"
+    how = ("live: routes auto-iterate" if live(cfg) else "does not route")
+    return f"\n{_HEADING.replace('shadow mode', 'finding triage') if live(cfg) else _HEADING}" \
+           f", {how} (docs/finding-triage.md)\n\n{body}"
 
 
 def _validated(t: object) -> dict:

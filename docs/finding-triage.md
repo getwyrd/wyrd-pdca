@@ -6,8 +6,14 @@ document to the model **as its rubric**, word for word: change the definitions h
 classifier follows. The routing table at the end is implemented in code, not by the model.
 
 Prototype in this instance (getwyrd/wyrd-pdca), upstream need: eduralph/pdca-harness#1151.
-Phase 1 runs in **shadow mode**: the triage is shown in SUMMARY §5 and changes nothing — the
-auto-iterate decision and §6 are exactly as before.
+`[finding_triage].route` in pdca.toml picks how far it reaches:
+
+- **shadow** (default): the triage is shown in SUMMARY §5 and changes nothing — the
+  auto-iterate decision and §6 are exactly as before.
+- **live**: `pdca flow`'s auto-iterate follows the routing below instead of today's rule.
+  It reads the triage Check stored; if that is missing, failed or stale, today's rule
+  decides that round. The size backstop and `max_auto_iters` still stop the loop, and the
+  engine still never accepts.
 
 ## Types
 
