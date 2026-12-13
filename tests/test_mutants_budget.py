@@ -8,14 +8,17 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "mutants-in-diff"
 
 FAKE = """#!/usr/bin/env bash
+echo $$ > "$FAKE_PID"
 echo "Found 5 mutants to test"
 echo "ok       Unmutated baseline in 1s build + 1s test"
 echo "caught   src/a.rs:1:1: replace f -> u8 with 0"
@@ -38,19 +41,67 @@ class Budget(unittest.TestCase):
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def _run(self, *, missed: bool, hang: bool, rc: int = 0) -> subprocess.CompletedProcess:
+    # A hanging fake behaves like cargo-mutants on SIGINT: it stops its own job and exits.
+    # Under `timeout --foreground` the budget's SIGINT reaches cargo-mutants alone (#370).
+    HANG = 'trap \'kill $! 2>/dev/null; exit 130\' INT; sleep 60 & wait'
+
+    def _install(self, tail: str, *, missed: bool = False) -> None:
         body = FAKE.format(
             missed='echo "MISSED   src/a.rs:2:1: replace g -> bool with true"' if missed else "",
-            tail="sleep 60" if hang else f"exit {rc}")
+            tail=tail)
         for name in ("cargo", "cargo-mutants"):
             p = self.tmp / "bin" / name
             p.write_text(body, encoding="utf-8")
             p.chmod(0o755)
-        env = {**os.environ, "PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}",
-               "PDCA_BUNDLE": str(self.tmp / "bundle"), "PDCA_WORKTREE": str(self.tmp / "repo"),
-               "MUTANTS_BUDGET": "2"}
-        return subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True,
-                              timeout=240)
+
+    def _env(self, budget: str = "2") -> dict:
+        return {**os.environ, "PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}",
+                "PDCA_BUNDLE": str(self.tmp / "bundle"), "PDCA_WORKTREE": str(self.tmp / "repo"),
+                "MUTANTS_BUDGET": budget, "FAKE_PID": str(self.tmp / "fake.pid")}
+
+    def _run(self, *, missed: bool, hang: bool, rc: int = 0) -> subprocess.CompletedProcess:
+        self._install(self.HANG if hang else f"exit {rc}", missed=missed)
+        return subprocess.run(["bash", str(SCRIPT)], env=self._env(), capture_output=True,
+                              text=True, timeout=240)
+
+    def test_an_early_kill_is_not_a_partial_pass(self) -> None:
+        # #369: exit 137 also means "killed" (the scope's MemoryMax), not only "budget
+        # reached". Killed long before the budget, the run must fail, not pass as PARTIAL.
+        self._install("kill -KILL $$")
+        r = subprocess.run(["bash", str(SCRIPT)], env=self._env("100"), capture_output=True,
+                           text=True, timeout=240)
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("PARTIAL", r.stdout)
+
+    def test_the_driver_cleanup_reaches_the_mutation_run(self) -> None:
+        # #370: the driver starts a gate in its own session and kills that process group on
+        # cancel or timeout_secs (progress.py). A non-foreground `timeout` moved itself and
+        # cargo into a new group, out of the driver's reach.
+        self._install(self.HANG)
+        proc = subprocess.Popen(["bash", str(SCRIPT)], env=self._env("100"),
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                start_new_session=True)
+        pid_file = self.tmp / "fake.pid"
+        try:
+            for _ in range(200):
+                if pid_file.is_file() and pid_file.read_text().strip():
+                    break
+                time.sleep(0.05)
+            fake = int(pid_file.read_text())
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=10)
+            for _ in range(100):
+                try:
+                    os.kill(fake, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                os.kill(fake, signal.SIGKILL)
+                self.fail("the mutation run survived the driver's process-group kill")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
 
     def test_a_capped_run_with_no_survivors_passes_marked_partial(self) -> None:
         r = self._run(missed=False, hang=True)
@@ -70,11 +121,9 @@ class Budget(unittest.TestCase):
         self.assertEqual(self._run(missed=False, hang=False).returncode, 0)
 
     def test_a_bad_budget_is_refused(self) -> None:
-        self._run(missed=False, hang=False)              # installs the fakes on PATH
-        env = {**os.environ, "PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}",
-               "PDCA_BUNDLE": str(self.tmp / "bundle"),
-               "PDCA_WORKTREE": str(self.tmp / "repo"), "MUTANTS_BUDGET": "30m"}
-        r = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
+        self._install("exit 0")
+        r = subprocess.run(["bash", str(SCRIPT)], env=self._env("30m"), capture_output=True,
+                           text=True)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("'30m' is not a positive integer", r.stderr)
 
