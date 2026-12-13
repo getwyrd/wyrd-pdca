@@ -311,7 +311,19 @@ def _auto_iterate_or_settle(
     gating settled row gating: its hard fail is an IMPL item, so it rebuilds as before."""
     if _maybe_auto_iterate(cfg, d, by=by, today=today, apply_now=apply_now):
         return True
-    if state.state(d) == state.AWAITING_SIGNOFF and settle.settle(d, cfg):
+    if state.state(d) != state.AWAITING_SIGNOFF:
+        return False
+    if settle.pending_ids(d) and not (d / settle.MARKER).is_file():
+        # Run the settled rows only on a round that could be accepted as it stands. One that
+        # still has IMPL work is going back to Do whatever they say, so they stay pending
+        # (§6 lists them; C6 refuses accept) — `pdca run <id>` runs them on demand.
+        impl = settle.open_impl(d, cfg)
+        if impl:
+            print(f"flow: {d.name} — settled row(s) left pending: the round is not ready for "
+                  f"acceptance ({len(impl)} implementation finding(s) open); "
+                  f"`pdca run {d.name.removeprefix('issue_')}` runs them", file=sys.stderr)
+            return False
+    if settle.settle(d, cfg):
         return _maybe_auto_iterate(cfg, d, by=by, today=today, apply_now=apply_now)
     return False
 

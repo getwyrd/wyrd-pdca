@@ -260,6 +260,50 @@ class FlowDecision(unittest.TestCase):
         self.assertEqual(self._decide([False], settled=False), (False, 1, 1))
 
 
+class OnlyWhenAcceptable(unittest.TestCase):
+    """Pass B runs the settled rows only on a round that could be accepted as it stands."""
+
+    def setUp(self) -> None:
+        import tempfile
+        self.d = Path(tempfile.mkdtemp()) / "issue_9"
+        self.d.mkdir()
+        (self.d / "check-gates.json").write_text(json.dumps({"rows": [
+            {"rule_id": "C5-mutants", "result": settle.PENDING}]}), encoding="utf-8")
+
+    def tearDown(self) -> None:
+        import shutil
+        shutil.rmtree(self.d.parent, ignore_errors=True)
+
+    def _decide(self, impl: list[str]) -> int:
+        with mock.patch.object(flow, "_maybe_auto_iterate", return_value=False), \
+             mock.patch.object(flow.settle, "open_impl", return_value=impl), \
+             mock.patch.object(flow.settle, "settle", return_value=False) as st, \
+             mock.patch.object(flow.state, "state", return_value=state.AWAITING_SIGNOFF), \
+             contextlib.redirect_stderr(io.StringIO()):
+            flow._auto_iterate_or_settle(mock.Mock(), self.d, by="b", today="t",
+                                         apply_now=True)
+        return st.call_count
+
+    def test_a_round_with_impl_work_leaves_the_rows_pending(self) -> None:
+        self.assertEqual(self._decide(["T4 batch-review FAILED"]), 0)
+
+    def test_a_round_ready_for_acceptance_runs_them(self) -> None:
+        self.assertEqual(self._decide([]), 1)
+
+    def test_an_interrupted_settlement_always_resumes(self) -> None:
+        (self.d / settle.MARKER).write_text('{"ids": ["C5-mutants"]}\n', encoding="utf-8")
+        self.assertEqual(self._decide(["T4 batch-review FAILED"]), 1)
+
+    def test_open_impl_reads_impl_items_only(self) -> None:
+        from pdca_harness import assemble
+        items = [assemble.NeedsHumanItem("fix x", assemble.IMPL),
+                 assemble.NeedsHumanItem("scope call", assemble.HUMAN)]
+        with mock.patch.object(assemble, "collect_needs_human", return_value=items):
+            self.assertEqual(settle.open_impl(self.d, mock.Mock()), ["fix x"])
+        with mock.patch.object(assemble, "collect_needs_human", side_effect=OSError("x")):
+            self.assertEqual(settle.open_impl(self.d, mock.Mock()), [])
+
+
 class RunIssueSafetyNet(unittest.TestCase):
     def _run(self, defer: bool) -> int:
         cfg = mock.Mock(defer_settled_rows=defer)
