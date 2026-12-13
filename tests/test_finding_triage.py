@@ -101,6 +101,15 @@ class ConfigSwitch(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._load('[finding_triage]\ngate_logs = "false"\n')
 
+    def test_route_is_shadow_unless_set_live_and_stub_forces_shadow(self) -> None:
+        self.assertEqual(self._load("").finding_triage_route, "shadow")
+        live = '[finding_triage]\nmode = "api"\nroute = "live"\n'
+        self.assertEqual(self._load(live).finding_triage_route, "live")
+        self.assertEqual(self._load(live, {"PDCA_LEAVES_MODE": "stub"}).finding_triage_route,
+                         "shadow")
+        with self.assertRaises(ValueError):
+            self._load('[finding_triage]\nroute = "on"\n')
+
     def test_unknown_mode_is_refused(self) -> None:
         with self.assertRaises(ValueError):
             self._load('[finding_triage]\nmode = "on"\n')
@@ -477,10 +486,18 @@ class Run(_Bundle):
         (self.d / "check-gates.json").write_text(json.dumps(rec), encoding="utf-8")
         self.assertEqual(ft._gate_log_tails(self.d), [])
 
-    def test_auto_iterate_is_untouched_by_the_triage(self) -> None:
+    def test_in_shadow_auto_iterate_never_reads_the_triage(self) -> None:
         from pdca_harness import flow
-        src = Path(flow.__file__).read_text(encoding="utf-8")
-        self.assertNotIn("finding_triage", src)
+        self.cfg.finding_triage_mode = "stub"
+        ft.run(self.d, self.cfg)
+        self.cfg.auto_iterate = True
+        with mock.patch.object(flow.state, "state", return_value=flow.state.AWAITING_SIGNOFF), \
+                mock.patch.object(ft, "live_record") as rec, \
+                mock.patch.object(flow, "_triage_iterate") as live, \
+                contextlib.redirect_stderr(io.StringIO()):
+            flow._maybe_auto_iterate(self.cfg, self.d, by="t", today="d", apply_now=False)
+        rec.assert_not_called()
+        live.assert_not_called()
 
     def test_pass_a_triages_even_with_settled_rows_pending(self) -> None:
         from pdca_harness import driver
@@ -589,6 +606,206 @@ class Run(_Bundle):
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)
         self.assertIn(ft.MD, state.DOWNSTREAM_OF_BRIEF)
+
+
+class Live(_Bundle):
+    def _triage(self, findings: list[dict], *, criterion: bool = True) -> None:
+        self.cfg.finding_triage_mode = "api"
+        answer = {"findings": findings, "criterion_met": criterion, "notes": ""}
+        with mock.patch.object(ft, "_ask_model", return_value=answer), \
+                contextlib.redirect_stderr(io.StringIO()):
+            ft.run(self.d, self.cfg)
+
+    def _iterate(self, items=()) -> tuple[bool, mock.Mock]:
+        from pdca_harness import flow
+        with mock.patch.object(flow, "_apply_decision", return_value="iterate-do") as apply, \
+                contextlib.redirect_stderr(io.StringIO()):
+            rec = ft.live_record(self.d, self.cfg)
+            assert rec is not None
+            done = flow._triage_iterate(self.cfg, self.d, list(items), rec, by="t", today="d",
+                                        apply_now=False)
+        return done, apply
+
+    def test_shadow_has_no_live_record(self) -> None:
+        self._triage([_f("IMPL", "P1")])
+        self.assertIsNone(ft.live_record(self.d, self.cfg))
+        self.cfg.finding_triage_route = "live"
+        self.assertIsNotNone(ft.live_record(self.d, self.cfg))
+
+    def test_the_live_route_is_worked_out_again_not_read_from_the_file(self) -> None:
+        self._triage([_f("DESIGN", "P1")])
+        self.cfg.finding_triage_route = "live"
+        rec = json.loads((self.d / ft.JSON).read_text(encoding="utf-8"))
+        rec["routing"]["route"] = ft.REBUILD                  # forged / inconsistent
+        (self.d / ft.JSON).write_text(json.dumps(rec), encoding="utf-8")
+        self.assertEqual(ft.live_record(self.d, self.cfg)["routing"]["route"], ft.STOP)
+
+    def test_raising_the_cap_after_check_is_honoured(self) -> None:
+        self.cfg.max_auto_iters = 0
+        self._triage([_f("IMPL", "P1")])
+        self.cfg.finding_triage_route = "live"
+        self.assertEqual(ft.live_record(self.d, self.cfg)["routing"]["route"], ft.STOP)
+        self.cfg.max_auto_iters = 3
+        self.assertEqual(ft.live_record(self.d, self.cfg)["routing"]["route"], ft.REBUILD)
+
+    def test_an_unfinished_settlement_is_never_auto_iterated(self) -> None:
+        from pdca_harness import flow, settle
+        def interrupted(d, cfg):
+            (d / settle.MARKER).write_text('{"ids": []}\n', encoding="utf-8")
+            return True
+        with mock.patch.object(flow.state, "state", return_value=flow.state.AWAITING_SIGNOFF), \
+                mock.patch.object(flow, "_maybe_auto_iterate", return_value=False) as decide, \
+                mock.patch.object(settle, "settle", side_effect=interrupted), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(flow._auto_iterate_or_settle(self.cfg, self.d, by="t", today="d",
+                                                          apply_now=False))
+        self.assertEqual(decide.call_count, 1)   # the first decision only, not the second
+
+    def test_a_stub_classifier_never_steers_a_round(self) -> None:
+        self.cfg.finding_triage_mode = "stub"
+        self.cfg.finding_triage_route = "live"
+        ft.run(self.d, self.cfg)
+        self.assertFalse(ft.live(self.cfg))
+        self.assertIsNone(ft.live_record(self.d, self.cfg))
+
+    def test_a_stale_record_is_not_used(self) -> None:
+        self._triage([_f("IMPL", "P1")])
+        self.cfg.finding_triage_route = "live"
+        (self.d / "check-review.md").write_text("new evidence\n", encoding="utf-8")
+        self.assertIsNone(ft.live_record(self.d, self.cfg))
+
+    def test_a_rebuild_writes_the_findings_and_ai_decisions_into_the_decision(self) -> None:
+        from pdca_harness import autoiterate
+        self._triage([_f("IMPL", "P1", summary="off by one"),
+                      _f("DESIGN", "P2", summary="name the flag", decision="call it --x"),
+                      _f("IMPL", "P3", summary="tidy")])
+        self.cfg.finding_triage_route = "live"
+        done, apply = self._iterate()
+        self.assertTrue(done)
+        apply.assert_called_once()
+        decision = (self.d / "signoff-decision").read_text(encoding="utf-8")
+        self.assertTrue(decision.startswith("iterate-do\n"))
+        self.assertIn("off by one", decision)
+        self.assertIn("call it --x", decision)          # carried into the brief
+        self.assertNotIn("tidy", decision)              # P3 is a follow-up, not build work
+        ledger = autoiterate.deferred(self.d)
+        self.assertTrue(any(x.startswith(ft.AI_DECIDED) and "call it --x" in x for x in ledger))
+        self.assertEqual(autoiterate.count(self.d), 1)
+
+    def test_the_triages_human_findings_are_held_for_the_handover(self) -> None:
+        from pdca_harness import autoiterate
+        self._triage([_f("IMPL", "P1"), _f("HUMAN", "P2", summary="accept the risk?")])
+        self.cfg.finding_triage_route = "live"
+        self.assertTrue(self._iterate()[0])
+        ledger = autoiterate.deferred(self.d)
+        self.assertTrue(any("accept the risk?" in x for x in ledger))
+        self.assertNotIn("accept the risk?",
+                         (self.d / "signoff-decision").read_text(encoding="utf-8"))
+
+    def test_stop_and_ready_hand_over_without_a_decision(self) -> None:
+        for findings in ([_f("DESIGN", "P1")], [_f("HUMAN", "P2")], [_f("IMPL", "P3")], []):
+            for p in (ft.JSON, "signoff-decision"):
+                (self.d / p).unlink(missing_ok=True)
+            self._triage(findings)
+            self.cfg.finding_triage_route = "live"
+            done, apply = self._iterate()
+            self.assertFalse(done, findings)
+            apply.assert_not_called()
+            self.assertFalse((self.d / "signoff-decision").exists())
+            self.cfg.finding_triage_route = "shadow"
+
+    def test_a_hand_over_puts_the_triages_blockers_into_section_6(self) -> None:
+        # wyrd-pdca#349: a DESIGN P0/P1 or HUMAN finding only the triage raised was shown in
+        # §5 alone, so C6 (which reads §6) let the human accept without deciding on it.
+        from pdca_harness import signoff
+        summary = self.d / "SUMMARY.md"
+        cases = (
+            # stop-for-human, from the triage's own findings
+            ([_f("DESIGN", "P1", summary="pick the format"),
+              _f("HUMAN", "P2", summary="accept the risk?")], 3),
+            # a rebuild the spent cap turned into a stop: the HUMAN finding still reaches §6
+            ([_f("IMPL", "P1"), _f("HUMAN", "P3", summary="accept the risk?")], 0),
+        )
+        for findings, cap in cases:
+            for p in (ft.JSON, "signoff-decision"):
+                (self.d / p).unlink(missing_ok=True)
+            summary.write_text("## 6. NEEDS-HUMAN\n- [x] an item the driver found\n",
+                               encoding="utf-8")
+            self.cfg.max_auto_iters = cap
+            self._triage(findings)
+            self.cfg.finding_triage_route = "live"
+            done, apply = self._iterate()
+            self.assertFalse(done, findings)
+            apply.assert_not_called()
+            open_rows = signoff.open_needs_human(summary)
+            for f in findings:
+                if f["type"] != "IMPL":
+                    self.assertTrue(any(f["summary"] in r for r in open_rows), (f, open_rows))
+            self.assertFalse(any("IMPL" in r for r in open_rows), open_rows)
+            # Handing over twice never adds a row twice.
+            self._iterate()
+            self.assertEqual(signoff.open_needs_human(summary), open_rows)
+            self.cfg.finding_triage_route = "shadow"
+
+    def test_every_accept_path_refuses_while_a_triage_blocker_is_open(self) -> None:
+        # An accept already recorded never reaches _triage_iterate, and `pdca signoff
+        # --accept` never routes at all: the shared C6 read must add the blockers itself.
+        from pdca_harness import flow
+        summary = self.d / "SUMMARY.md"
+        summary.write_text("## 6. NEEDS-HUMAN\n- (none — nothing open)\n", encoding="utf-8")
+        self._triage([_f("HUMAN", "P1", summary="accept the risk?")])
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(flow.accept_blockers(self.d, self.cfg), [])   # shadow: advisory
+            self.cfg.finding_triage_route = "live"
+            blockers = flow.accept_blockers(self.d, self.cfg)
+            self.assertTrue(any("accept the risk?" in b for b in blockers), blockers)
+            summary.write_text(summary.read_text(encoding="utf-8").replace("- [ ]", "- [x]"),
+                               encoding="utf-8")
+            self.assertEqual(flow.accept_blockers(self.d, self.cfg), [])   # the tick clears it
+
+    def test_findings_worded_alike_at_two_places_are_two_rows(self) -> None:
+        a, b = _f("HUMAN", "P1", summary="same words"), _f("HUMAN", "P1", summary="same words")
+        a["path_line"], b["path_line"] = "x.py:1", "y.py:9"
+        self.assertNotEqual(ft.for_human_row(a), ft.for_human_row(b))
+        self.assertIn("y.py:9", ft.for_human_row(b))
+
+    def test_the_budget_and_the_size_backstop_still_stop_the_loop(self) -> None:
+        from pdca_harness import autoiterate, size_signal
+        self._triage([_f("IMPL", "P1")])
+        self.cfg.finding_triage_route = "live"
+        size = mock.Mock(kind=assemble.HUMAN, text="size item")
+        with mock.patch.object(size_signal, "is_size_item", side_effect=lambda t: t == "size item"):
+            self.assertFalse(self._iterate([size])[0])
+        self.cfg.max_auto_iters = 0
+        self.assertFalse(self._iterate()[0])
+        self.assertEqual(autoiterate.count(self.d), 0)
+
+    def test_without_a_usable_record_auto_iterate_uses_todays_rule(self) -> None:
+        from pdca_harness import flow
+        self.cfg.finding_triage_mode = "api"
+        self.cfg.finding_triage_route = "live"
+        self.cfg.auto_iterate = True
+        with mock.patch.object(flow.state, "state", return_value=flow.state.AWAITING_SIGNOFF), \
+                mock.patch.object(flow, "_triage_iterate") as live, \
+                mock.patch.object(flow.autoiterate, "eligible", return_value=False) as today, \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(flow._maybe_auto_iterate(self.cfg, self.d, by="t", today="d",
+                                                      apply_now=False))
+        live.assert_not_called()
+        today.assert_called_once()
+
+    def test_ai_decisions_awaiting_a_tick_are_not_sent_back_as_findings(self) -> None:
+        from pdca_harness import autoiterate
+        autoiterate._write_ledger(self.d, [f"{ft.AI_DECIDED} P2: x — decided: y",
+                                           "a held human call"])
+        items = ft._open_items(self.d, self.cfg)
+        self.assertIn("a held human call", items)
+        self.assertNotIn("decided: y", items)
+
+    def test_section_says_live(self) -> None:
+        self._triage([])
+        self.cfg.finding_triage_route = "live"
+        self.assertIn("live: routes auto-iterate", ft.section(self.d, self.cfg))
 
 
 class Shadow(_Bundle):
