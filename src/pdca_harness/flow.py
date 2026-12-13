@@ -27,9 +27,9 @@ import threading
 from collections.abc import Collection, Mapping
 from pathlib import Path
 
-from . import (act, assemble, autoiterate, brief, drive_claim, driver, finding_triage, gates,
-               integrate, lane, leaves, merge, merged, preflight, publish, queue, signoff,
-               size_signal, sources, settle, split, state, sweep, waves)
+from . import (act, assemble, autoiterate, brief, drive_claim, driver, gates, integrate, lane,
+               leaves, merge, merged, preflight, publish, queue, signoff, size_signal, sources,
+               settle, split, state, sweep, waves)
 from .config import Config
 
 
@@ -316,15 +316,6 @@ def _auto_iterate_or_settle(
     return False
 
 
-def _shadow_triage(cfg: Config, d: Path, *, spent: int) -> None:
-    """Triage a round auto-iterate has decided to rebuild and put it in SUMMARY §5 (see the
-    call site). Never raises; nothing routes on it. A run interrupted inside it applies the
-    decision on resume without the triage: that round is archived with no shadow result."""
-    if finding_triage.enabled(cfg):
-        finding_triage.run(d, cfg, today=finding_triage.REBUILD, spent=spent)
-        finding_triage.refresh_summary(d, cfg)
-
-
 def _maybe_auto_iterate(
     cfg: Config, d: Path, *, by: str, today: str, apply_now: bool
 ) -> bool:
@@ -408,27 +399,6 @@ def _maybe_auto_iterate(
                  "re-run" if rerun else "")
     print(f"flow: {d.name} — auto-iterate {spent + 1}/{cfg.max_auto_iters}: rebuilding for "
           f"{impl} implementation-level finding(s){deferred}{rechecked}", file=sys.stderr)
-    # Shadow finding triage (#1151 prototype), AFTER the decision is written and BEFORE it
-    # is applied (which archives this round): the decision is made exactly as without the
-    # triage, so a network wait here cannot make it act on stale state, and the archived
-    # SUMMARY still carries the triage in §5 (needed when settled rows deferred it). Only
-    # that block is swapped: re-assembling would reset §6 boxes the human may have ticked.
-    # Refreshed even on a cache hit; a no-op when SUMMARY already carries this block.
-    if finding_triage.enabled(cfg):
-        decision_file = d / leaves.SIGNOFF_DECISION
-        written = decision_file.read_bytes()
-        _shadow_triage(cfg, d, spent=spent)
-        # The triage may have waited on the network. If a human signed off meanwhile (the
-        # bundle left AWAITING_SIGNOFF) or the decision file is no longer the one written
-        # above, theirs stands: never apply this one over it.
-        try:
-            unchanged = decision_file.read_bytes() == written
-        except OSError:
-            unchanged = False
-        if not unchanged or state.state(d) != state.AWAITING_SIGNOFF:
-            print(f"flow: {d.name} — not applying auto-iterate: the bundle changed while "
-                  "the finding triage ran", file=sys.stderr)
-            return False
     return _apply_decision(cfg, d, by="auto-iterate", today=today,
                            apply_now=apply_now) == "iterate-do"
 

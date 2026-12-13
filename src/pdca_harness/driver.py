@@ -127,12 +127,12 @@ def advance(d: Path, cfg: Config) -> None:
         # leaf that ran and spent its attempts left a settled error log and is NOT re-run.
         # An uninterrupted cycle has every artifact in place, so this is a no-op there.
         _resume_interrupted_check(d, cfg, close)
-        # Shadow mode: shown in §5, routes nothing (#1151 prototype). Once per round, on its
-        # final evidence: with settled rows pending, Pass B triages the handover and
-        # flow._maybe_auto_iterate a round it rebuilds, so Pass A's provisional gate record
-        # is never paid for.
-        if not settle.pending_ids(d):
-            finding_triage.run(d, cfg)
+        # Shadow mode: shown in §5, routes nothing (#1151 prototype). Only ever inside Check,
+        # before SUMMARY exists for a human to act on, so it cannot race a sign-off. With
+        # settled rows pending this triages Pass A's provisional evidence and Pass B
+        # triages again: a handed-over settled round pays twice (~$0.18), the price of
+        # keeping the triage out of auto-iterate's decide-and-archive window.
+        finding_triage.run(d, cfg)
         _say(f"→ {d.name}: assembling SUMMARY…")
         assemble.assemble_summary(d, cfg)  # pure code → SUMMARY.md §1–8
     elif s == state.ITERATE_DO:

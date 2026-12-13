@@ -441,15 +441,9 @@ def _atomic_write(p: Path, text: str) -> None:
 _FAILED: set[tuple[str, str]] = set()
 
 
-def run(d: Path, cfg: Config, *, today: str | None = None,
-        spent: int | None = None) -> bool:
+def run(d: Path, cfg: Config) -> bool:
     """Triage this round before assembly; the model is asked once per distinct input. Never
-    raises. True iff the rendered block changed (a new classification, or a cached one whose
-    routing or today's-rule line now reads differently), so a caller holding an assembled
-    SUMMARY knows §5 is out of date (:func:`refresh_summary`). ``today``: what today's rule
-    decided, from a caller that has just decided it (auto-iterate, whose own decision file
-    would otherwise read as someone else's), with ``spent``, the rebuild budget it decided on
-    (its own decision has already spent the next round by the time it calls)."""
+    raises. True iff the rendered block changed."""
     if not enabled(cfg):
         return False
     out, md = d / JSON, d / MD
@@ -476,10 +470,9 @@ def run(d: Path, cfg: Config, *, today: str | None = None,
         else:
             result = _ask_model(cfg, request)
         from . import autoiterate
-        used = autoiterate.count(d) if spent is None else spent
         result["routing"] = route(result["findings"], _gating_red(d),
-                                  cap_spent=used >= cfg.max_auto_iters)
-        result["today"] = today or _today(d, cfg)
+                                  cap_spent=autoiterate.count(d) >= cfg.max_auto_iters)
+        result["today"] = _today(d, cfg)
         result["mode"] = cfg.finding_triage_mode
         result["input_key"] = key
         text = render(result)
@@ -493,11 +486,6 @@ def run(d: Path, cfg: Config, *, today: str | None = None,
         before = md.read_text(encoding="utf-8") if md.is_file() else None
     except (OSError, UnicodeError):
         before = None
-    # The block assembly may already have put into SUMMARY from the record being replaced,
-    # so refresh_summary can recognise it as ours.
-    replaces = _block_digest(section(d, cfg))
-    if replaces:
-        result["replaces"] = replaces
     try:
         # The JSON last: it is what marks the triage as done (see the cache check above).
         _atomic_write(md, text + "\n")
@@ -509,70 +497,6 @@ def run(d: Path, cfg: Config, *, today: str | None = None,
 
 
 _HEADING = "### Finding triage — shadow mode"
-_SECTION6 = "\n## 6. NEEDS-HUMAN"
-#: Bound the generated block. Model text is HTML-escaped, so it can never contain these;
-#: reviewer text quoted in §5 might, so a block is replaced only when it is complete and
-#: sits right before §6 (where assembly always puts it).
-_BEGIN, _END = "<!-- finding-triage:begin", "<!-- finding-triage:end -->"
-_BEGIN_RE = re.compile(r"<!-- finding-triage:begin sha256=([0-9a-f]{64}) -->\n")
-
-
-def refresh_summary(d: Path, cfg: Config) -> None:
-    """Swap the triage block in an assembled SUMMARY for the current one, touching nothing
-    else. For a caller that must not re-assemble: that would reset §6 boxes the human has
-    already ticked. Never raises."""
-    p = d / "SUMMARY.md"
-    try:
-        text = p.read_text(encoding="utf-8")
-        # The LAST §6 heading, as signoff reads it: §5 quotes reviewer text verbatim, which
-        # may itself contain a "## 6. NEEDS-HUMAN" line.
-        i5 = text.find("\n## 5.")
-        i6 = text.rfind(_SECTION6)
-        if i5 < 0 or i6 < i5:
-            return
-        start = text.rfind("\n\n" + _BEGIN, i5, i6)
-        end = text.rfind(_END, i5, i6)
-        own = start >= 0 and end > start and not text[end + len(_END):i6].strip()
-        if own:
-            # Ours only if the body still hashes to what its begin marker says: a quoted
-            # pair in reviewer text (or an edited block) is left alone and the new block is
-            # inserted after it.
-            # ...and only a block this module put there: the current record's, or the one
-            # its latest run() replaced. A reviewer quoting an earlier round's intact block
-            # matches neither, and is kept.
-            m = _BEGIN_RE.match(text, start + 2)
-            body = text[m.end():end].rstrip("\n") if m else None
-            own = (body is not None and hashlib.sha256(body.encode()).hexdigest() == m.group(1)
-                   and m.group(1) in _own_digests(d, cfg))
-        # Laid out exactly as assembly lays it out (block, blank line, §6), so a refreshed
-        # SUMMARY is byte for byte what assembly would write there.
-        pre = text[:start + 1] if own else text[:i6]
-        block = section(d, cfg)
-        new = pre + (block + "\n" if block else "") + text[i6:]
-        if new != text:
-            # Atomic: SUMMARY holds the human's §6 ticks; a failed write must leave the old
-            # file whole.
-            _atomic_write(p, new)
-    except (OSError, UnicodeError) as exc:
-        print(f"finding-triage: {d.name} — could not update SUMMARY §5 ({exc})", file=sys.stderr)
-
-
-def _block_digest(block: str) -> str | None:
-    m = _BEGIN_RE.search(block)
-    return m.group(1) if m else None
-
-
-def _own_digests(d: Path, cfg: Config) -> set[str]:
-    """Digests of blocks this module wrote into SUMMARY for this round: the current
-    record's, and the one the latest :func:`run` replaced (``replaces``)."""
-    own = {x for x in (_block_digest(section(d, cfg)),) if x}
-    try:
-        prev = json.loads((d / JSON).read_text(encoding="utf-8")).get("replaces")
-        if isinstance(prev, str):
-            own.add(prev)
-    except (OSError, ValueError, AttributeError):
-        pass
-    return own
 
 
 def section(d: Path, cfg: Config) -> str:
@@ -587,9 +511,7 @@ def section(d: Path, cfg: Config) -> str:
         body = render(_validated(t))
     except Exception:  # noqa: BLE001 — a damaged record shows nothing, never breaks assembly
         return ""
-    inner = f"{_HEADING}, does not route (docs/finding-triage.md)\n\n{body}"
-    digest = hashlib.sha256(inner.encode()).hexdigest()
-    return f"\n{_BEGIN} sha256={digest} -->\n{inner}\n{_END}"
+    return f"\n{_HEADING}, does not route (docs/finding-triage.md)\n\n{body}"
 
 
 def _validated(t: object) -> dict:

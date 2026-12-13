@@ -325,33 +325,6 @@ class Run(_Bundle):
                                return_value=["scope call parked by round 1"]):
             self.assertIn("scope call parked by round 1", ft._open_items(self.d, self.cfg))
 
-    def test_auto_iterate_decides_first_then_triages_before_applying(self) -> None:
-        from pdca_harness import flow
-        self.cfg.auto_iterate = True
-        self.cfg.finding_triage_mode = "stub"
-        order = []
-        with mock.patch.object(flow.state, "state", return_value=flow.state.AWAITING_SIGNOFF), \
-                mock.patch.object(flow.leaves, "signoff_decision", return_value=""), \
-                mock.patch.object(flow.assemble, "collect_needs_human", return_value=[]), \
-                mock.patch.object(flow.autoiterate, "eligible", return_value=True), \
-                mock.patch.object(flow.autoiterate, "count", return_value=0), \
-                mock.patch.object(flow.autoiterate, "deferrable", return_value=[]), \
-                mock.patch.object(flow.autoiterate, "write_decision",
-                                  side_effect=lambda d, i: (order.append("decision"),
-                                  (d / "signoff-decision").write_text("iterate-do\n"))), \
-                mock.patch.object(ft, "run",
-                                  side_effect=lambda *a, **k: order.append(("triage", k)) or False), \
-                mock.patch.object(ft, "refresh_summary",
-                                  side_effect=lambda *a: order.append("refresh")), \
-                mock.patch.object(flow, "_apply_decision",
-                                  side_effect=lambda *a, **k: order.append("apply") or "iterate-do"), \
-                contextlib.redirect_stderr(io.StringIO()):
-            self.assertTrue(flow._maybe_auto_iterate(self.cfg, self.d, by="t", today="d",
-                                                     apply_now=False))
-        # Refreshed even when run() reports no change (a cache hit after an interruption).
-        self.assertEqual(order, ["decision", ("triage", {"today": ft.REBUILD, "spent": 0}),
-                                 "refresh", "apply"])
-
     def test_a_failed_triage_is_not_retried_in_the_same_process(self) -> None:
         self.cfg.finding_triage_mode = "api"
         with mock.patch.object(ft, "_ask_model", side_effect=TimeoutError("slow")) as ask, \
@@ -364,77 +337,6 @@ class Run(_Bundle):
         with mock.patch.object(ft, "_ask_model", return_value=answer) as ask:
             self.assertTrue(ft.run(self.d, self.cfg))
             self.assertFalse(ft.run(self.d, self.cfg))   # cached: nothing new written
-
-    def test_refresh_swaps_only_the_triage_block_and_keeps_ticked_boxes(self) -> None:
-        self.cfg.finding_triage_mode = "stub"
-        self.cfg.auto_iterate = True
-        ft.run(self.d, self.cfg)
-        assemble.assemble_summary(self.d, self.cfg)
-        p = self.d / "SUMMARY.md"
-        ticked = p.read_text(encoding="utf-8").replace("- [ ]", "- [x]")
-        p.write_text(ticked, encoding="utf-8")
-        self.cfg.auto_iterate = False            # today's line now reads differently
-        self.assertTrue(ft.run(self.d, self.cfg))
-        ft.refresh_summary(self.d, self.cfg)
-        after = p.read_text(encoding="utf-8")
-        self.assertIn("auto-iterate is off", after)
-        self.assertEqual(after.split("## 6.")[1], ticked.split("## 6.")[1])
-        self.assertEqual(after.split("## 5.")[0], ticked.split("## 5.")[0])
-        self.assertEqual(after.count(ft._HEADING), 1)
-        ft.refresh_summary(self.d, self.cfg)     # idempotent
-        self.assertEqual(p.read_text(encoding="utf-8"), after)
-
-    def test_refresh_inserts_the_block_when_assembly_had_none(self) -> None:
-        assemble.assemble_summary(self.d, self.cfg)   # triage off: no block
-        before = (self.d / "SUMMARY.md").read_text(encoding="utf-8")
-        self.cfg.finding_triage_mode = "stub"
-        ft.run(self.d, self.cfg)
-        ft.refresh_summary(self.d, self.cfg)
-        refreshed = (self.d / "SUMMARY.md").read_text(encoding="utf-8")
-        self.assertNotEqual(before, refreshed)
-        assemble.assemble_summary(self.d, self.cfg)   # what assembly itself writes
-        self.assertEqual(refreshed, (self.d / "SUMMARY.md").read_text(encoding="utf-8"))
-
-    def test_refresh_ignores_a_section6_heading_quoted_inside_section5(self) -> None:
-        self.cfg.finding_triage_mode = "stub"
-        (self.d / "check-review.md").write_text(
-            "quoted:\n\n## 6. NEEDS-HUMAN — not the real one\n\nend of review\n",
-            encoding="utf-8")
-        ft.run(self.d, self.cfg)
-        assemble.assemble_summary(self.d, self.cfg)
-        assembled = (self.d / "SUMMARY.md").read_text(encoding="utf-8")
-        self.cfg.auto_iterate = not self.cfg.auto_iterate   # change the rendered block
-        ft.run(self.d, self.cfg)
-        ft.refresh_summary(self.d, self.cfg)
-        refreshed = (self.d / "SUMMARY.md").read_text(encoding="utf-8")
-        assemble.assemble_summary(self.d, self.cfg)
-        self.assertEqual(refreshed, (self.d / "SUMMARY.md").read_text(encoding="utf-8"))
-        self.assertNotEqual(refreshed, assembled)
-
-    def test_a_quoted_triage_heading_in_section5_is_never_deleted(self) -> None:
-        (self.d / "check-review.md").write_text(
-            "### Finding triage — shadow mode, quoted\n\nKEEP THIS FINDING\n",
-            encoding="utf-8")
-        assemble.assemble_summary(self.d, self.cfg)          # triage off: no block
-        self.cfg.finding_triage_mode = "stub"
-        ft.run(self.d, self.cfg)
-        ft.refresh_summary(self.d, self.cfg)
-        refreshed = (self.d / "SUMMARY.md").read_text(encoding="utf-8")
-        self.assertIn("KEEP THIS FINDING", refreshed)
-        assemble.assemble_summary(self.d, self.cfg)
-        self.assertEqual(refreshed, (self.d / "SUMMARY.md").read_text(encoding="utf-8"))
-
-    def test_a_failed_refresh_write_leaves_summary_whole(self) -> None:
-        self.cfg.finding_triage_mode = "stub"
-        assemble.assemble_summary(self.d, self.cfg)
-        p = self.d / "SUMMARY.md"
-        before = p.read_text(encoding="utf-8")
-        self.cfg.auto_iterate = not self.cfg.auto_iterate
-        ft.run(self.d, self.cfg)
-        with mock.patch.object(ft.os, "replace", side_effect=OSError("disk full")), \
-                contextlib.redirect_stderr(io.StringIO()):
-            ft.refresh_summary(self.d, self.cfg)
-        self.assertEqual(p.read_text(encoding="utf-8"), before)
 
     def test_failed_gate_logs_reach_the_model_bounded_and_inside_the_bundle(self) -> None:
         logs = self.d / "gate-logs"
@@ -488,16 +390,6 @@ class Run(_Bundle):
         self.assertEqual(victim.read_text(encoding="utf-8"), "precious\n")
         self.assertFalse((self.d / ft.MD).is_symlink())
 
-    def test_the_pre_decision_budget_is_used_for_the_shadow_route(self) -> None:
-        self.cfg.finding_triage_mode = "api"
-        self.cfg.max_auto_iters = 3
-        answer = {"findings": [_f("IMPL", "P1")], "criterion_met": False, "notes": ""}
-        with mock.patch.object(ft, "_ask_model", return_value=answer), \
-                mock.patch("pdca_harness.autoiterate.count", return_value=3):
-            ft.run(self.d, self.cfg, today=ft.REBUILD, spent=2)
-        t = json.loads((self.d / ft.JSON).read_text(encoding="utf-8"))
-        self.assertEqual(t["routing"]["route"], ft.REBUILD)
-
     def test_the_model_call_has_a_wall_clock_deadline(self) -> None:
         import threading
         release = threading.Event()
@@ -539,18 +431,6 @@ class Run(_Bundle):
         self.assertIn("a real scope call", items)
         self.assertNotIn("fitness-to-purpose", items)
 
-    def test_a_quoted_marker_pair_in_reviewer_text_is_never_deleted(self) -> None:
-        self.cfg.finding_triage_mode = "stub"
-        ft.run(self.d, self.cfg)
-        forged = ft.section(self.d, self.cfg).strip("\n").replace("stub triage", "QUOTED")
-        (self.d / "check-advisory-x.md").write_text("review text\n\n" + forged + "\n",
-                                                    encoding="utf-8")
-        self.cfg.finding_triage_mode = "off"
-        assemble.assemble_summary(self.d, self.cfg)          # no block of ours yet
-        self.cfg.finding_triage_mode = "stub"
-        ft.refresh_summary(self.d, self.cfg)
-        self.assertIn("QUOTED", (self.d / "SUMMARY.md").read_text(encoding="utf-8"))
-
     def test_only_a_batch_report_written_during_this_t4_run_is_used(self) -> None:
         rb = self.d / "review-batch.md"
         rb.write_text("- blocker\n", encoding="utf-8")
@@ -578,24 +458,6 @@ class Run(_Bundle):
         row = next(r for r in rec["rows"] if r.get("rule_id") == "ok")
         self.assertIsInstance(row.get("started_at"), float)
 
-    def test_an_intact_quoted_block_from_an_earlier_round_is_never_replaced(self) -> None:
-        self.cfg.finding_triage_mode = "stub"
-        ft.run(self.d, self.cfg)
-        old = ft.section(self.d, self.cfg).strip("\n")   # an unchanged earlier block
-        (self.d / ft.JSON).unlink()
-        (self.d / ft.MD).unlink()
-        (self.d / "check-advisory-x.md").write_text("review text\n\n" + old + "\n",
-                                                    encoding="utf-8")
-        self.cfg.finding_triage_mode = "off"
-        assemble.assemble_summary(self.d, self.cfg)        # no block of ours this round
-        self.cfg.finding_triage_mode = "stub"
-        self.cfg.auto_iterate = not self.cfg.auto_iterate  # the new block differs
-        ft.run(self.d, self.cfg)
-        ft.refresh_summary(self.d, self.cfg)
-        after = (self.d / "SUMMARY.md").read_text(encoding="utf-8")
-        self.assertIn(old, after)
-        self.assertIn(ft.section(self.d, self.cfg).strip("\n"), after)
-
     def test_markdown_links_and_images_in_model_text_are_inert(self) -> None:
         s = ft._inert("see ![x](https://evil.example/p.png) and [y](https://evil.example)")
         self.assertNotIn("![x](", s)
@@ -610,28 +472,15 @@ class Run(_Bundle):
         (self.d / "check-gates.json").write_text(json.dumps(rec), encoding="utf-8")
         self.assertEqual(ft._gate_log_tails(self.d), [])
 
-    def test_a_sign_off_during_the_triage_is_never_overwritten(self) -> None:
-        from pdca_harness import flow, leaves
-        self.cfg.auto_iterate = True
-        self.cfg.finding_triage_mode = "stub"
-        states = iter([flow.state.AWAITING_SIGNOFF, flow.state.COMPLETE])
+    def test_auto_iterate_is_untouched_by_the_triage(self) -> None:
+        from pdca_harness import flow
+        src = Path(flow.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("finding_triage", src)
 
-        def decide(d, items):
-            (d / leaves.SIGNOFF_DECISION).write_text("iterate-do\nauto\n", encoding="utf-8")
-
-        with mock.patch.object(flow.state, "state", side_effect=lambda d: next(states)), \
-                mock.patch.object(flow.leaves, "signoff_decision", return_value=""), \
-                mock.patch.object(flow.assemble, "collect_needs_human", return_value=[]), \
-                mock.patch.object(flow.autoiterate, "eligible", return_value=True), \
-                mock.patch.object(flow.autoiterate, "count", return_value=0), \
-                mock.patch.object(flow.autoiterate, "deferrable", return_value=[]), \
-                mock.patch.object(flow.autoiterate, "write_decision", side_effect=decide), \
-                mock.patch.object(flow, "_shadow_triage"), \
-                mock.patch.object(flow, "_apply_decision") as apply, \
-                contextlib.redirect_stderr(io.StringIO()):
-            self.assertFalse(flow._maybe_auto_iterate(self.cfg, self.d, by="t", today="d",
-                                                      apply_now=False))
-        apply.assert_not_called()
+    def test_pass_a_triages_even_with_settled_rows_pending(self) -> None:
+        from pdca_harness import driver
+        src = Path(driver.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("if not settle.pending_ids(d):\n            finding_triage.run", src)
 
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)
