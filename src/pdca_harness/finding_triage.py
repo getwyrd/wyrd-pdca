@@ -565,9 +565,10 @@ _HEADING = "### Finding triage — shadow mode"
 
 
 def live(cfg: Config) -> bool:
-    """True when the triage steers auto-iterate (``route = "live"``)."""
+    """True when the triage steers auto-iterate: ``route = "live"`` with a real (API)
+    classifier. An offline stub never steers a round; it stays shadow."""
     return (getattr(cfg, "finding_triage_route", "shadow") == "live"
-            and getattr(cfg, "finding_triage_mode", "off") != "off" and enabled(cfg))
+            and getattr(cfg, "finding_triage_mode", "off") == "api" and enabled(cfg))
 
 
 #: Prefix of a §6 / ledger entry recording a DESIGN P2/P3 the triage decided (live mode).

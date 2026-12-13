@@ -632,6 +632,13 @@ class Live(_Bundle):
         self.cfg.finding_triage_route = "live"
         self.assertIsNotNone(ft.live_record(self.d, self.cfg))
 
+    def test_a_stub_classifier_never_steers_a_round(self) -> None:
+        self.cfg.finding_triage_mode = "stub"
+        self.cfg.finding_triage_route = "live"
+        ft.run(self.d, self.cfg)
+        self.assertFalse(ft.live(self.cfg))
+        self.assertIsNone(ft.live_record(self.d, self.cfg))
+
     def test_a_stale_record_is_not_used(self) -> None:
         self._triage([_f("IMPL", "P1")])
         self.cfg.finding_triage_route = "live"
