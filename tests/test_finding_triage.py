@@ -648,6 +648,19 @@ class Live(_Bundle):
         self.cfg.max_auto_iters = 3
         self.assertEqual(ft.live_record(self.d, self.cfg)["routing"]["route"], ft.REBUILD)
 
+    def test_an_unfinished_settlement_is_never_auto_iterated(self) -> None:
+        from pdca_harness import flow, settle
+        def interrupted(d, cfg):
+            (d / settle.MARKER).write_text('{"ids": []}\n', encoding="utf-8")
+            return True
+        with mock.patch.object(flow.state, "state", return_value=flow.state.AWAITING_SIGNOFF), \
+                mock.patch.object(flow, "_maybe_auto_iterate", return_value=False) as decide, \
+                mock.patch.object(settle, "settle", side_effect=interrupted), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(flow._auto_iterate_or_settle(self.cfg, self.d, by="t", today="d",
+                                                          apply_now=False))
+        self.assertEqual(decide.call_count, 1)   # the first decision only, not the second
+
     def test_a_stub_classifier_never_steers_a_round(self) -> None:
         self.cfg.finding_triage_mode = "stub"
         self.cfg.finding_triage_route = "live"

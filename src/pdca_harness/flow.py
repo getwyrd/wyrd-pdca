@@ -312,6 +312,13 @@ def _auto_iterate_or_settle(
     if _maybe_auto_iterate(cfg, d, by=by, today=today, apply_now=apply_now):
         return True
     if state.state(d) == state.AWAITING_SIGNOFF and settle.settle(d, cfg):
+        if (d / settle.MARKER).exists():
+            # Pass B stopped short of its final assembly (a human edited the bundle while
+            # the triage ran) and kept its marker for a later resume: SUMMARY is not the
+            # settled one, so nothing may be decided on it now.
+            print(f"flow: {d.name} — settled round not finished; not auto-iterating",
+                  file=sys.stderr)
+            return False
         return _maybe_auto_iterate(cfg, d, by=by, today=today, apply_now=apply_now)
     return False
 
