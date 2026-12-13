@@ -628,10 +628,18 @@ def write_live_decision(d: Path, items: list, t: dict) -> None:
     ai = [f"{AI_DECIDED} {f['priority']}: {_plain(f['summary'])} — decided: "
           f"{_plain(f['decision'] or 'left to the builder')} (tick to keep; to overrule, "
           "record iterate-plan with your choice)" for f in t["routing"]["ai_decided"]]
-    if ai:
+    # The triage's own HUMAN findings are held too, not only those §6 tagged HUMAN: one it
+    # reclassified, or raised from an advisory report, must still reach the handover.
+    held = [f"{_plain(f['summary'])} (finding triage: HUMAN {f['priority']})"
+            for f in t["findings"] if f["type"] == "HUMAN"]
+    if ai or held:
         ledger = autoiterate.deferred(d)
         seen = {autoiterate._norm(x) for x in ledger}
-        new = [x for x in ai if autoiterate._norm(x) not in seen]
+        new = []
+        for x in ai + held:
+            if autoiterate._norm(x) not in seen:
+                seen.add(autoiterate._norm(x))
+                new.append(x)
         if new:
             autoiterate._write_ledger(d, ledger + new)
     attempt = autoiterate.bump(d)

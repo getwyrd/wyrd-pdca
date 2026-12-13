@@ -656,6 +656,16 @@ class Live(_Bundle):
         self.assertTrue(any(x.startswith(ft.AI_DECIDED) and "call it --x" in x for x in ledger))
         self.assertEqual(autoiterate.count(self.d), 1)
 
+    def test_the_triages_human_findings_are_held_for_the_handover(self) -> None:
+        from pdca_harness import autoiterate
+        self._triage([_f("IMPL", "P1"), _f("HUMAN", "P2", summary="accept the risk?")])
+        self.cfg.finding_triage_route = "live"
+        self.assertTrue(self._iterate()[0])
+        ledger = autoiterate.deferred(self.d)
+        self.assertTrue(any("accept the risk?" in x for x in ledger))
+        self.assertNotIn("accept the risk?",
+                         (self.d / "signoff-decision").read_text(encoding="utf-8"))
+
     def test_stop_and_ready_hand_over_without_a_decision(self) -> None:
         for findings in ([_f("DESIGN", "P1")], [_f("HUMAN", "P2")], [_f("IMPL", "P3")], []):
             for p in (ft.JSON, "signoff-decision"):
