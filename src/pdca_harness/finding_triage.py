@@ -316,10 +316,11 @@ def _gate_log_tails(d: Path) -> list[str]:
             with p.open("rb") as fh:   # read only the tail: a timed-out log can be huge
                 size = fh.seek(0, os.SEEK_END)
                 fh.seek(max(0, size - want))
-                tail = fh.read(want).decode("utf-8", errors="replace")
+                raw = fh.read(want)
         except OSError:
             continue
-        budget -= len(tail)
+        budget -= len(raw)   # bytes, the unit of the limit, before decoding
+        tail = raw.decode("utf-8", errors="replace")
         cut = "[…start of log omitted…]\n" if size > want else ""
         out.append(_wrap(f"gate log {r['log']} ({r.get('check', '?')}: {r.get('result')})",
                          cut + tail))
@@ -464,8 +465,12 @@ def run(d: Path, cfg: Config) -> bool:
             cached = json.loads(out.read_text(encoding="utf-8")) if out.is_file() else None
         except (OSError, ValueError):
             cached = None  # unreadable or truncated (an interrupted write): a cache miss
-        if (isinstance(cached, dict) and cached.get("input_key") == key
-                and not cached.get("error") and isinstance(cached.get("findings"), list)):
+        try:
+            usable = (isinstance(cached, dict) and cached.get("input_key") == key
+                      and not cached.get("error") and bool(_validated(cached)))
+        except (ValueError, TypeError, KeyError, AttributeError):
+            usable = False   # a malformed record is a cache miss: ask the model again
+        if usable:
             # Already classified on exactly this input (a resumed Check re-enters here):
             # reuse the model's answer, but route and compare afresh below, because today's
             # rule depends on driver state (auto-iterate, budget, a recorded decision).

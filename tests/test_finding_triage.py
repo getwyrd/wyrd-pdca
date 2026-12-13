@@ -501,6 +501,30 @@ class Run(_Bundle):
         self.assertIn("a real scope call", items)
         self.assertNotIn("C5 mutants", items)
 
+    def test_a_cached_record_with_a_malformed_finding_is_a_miss(self) -> None:
+        self.cfg.finding_triage_mode = "api"
+        answer = {"findings": [_f("IMPL", "P1")], "criterion_met": False, "notes": ""}
+        with mock.patch.object(ft, "_ask_model", return_value=answer) as ask:
+            ft.run(self.d, self.cfg)
+            rec = json.loads((self.d / ft.JSON).read_text(encoding="utf-8"))
+            rec["findings"] = [{"summary": "no type or priority"}]
+            (self.d / ft.JSON).write_text(json.dumps(rec), encoding="utf-8")
+            ft.run(self.d, self.cfg)
+        self.assertEqual(ask.call_count, 2)
+        self.assertNotIn("error", json.loads((self.d / ft.JSON).read_text(encoding="utf-8")))
+
+    def test_the_gate_log_budget_counts_bytes(self) -> None:
+        self.cfg.finding_triage_gate_logs = True
+        logs = self.d / "gate-logs"
+        logs.mkdir(exist_ok=True)
+        rows = []
+        for n in range(8):                                   # 8 x 8 KB of 2-byte chars
+            (logs / f"g{n}.log").write_text("é" * 8000, encoding="utf-8")
+            rows.append({"check": f"g{n}", "result": "fail", "log": f"gate-logs/g{n}.log"})
+        (self.d / "check-gates.json").write_text(json.dumps({"rows": rows}), encoding="utf-8")
+        sent = sum(len(x.split("\n", 1)[1].encode("utf-8")) for x in ft._gate_log_tails(self.d))
+        self.assertLessEqual(sent, ft._LOGS_TOTAL + 8 * 200)  # headers/markers aside
+
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)
         self.assertIn(ft.MD, state.DOWNSTREAM_OF_BRIEF)
