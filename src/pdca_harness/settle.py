@@ -6,8 +6,11 @@ rebuilds without a human), Check then runs in two passes:
 * **Pass A** — every ``"every"`` row runs as before; each ``"settled"`` row is recorded as
   :data:`PENDING` instead of run. The size backstop, reviewer, advisory leaves and assembly
   follow, and auto-iterate decides on that §6.
-* **Pass B** — only when the bundle would stop for the human (no rebuild): the pending rows
-  run on the same reconstructed tree and are spliced into ``check-gates.json``. If any of
+* **Pass B** — only when the bundle would stop for the human (no rebuild) AND the round is
+  ready for acceptance: §6 holds no implementation-level (IMPL) finding (:func:`open_impl`).
+  A hand-over that still has IMPL work (the size backstop or the budget stopped the loop)
+  cannot be accepted as it stands, so the rows stay pending: the human iterates, or runs
+  them with ``pdca run <id>``. Otherwise the pending rows run on the same reconstructed tree and are spliced into ``check-gates.json``. If any of
   them is not a pass, the reviewer leaf runs again so it can read the new evidence. SUMMARY
   is re-assembled and auto-iterate decides once more. A gating settled row that failed is
   an IMPL item (``assemble._failed_gating_items``), so it rebuilds as it always did.
@@ -87,6 +90,18 @@ def _marked_ids(d: Path) -> frozenset[str] | None:
 def needs_settle(d: Path) -> bool:
     """A pending row to run, or a settled round interrupted before it finished."""
     return bool(pending_ids(d)) or (d / MARKER).is_file()
+
+
+def open_impl(d: Path, cfg: Config) -> list[str]:
+    """The implementation-level (IMPL) findings in this round's §6: work a rebuild still has
+    to do, so the round is not ready for acceptance. A red gating row is one of them. If §6
+    cannot be read, nothing is reported: the settled rows then run (more evidence, never
+    less)."""
+    from . import assemble  # lazy: assemble imports this module
+    try:
+        return [i.text for i in assemble.collect_needs_human(d, cfg) if i.kind == assemble.IMPL]
+    except Exception:  # noqa: BLE001 — unreadable §6: fall back to running the rows
+        return []
 
 
 def _review_predates_gates(d: Path) -> bool:
