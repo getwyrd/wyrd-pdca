@@ -625,6 +625,24 @@ def live_rationale(t: dict, *, attempt: int) -> str:
     return line
 
 
+def for_human_row(f: dict) -> str:
+    """The §6 / ledger text of a finding the triage leaves to the human."""
+    return f"{_plain(f['summary'])} (finding triage: {f['type']} {f['priority']})"
+
+
+def hand_over(d: Path, t: dict) -> int:
+    """On a live hand-over (no rebuild), put the triage's blockers into §6 as open rows.
+
+    The DESIGN P0/P1 and HUMAN findings that stop the route (``for_human``) are otherwise
+    shown only in the §5 triage block, and C6 reads §6 alone: a finding only the triage
+    raised could be accepted past without the human deciding on it (wyrd-pdca#349). Each is
+    added through ``signoff.ensure_needs_human_item``, so a row already there, open or
+    ticked, is left alone. Returns the number of rows added."""
+    from . import signoff
+    return sum(signoff.ensure_needs_human_item(d / "SUMMARY.md", for_human_row(f))
+               for f in t["routing"].get("for_human", []))
+
+
 def write_live_decision(d: Path, items: list, t: dict) -> None:
     """Live mode's counterpart of ``autoiterate.write_decision``: hold today's HUMAN
     findings in the ledger, add one §6 entry per AI-decided DESIGN choice (the human ticks
@@ -639,8 +657,7 @@ def write_live_decision(d: Path, items: list, t: dict) -> None:
           "record iterate-plan with your choice)" for f in t["routing"]["ai_decided"]]
     # The triage's own HUMAN findings are held too, not only those §6 tagged HUMAN: one it
     # reclassified, or raised from an advisory report, must still reach the handover.
-    held = [f"{_plain(f['summary'])} (finding triage: HUMAN {f['priority']})"
-            for f in t["findings"] if f["type"] == "HUMAN"]
+    held = [for_human_row(f) for f in t["findings"] if f["type"] == "HUMAN"]
     if ai or held:
         ledger = autoiterate.deferred(d)
         seen = {autoiterate._norm(x) for x in ledger}

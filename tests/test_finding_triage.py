@@ -714,6 +714,39 @@ class Live(_Bundle):
             self.assertFalse((self.d / "signoff-decision").exists())
             self.cfg.finding_triage_route = "shadow"
 
+    def test_a_hand_over_puts_the_triages_blockers_into_section_6(self) -> None:
+        # wyrd-pdca#349: a DESIGN P0/P1 or HUMAN finding only the triage raised was shown in
+        # §5 alone, so C6 (which reads §6) let the human accept without deciding on it.
+        from pdca_harness import signoff
+        summary = self.d / "SUMMARY.md"
+        cases = (
+            # stop-for-human, from the triage's own findings
+            ([_f("DESIGN", "P1", summary="pick the format"),
+              _f("HUMAN", "P2", summary="accept the risk?")], 3),
+            # a rebuild the spent cap turned into a stop: the HUMAN finding still reaches §6
+            ([_f("IMPL", "P1"), _f("HUMAN", "P3", summary="accept the risk?")], 0),
+        )
+        for findings, cap in cases:
+            for p in (ft.JSON, "signoff-decision"):
+                (self.d / p).unlink(missing_ok=True)
+            summary.write_text("## 6. NEEDS-HUMAN\n- [x] an item the driver found\n",
+                               encoding="utf-8")
+            self.cfg.max_auto_iters = cap
+            self._triage(findings)
+            self.cfg.finding_triage_route = "live"
+            done, apply = self._iterate()
+            self.assertFalse(done, findings)
+            apply.assert_not_called()
+            open_rows = signoff.open_needs_human(summary)
+            for f in findings:
+                if f["type"] != "IMPL":
+                    self.assertTrue(any(f["summary"] in r for r in open_rows), (f, open_rows))
+            self.assertFalse(any("IMPL" in r for r in open_rows), open_rows)
+            # Handing over twice never adds a row twice.
+            self._iterate()
+            self.assertEqual(signoff.open_needs_human(summary), open_rows)
+            self.cfg.finding_triage_route = "shadow"
+
     def test_the_budget_and_the_size_backstop_still_stop_the_loop(self) -> None:
         from pdca_harness import autoiterate, size_signal
         self._triage([_f("IMPL", "P1")])

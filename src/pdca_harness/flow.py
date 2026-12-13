@@ -422,26 +422,35 @@ def _triage_iterate(cfg: Config, d: Path, items: list, record: dict, *, by: str,
     """Live finding triage (docs/finding-triage.md): rebuild iff the stored triage routes
     ``rebuild``; ``stop-for-human`` and ``ready-for-accept`` both leave the bundle at
     AWAITING_SIGNOFF for the human — the engine never accepts. The size backstop and the
-    per-bundle budget still stop the loop, exactly as under today's rule."""
+    per-bundle budget still stop the loop, exactly as under today's rule.
+
+    Every hand-over first puts the triage's blockers into §6 (``finding_triage.hand_over``),
+    so C6 refuses an accept until the human has decided on them (wyrd-pdca#349)."""
+    def hand_over() -> bool:
+        if added := finding_triage.hand_over(d, record):
+            print(f"flow: {d.name} — finding triage: added {added} finding(s) for the human "
+                  "to §6 NEEDS-HUMAN", file=sys.stderr)
+        return False
+
     for item in items:
         if size_signal.is_size_item(item.text):
             print(f"flow: {d.name} — not auto-iterating: {item.text}", file=sys.stderr)
-            return False
+            return hand_over()
     routing = record["routing"]
     if routing["route"] != finding_triage.REBUILD:
         print(f"flow: {d.name} — finding triage: {routing['route']} ({routing['reason']}); "
               "handing over", file=sys.stderr)
-        return False
+        return hand_over()
     spent = autoiterate.count(d)
     if spent >= cfg.max_auto_iters:
         print(f"flow: {d.name} — auto-iterate budget spent ({spent}/{cfg.max_auto_iters}); "
               f"handing the findings to the human", file=sys.stderr)
-        return False
+        return hand_over()
     try:
         finding_triage.write_live_decision(d, items, record)
     except autoiterate.DeferredLedgerUnreadable as exc:
         print(f"flow: {d.name} — not auto-iterating: {exc}", file=sys.stderr)
-        return False
+        return hand_over()
     print(f"flow: {d.name} — auto-iterate {spent + 1}/{cfg.max_auto_iters} (finding triage): "
           f"rebuilding — {routing['reason']}", file=sys.stderr)
     return _apply_decision(cfg, d, by="auto-iterate", today=today,
