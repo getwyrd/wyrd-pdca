@@ -367,6 +367,10 @@ class Config:
     # Send the tails of non-passing gate logs to the API too. Off by default: raw gate
     # output can carry anything a failing test printed, so it needs its own opt-in.
     finding_triage_gate_logs: bool = False
+    # "shadow" (default): the triage is shown in §5 and routes nothing. "live": auto-iterate
+    # takes its rebuild-or-stop decision from the stored triage instead of today's rule
+    # (docs/finding-triage.md). PDCA_LEAVES_MODE=stub forces "shadow".
+    finding_triage_route: str = "shadow"
     # The per-bundle cap on those automatic rounds; on exhaustion the bundle halts at
     # AWAITING_SIGNOFF for the human. Clamped below ``max_passes``
     # (``max_auto_iters = min(max_auto_iters, max(1, max_passes - 1))``, ``config.py:686``)
@@ -710,8 +714,13 @@ class Config:
             # A quoted "false" is truthy: refuse it rather than widen what leaves the machine.
             raise ValueError("[finding_triage].gate_logs must be true or false (a TOML "
                              f"boolean), not {finding_triage_gate_logs!r}")
+        finding_triage_route = str(ft_cfg.get("route", "shadow"))
+        if finding_triage_route not in ("shadow", "live"):
+            raise ValueError("[finding_triage].route must be shadow or live, not "
+                             f"{finding_triage_route!r}")
         if mode_override == "stub" and finding_triage_mode != "off":
             finding_triage_mode = "stub"   # CI / `make` stay offline, as for every leaf
+            finding_triage_route = "shadow"  # an offline stub never steers a round
 
         def leaf(name: str) -> LeafConfig:
             d = leaves.get(name, {})
@@ -988,6 +997,7 @@ class Config:
             finding_triage_effort=str(ft_cfg.get("effort", "high")),
             finding_triage_key_file=str(ft_cfg.get("key_file", "~/.config/pdca/anthropic-api-key")),
             finding_triage_gate_logs=finding_triage_gate_logs,
+            finding_triage_route=finding_triage_route,
             check_leaf_concurrency=check_leaf_concurrency,
             max_auto_iters=max_auto_iters,
             worktree=worktree,

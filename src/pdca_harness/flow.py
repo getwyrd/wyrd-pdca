@@ -28,8 +28,8 @@ from collections.abc import Collection, Mapping
 from pathlib import Path
 
 from . import (act, assemble, autoiterate, brief, drive_claim, driver, gates, integrate, lane,
-               leaves, merge, merged, preflight, publish, queue, signoff, size_signal, sources,
-               settle, split, state, sweep, waves)
+               finding_triage, leaves, merge, merged, preflight, publish, queue, signoff,
+               size_signal, sources, settle, split, state, sweep, waves)
 from .config import Config
 
 
@@ -174,7 +174,7 @@ def _apply_decision(
     problem = signoff.unrecordable(d / "SUMMARY.md")
     if problem:
         return _repair_unsignable(d, action=action, today=today, why=problem)
-    if action == "accept" and accept_blockers(d):
+    if action == "accept" and accept_blockers(d, cfg):
         print(f"flow: {d.name} — cannot accept, §6 NEEDS-HUMAN still open (C6)", file=sys.stderr)
         return "blocked"
     # The iterate rationale ("why rejected / what to change") rides §9 → the driver
@@ -212,7 +212,7 @@ def _apply_decision(
     return action
 
 
-def accept_blockers(d: Path) -> list[str]:
+def accept_blockers(d: Path, cfg: Config | None = None) -> list[str]:
     """The open §6 rows that refuse an accept (C6) — read the same way on every accept path.
 
     There are two, and both take their C6 check from here: :func:`_apply_decision` (every
@@ -230,11 +230,20 @@ def accept_blockers(d: Path) -> list[str]:
     The row is written to, and C6 read from, the same §6: the one ``assemble`` wrote, never a
     ``## 6. NEEDS-HUMAN`` block a leaf quoted into §5 (``signoff._needs_human_section``).
     Read from the quote, a block of ticked rows passed an accept over open rows below it.
+
+    With the finding triage live (``cfg`` given), the blockers of this round's triage record
+    are put into §6 too (``finding_triage.hand_over``), so neither an accept already recorded
+    in the bundle, which never reaches ``_triage_iterate``, nor ``pdca signoff --accept``
+    passes a DESIGN P0/P1 or HUMAN finding only the triage raised (wyrd-pdca#349).
     """
     problem = autoiterate.ledger_problem(d)
     if problem and signoff.ensure_needs_human_item(d / "SUMMARY.md",
                                                   autoiterate.UNREADABLE_LEDGER_ITEM):
         print(f"{d.name} — {problem}; added it to §6 NEEDS-HUMAN", file=sys.stderr)
+    record = finding_triage.live_record(d, cfg) if cfg is not None else None
+    if record is not None and (added := finding_triage.hand_over(d, record)):
+        print(f"{d.name} — finding triage: added {added} finding(s) for the human to §6 "
+              "NEEDS-HUMAN", file=sys.stderr)
     return signoff.open_needs_human(d / "SUMMARY.md")
 
 
@@ -312,6 +321,13 @@ def _auto_iterate_or_settle(
     if _maybe_auto_iterate(cfg, d, by=by, today=today, apply_now=apply_now):
         return True
     if state.state(d) == state.AWAITING_SIGNOFF and settle.settle(d, cfg):
+        if (d / settle.MARKER).exists():
+            # Pass B stopped short of its final assembly (a human edited the bundle while
+            # the triage ran) and kept its marker for a later resume: SUMMARY is not the
+            # settled one, so nothing may be decided on it now.
+            print(f"flow: {d.name} — settled round not finished; not auto-iterating",
+                  file=sys.stderr)
+            return False
         return _maybe_auto_iterate(cfg, d, by=by, today=today, apply_now=apply_now)
     return False
 
@@ -362,6 +378,13 @@ def _maybe_auto_iterate(
         print(f"flow: {d.name} — cannot classify Check findings ({type(exc).__name__}: {exc}); "
               f"not auto-iterating", file=sys.stderr)
         return False
+    if finding_triage.live(cfg):
+        record = finding_triage.live_record(d, cfg)
+        if record is not None:
+            return _triage_iterate(cfg, d, items, record, by=by, today=today,
+                                   apply_now=apply_now)
+        print(f"flow: {d.name} — finding triage is live but has no usable record for this "
+              "round (unavailable or stale); using today's rule", file=sys.stderr)
     if not autoiterate.eligible(items):
         # The loop has exactly two stops while implementation work remains (#409): the size
         # backstop here and the hard cap below. Say WHY when it was the size backstop
@@ -399,6 +422,46 @@ def _maybe_auto_iterate(
                  "re-run" if rerun else "")
     print(f"flow: {d.name} — auto-iterate {spent + 1}/{cfg.max_auto_iters}: rebuilding for "
           f"{impl} implementation-level finding(s){deferred}{rechecked}", file=sys.stderr)
+    return _apply_decision(cfg, d, by="auto-iterate", today=today,
+                           apply_now=apply_now) == "iterate-do"
+
+
+def _triage_iterate(cfg: Config, d: Path, items: list, record: dict, *, by: str, today: str,
+                    apply_now: bool) -> bool:
+    """Live finding triage (docs/finding-triage.md): rebuild iff the stored triage routes
+    ``rebuild``; ``stop-for-human`` and ``ready-for-accept`` both leave the bundle at
+    AWAITING_SIGNOFF for the human — the engine never accepts. The size backstop and the
+    per-bundle budget still stop the loop, exactly as under today's rule.
+
+    Every hand-over first puts the triage's blockers into §6 (``finding_triage.hand_over``),
+    so C6 refuses an accept until the human has decided on them (wyrd-pdca#349)."""
+    def hand_over() -> bool:
+        if added := finding_triage.hand_over(d, record):
+            print(f"flow: {d.name} — finding triage: added {added} finding(s) for the human "
+                  "to §6 NEEDS-HUMAN", file=sys.stderr)
+        return False
+
+    for item in items:
+        if size_signal.is_size_item(item.text):
+            print(f"flow: {d.name} — not auto-iterating: {item.text}", file=sys.stderr)
+            return hand_over()
+    routing = record["routing"]
+    if routing["route"] != finding_triage.REBUILD:
+        print(f"flow: {d.name} — finding triage: {routing['route']} ({routing['reason']}); "
+              "handing over", file=sys.stderr)
+        return hand_over()
+    spent = autoiterate.count(d)
+    if spent >= cfg.max_auto_iters:
+        print(f"flow: {d.name} — auto-iterate budget spent ({spent}/{cfg.max_auto_iters}); "
+              f"handing the findings to the human", file=sys.stderr)
+        return hand_over()
+    try:
+        finding_triage.write_live_decision(d, items, record)
+    except autoiterate.DeferredLedgerUnreadable as exc:
+        print(f"flow: {d.name} — not auto-iterating: {exc}", file=sys.stderr)
+        return hand_over()
+    print(f"flow: {d.name} — auto-iterate {spent + 1}/{cfg.max_auto_iters} (finding triage): "
+          f"rebuilding — {routing['reason']}", file=sys.stderr)
     return _apply_decision(cfg, d, by="auto-iterate", today=today,
                            apply_now=apply_now) == "iterate-do"
 

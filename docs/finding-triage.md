@@ -6,8 +6,14 @@ document to the model **as its rubric**, word for word: change the definitions h
 classifier follows. The routing table at the end is implemented in code, not by the model.
 
 Prototype in this instance (getwyrd/wyrd-pdca), upstream need: eduralph/pdca-harness#1151.
-Phase 1 runs in **shadow mode**: the triage is shown in SUMMARY §5 and changes nothing — the
-auto-iterate decision and §6 are exactly as before.
+`[finding_triage].route` in pdca.toml picks how far it reaches:
+
+- **shadow** (default): the triage is shown in SUMMARY §5 and changes nothing — the
+  auto-iterate decision and §6 are exactly as before.
+- **live**: `pdca flow`'s auto-iterate follows the routing below instead of today's rule.
+  It reads the triage Check stored; if that is missing, failed or stale, today's rule
+  decides that round. The size backstop and `max_auto_iters` still stop the loop, and the
+  engine still never accepts.
 
 ## Types
 
@@ -64,3 +70,11 @@ A DESIGN P2/P3 choice the patch already makes, defensibly, is not an open findin
 choice the patch has not made (or made indefensibly) is listed, so it always means a rebuild.
 
 `[driver].max_auto_iters` stays as a backstop on rebuilds, not as their trigger.
+
+Whenever the live route hands over instead of rebuilding (a stop, a rebuild the spent cap
+turned into a stop, the size backstop, an unreadable ledger), every DESIGN P0/P1 and HUMAN
+finding the triage raised is added to §6 as an open row, `<summary> at <path:line>
+(finding triage: <type> <priority>)`, unless the row is already there. The shared accept
+guard does the same before it reads §6, so an accept recorded in the bundle and `pdca
+signoff --accept` are held too. C6 then refuses an accept until the human has ticked each
+one, so a finding only the triage raised cannot be accepted past unseen (#349).
