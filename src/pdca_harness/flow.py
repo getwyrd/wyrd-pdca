@@ -414,7 +414,21 @@ def _maybe_auto_iterate(
     # SUMMARY still carries the triage in §5 (needed when settled rows deferred it). Only
     # that block is swapped: re-assembling would reset §6 boxes the human may have ticked.
     # Refreshed even on a cache hit; a no-op when SUMMARY already carries this block.
-    _shadow_triage(cfg, d, spent=spent)
+    if finding_triage.enabled(cfg):
+        decision_file = d / leaves.SIGNOFF_DECISION
+        written = decision_file.read_bytes()
+        _shadow_triage(cfg, d, spent=spent)
+        # The triage may have waited on the network. If a human signed off meanwhile (the
+        # bundle left AWAITING_SIGNOFF) or the decision file is no longer the one written
+        # above, theirs stands: never apply this one over it.
+        try:
+            unchanged = decision_file.read_bytes() == written
+        except OSError:
+            unchanged = False
+        if not unchanged or state.state(d) != state.AWAITING_SIGNOFF:
+            print(f"flow: {d.name} — not applying auto-iterate: the bundle changed while "
+                  "the finding triage ran", file=sys.stderr)
+            return False
     return _apply_decision(cfg, d, by="auto-iterate", today=today,
                            apply_now=apply_now) == "iterate-do"
 

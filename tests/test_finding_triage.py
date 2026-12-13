@@ -337,7 +337,8 @@ class Run(_Bundle):
                 mock.patch.object(flow.autoiterate, "count", return_value=0), \
                 mock.patch.object(flow.autoiterate, "deferrable", return_value=[]), \
                 mock.patch.object(flow.autoiterate, "write_decision",
-                                  side_effect=lambda *a: order.append("decision")), \
+                                  side_effect=lambda d, i: (order.append("decision"),
+                                  (d / "signoff-decision").write_text("iterate-do\n"))), \
                 mock.patch.object(ft, "run",
                                   side_effect=lambda *a, **k: order.append(("triage", k)) or False), \
                 mock.patch.object(ft, "refresh_summary",
@@ -608,6 +609,29 @@ class Run(_Bundle):
                          "log": "build-notes.md"}]}
         (self.d / "check-gates.json").write_text(json.dumps(rec), encoding="utf-8")
         self.assertEqual(ft._gate_log_tails(self.d), [])
+
+    def test_a_sign_off_during_the_triage_is_never_overwritten(self) -> None:
+        from pdca_harness import flow, leaves
+        self.cfg.auto_iterate = True
+        self.cfg.finding_triage_mode = "stub"
+        states = iter([flow.state.AWAITING_SIGNOFF, flow.state.COMPLETE])
+
+        def decide(d, items):
+            (d / leaves.SIGNOFF_DECISION).write_text("iterate-do\nauto\n", encoding="utf-8")
+
+        with mock.patch.object(flow.state, "state", side_effect=lambda d: next(states)), \
+                mock.patch.object(flow.leaves, "signoff_decision", return_value=""), \
+                mock.patch.object(flow.assemble, "collect_needs_human", return_value=[]), \
+                mock.patch.object(flow.autoiterate, "eligible", return_value=True), \
+                mock.patch.object(flow.autoiterate, "count", return_value=0), \
+                mock.patch.object(flow.autoiterate, "deferrable", return_value=[]), \
+                mock.patch.object(flow.autoiterate, "write_decision", side_effect=decide), \
+                mock.patch.object(flow, "_shadow_triage"), \
+                mock.patch.object(flow, "_apply_decision") as apply, \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(flow._maybe_auto_iterate(self.cfg, self.d, by="t", today="d",
+                                                      apply_now=False))
+        apply.assert_not_called()
 
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)
