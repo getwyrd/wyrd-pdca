@@ -263,13 +263,15 @@ def _documents(d: Path, cfg: Config) -> str:
 
 
 def _refuse_outside_links(d: Path) -> None:
-    """Raise if any file in the bundle (or gate-logs/) resolves outside it. Everything the
-    model reads is sent to the API, including text other code extracts from these files
-    (``collect_needs_human``), so the whole round goes unavailable rather than leak."""
-    root = d.resolve()
-    for p in [*d.iterdir(), *((d / "gate-logs").iterdir() if (d / "gate-logs").is_dir() else [])]:
-        if p.is_symlink() and not p.resolve().is_relative_to(root):
-            raise RuntimeError(f"{p.name} links outside the bundle; nothing sent to the API")
+    """Raise if the bundle (or gate-logs/) holds any symlink. The driver writes none, and a
+    link can carry a file the API may not receive (one from elsewhere, or a gate log while
+    ``gate_logs`` is off) under an allowed name. Everything the model reads is sent,
+    including text other code extracts (``collect_needs_human``), so the whole round goes
+    unavailable rather than leak."""
+    logs = d / "gate-logs"
+    for p in [d / "gate-logs", *d.iterdir(), *(logs.iterdir() if logs.is_dir() else [])]:
+        if p.is_symlink():
+            raise RuntimeError(f"{p.name} is a symlink; nothing sent to the API")
 
 
 def _inside(d: Path, rel: str) -> Path | None:

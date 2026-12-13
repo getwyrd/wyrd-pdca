@@ -377,7 +377,7 @@ class Run(_Bundle):
                 contextlib.redirect_stderr(io.StringIO()):
             ft.run(self.d, self.cfg)
         ask.assert_not_called()
-        self.assertIn("links outside the bundle", (self.d / ft.MD).read_text(encoding="utf-8"))
+        self.assertIn("is a symlink", (self.d / ft.MD).read_text(encoding="utf-8"))
 
     def test_a_close_round_without_a_patch_ignores_an_old_batch_report(self) -> None:
         (self.d / "review-batch.md").write_text("- old blocker\n", encoding="utf-8")
@@ -549,6 +549,18 @@ class Run(_Bundle):
             (self.d / "check-review.md").write_text("settled evidence\n", encoding="utf-8")
             ft.run(self.d, self.cfg)                    # Pass B: new evidence, same attempt
         self.assertEqual(ask.call_count, 1)
+
+    def test_a_link_to_a_gate_log_is_never_sent(self) -> None:
+        self.cfg.finding_triage_mode = "api"
+        logs = self.d / "gate-logs"
+        logs.mkdir(exist_ok=True)
+        (logs / "x.log").write_text("SECRET OUTPUT\n", encoding="utf-8")
+        (self.d / "check-review.md").unlink(missing_ok=True)
+        (self.d / "check-review.md").symlink_to(logs / "x.log")
+        with mock.patch.object(ft, "_ask_model") as ask, \
+                contextlib.redirect_stderr(io.StringIO()):
+            ft.run(self.d, self.cfg)
+        ask.assert_not_called()
 
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)
