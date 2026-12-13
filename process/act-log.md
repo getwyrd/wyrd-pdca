@@ -3125,3 +3125,95 @@ the follow-ups to the wyrd tracker; the diff-coverage config was reviewed and le
 - **Known gap:** the record has no token or cost field per attempt and does not store the
   planner's model, so cost is judged by attempt and round counts only. Worth raising upstream if
   the comparison above turns out to need it.
+
+# Act review — 2026-12-10 — cycles considered: 668, 669, 670, 1192, 1193, 1194 (decided by Eduard Ralph in session)
+
+> These are the 6 frozen cycles signed off on 2026-12-10, all from the S3 multipart series
+> (#508.4). 669 closed as a split into 1192, 1193 and 1194. The index holds 203; the other 197
+> were reviewed before. No disposition is re-decided. None of these ran after the 2026-12-12
+> escalation change, so its effect checks have no data yet.
+
+## What the records exposed
+
+**The gating review blocked on gaps the brief had already deferred, and diff coverage again
+failed to measure stacked bundles, this time sending a reviewer the wrong advice. Both get a
+change. Size estimates were about 2× low on every bundle; that goes to the existing size work.
+Three sign-off follow-ups had not been filed.**
+
+- **Deferred gaps block T4 when the code carries no marker (668, 1192).** 668's T4 batch
+  review had 5 blocking findings in two classes, both out of scope by the brief: no body-read
+  deadline (×3, later #1191) and no seeded Tier-0 DST coverage for `crates/server`, which is
+  not built under madsim (×2). The patch had no `// deferred:` marker. 1192 round 1 went red
+  on the same deadline, and the reviewer's fix was to add `// deferred: #1191`. The rubric
+  already treats a marker as settled (wyrd `AGENTS.md:215`), but no brief asked for one. 8
+  bundles in the record have a T4 finding citing Tier-0 DST.
+- **Diff coverage still uses `origin/main` for stacked bundles (670, 1193, 1194).** These
+  recorded "patch.diff does not apply on origin/main", including 1194, the biggest patch (180
+  KB of logic). New cost since 2026-12-08: in 1192 round 1 a reviewer read that log line as
+  "the bundle is stale, rebase", and it went into the auto-iterate rationale for the builder.
+- **Size estimates about 2× low, 5 of 5.** 1192 ~13 KB → 53 KB, 1193 ~45 → 172 KB, 1194 ~115 →
+  312 KB, 670 ~65 → 278 KB, 668 ~128 → 259 KB. The 669 split guided its children at 35–45 and
+  90–110 KB of logic; they came out at 80 and 180 KB, so the child 1194 went over every size
+  threshold again (logic, files, and the C5-mutants 7200 s timeout).
+- **Already owned or by design, nothing new:**
+  - False "settled round INTERRUPTED" in all 5 patch bundles: eduralph/pdca-harness#1120 (open,
+    milestone 0.61.1); the local prototype still has the bug (open Act item below).
+  - Prior-art check on the reviewer's one-commit copy (670, 1192, and every 1192 auto-iterate
+    rationale leads with it): eduralph/pdca-harness#575 and #913.
+  - C5-mutants over budget or timed out (668, 669, 1194): follows slice size; getwyrd/wyrd-pdca#303
+    and #366.
+  - Fitness-to-purpose is always the human's call (all five patch bundles).
+- **Watched, not acted on:** one human decision needed 6 rows in 1193's `review-rejected.md`
+  and several in 1194's, because a rejection must match a phrase in the finding and reviewer
+  wording changes between passes (`scripts/review-branch:450`). This is by design, so that a
+  new defect at the same line is not hidden.
+
+## Process deltas
+
+- Gates: **C4-diff-cov gets the driver's base** — `verifies_base = true`, so a stacked bundle
+  is measured on the base it was built on, not `origin/main`. Reverses the 2026-12-08 "no
+  delta" on the new evidence above. (`pdca.toml:1644`; `tests/test_verify_base.py` passes.)
+- Agent skill: **planner asks for a deferral marker** — when Scope defers a gap the rubric
+  would still flag in the touched code, the brief names the owning issue and tells Do to put
+  `// deferred: #N` at each such site. Applied to this repo's copies, as on 2026-12-12.
+  (`agents/planner.md:211`, `.claude/agents/planner.md:222`, "Deferred gaps carry a marker in
+  the code")
+- Size estimates: no new delta. Evidence added to getwyrd/wyrd-pdca#310
+  (https://github.com/getwyrd/wyrd-pdca/issues/310#issuecomment-7667463024).
+
+## Follow-ups routed
+
+- **getwyrd/wyrd** (sign-off follow-ups; line numbers cite the open PR branches):
+  - #1217 (https://github.com/getwyrd/wyrd/issues/1217), from 668 (PR #1187): leg C checks the
+    one-commit rule only once, and the in-doubt log line is untested.
+  - #1218 (https://github.com/getwyrd/wyrd/issues/1218), from 1192 (PR #1195): the decoder
+    answers every source error as `IncompleteBody`, so a typed error loses its own code; torn
+    `-TRAILER` bodies are untested.
+  - #1219 (https://github.com/getwyrd/wyrd/issues/1219), from 1194 (PR #1197): ListParts'
+    torn-summary and foreign-clock guards have no test.
+  - Already filed before this review: #1191 (body deadline), #1209 (bytes after the final
+    aws-chunked frame), #1211 (seeded DST for multipart cancellation), #1189 (drain record,
+    from 669).
+- **Design issue, for Eduard Ralph to schedule outside the cycle:** build `crates/server` and
+  `crates/gateway-s3` under madsim. Until then the rubric's Tier-0 DST rule (wyrd
+  `AGENTS.md:205`) cannot be met for new concurrent paths in these crates, and #1211 cannot be
+  done. It needs a decision on how the adapter's tokio/axum pieces run in the simulator, not
+  just code.
+- **Open Act item. Owner: Eduard Ralph. Next step:** do not mark #1187, #1195, #1196, #1197
+  or #1216 ready before #625 lands (668's §10 merge hold), and edit #668's tracker body to the
+  post-split scope before its PR closes it. Revisit at the next review.
+- **Open Act item (carried from 2026-12-08):** the local settle prototype
+  (`src/pdca_harness/settle.py:197-198`) still has the #1120 bug. Unchanged.
+
+## Effect checks from the 2026-12-08 review
+
+- **#1120:** not fixed; the false item appeared in all 5 patch bundles.
+- **#1180–#1184:** all open; the 0.1 Alpha release gate has not been reached.
+
+## How effectiveness will be judged
+
+- **Diff coverage:** the next stacked bundle records a measured C4-diff-cov row, not "does not
+  apply on origin/main".
+- **Deferral marker:** over the next ten briefs that defer a rubric-flagged gap, the T4 batch
+  review does not block on that gap, and no `review-rejected.md` row is written for it.
+- **#1217–#1219:** each is closed or scheduled before the 0.1 Alpha release gate.
