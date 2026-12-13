@@ -383,11 +383,17 @@ def _items_from_artifact(text: str, *, allow_standing: bool = False,
             for it in items]
 
 
-def collect_needs_human(d: Path, cfg: Config) -> list[NeedsHumanItem]:
+def collect_needs_human(d: Path, cfg: Config, *,
+                        settling: bool = False) -> list[NeedsHumanItem]:
     """Every §6 item for this bundle, tagged IMPL / HUMAN, in the order §6 renders them.
 
     Single source for both the rendered §6 and the auto-iterate decision (issue #264), so
     the classifier can never disagree with what the C6 accept-guard sees.
+
+    ``settling``: the caller is :func:`settle.settle` assembling the SUMMARY that finishes
+    its own round, so its marker (``settle.MARKER``) is not a sign of an interruption and
+    raises no INTERRUPTED item (eduralph/pdca-harness#1120). Every other caller leaves it
+    False and sees the marker.
     """
     gates_json = json.loads((d / "check-gates.json").read_text(encoding="utf-8"))
     review_path = d / "check-review.md"
@@ -417,9 +423,11 @@ def collect_needs_human(d: Path, cfg: Config) -> list[NeedsHumanItem]:
     # for it — the C6 guard must refuse accept. `no_verdict`: the next Check runs it, so
     # auto-iterate never parks it in the deferral ledger.
     items += [NeedsHumanItem(t, HUMAN, no_verdict=True) for t in _pending_items(gates_json)]
-    if (d / settle.MARKER).is_file():
+    if not settling and (d / settle.MARKER).is_file():
         # Pass B ran its rows but was interrupted before the re-review and assembly
         # finished: the reviewer may not have seen the settled evidence. Refuse accept.
+        # Not while Pass B itself assembles (`settling`): the marker is its own, removed
+        # right after this assembly, and the item would outlive it in §6 (#1120).
         items.append(NeedsHumanItem(
             "settled round INTERRUPTED before its re-review and SUMMARY finished — "
             "`pdca run <id>` completes it", HUMAN, no_verdict=True))
@@ -484,7 +492,7 @@ def _plan_advisory_benefit(d: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def assemble_summary(d: Path, cfg: Config) -> None:
+def assemble_summary(d: Path, cfg: Config, *, settling: bool = False) -> None:
     fields = brief.parse_fields(d / "brief.md")
     gates = json.loads((d / "check-gates.json").read_text(encoding="utf-8"))
     review_path = d / "check-review.md"
@@ -508,7 +516,7 @@ def assemble_summary(d: Path, cfg: Config) -> None:
     # declared dependency with no registered doctor row (#263) — all become `- [ ]` items
     # the C6 guard makes the human clear before accept. `collect_needs_human` is the single
     # source (it also tags each item IMPL/HUMAN for the auto-iterate decision, #264).
-    needs_human = [it.text for it in collect_needs_human(d, cfg)]
+    needs_human = [it.text for it in collect_needs_human(d, cfg, settling=settling)]
     # …plus every HUMAN finding an auto-iterate round deferred (#409), which lives only in
     # the ledger once its round's SUMMARY is archived.
     needs_human += _deferred_needs_human(d, needs_human)

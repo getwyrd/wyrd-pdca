@@ -188,6 +188,29 @@ class Settle(_Base):
     def test_non_green_settled_row_re_runs_the_reviewer(self) -> None:
         self._run("false").assert_called_once()
 
+    def test_a_finished_round_leaves_no_interrupted_item_in_section_6(self) -> None:
+        """eduralph/pdca-harness#1120: the real assembly, not a mock. Pass B used to
+        assemble while its own marker still existed, so every finished round wrote the
+        INTERRUPTED item into §6 and the C6 guard refused accept."""
+        cfg = _cfg(self.tmp, [_row("slow", "true", rounds="settled")])
+        cfg.defer_settled_rows = True
+        d = self._bundle(cfg)
+        with contextlib.redirect_stderr(io.StringIO()):
+            gates.run_gates(d, cfg)
+        (d / "check-review.md").write_text("# Review\n\nNo NEEDS-HUMAN items.\n",
+                                           encoding="utf-8")
+        with mock.patch("pdca_harness.leaves.run_review"), \
+             mock.patch("pdca_harness.driver._size_backstop"), \
+             contextlib.redirect_stderr(io.StringIO()), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(settle.settle(d, cfg))
+        self.assertFalse((d / settle.MARKER).exists())
+        summary = (d / "SUMMARY.md").read_text(encoding="utf-8")
+        self.assertNotIn("INTERRUPTED", summary)
+        self.assertNotIn("deferred to the settled round", summary)
+        self.assertFalse([it for it in assemble.collect_needs_human(d, cfg)
+                          if "INTERRUPTED" in it.text])
+
 
 class Resume(_Base):
     """An interruption between Pass B's gates and its re-review/assembly (PR #308 review)."""

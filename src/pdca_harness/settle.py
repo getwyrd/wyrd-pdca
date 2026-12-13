@@ -182,6 +182,11 @@ def settle(d: Path, cfg: Config) -> bool:
         # The marker stays: final assembly has not happened, so a later run must still
         # be able to settle (and a new attempt's marker is never this round's to remove).
         return True
-    assemble.assemble_summary(d, cfg)
+    # `settling`: this assembly is the one that finishes the round, so the marker still on
+    # disk is ours, not an interruption — without it every finished round wrote the
+    # INTERRUPTED item into §6 (eduralph/pdca-harness#1120). The marker goes only after the
+    # SUMMARY is written, so a crash during assembly still resumes; one between the two
+    # leaves a finished SUMMARY and a stale marker, which the next `pdca run` clears.
+    assemble.assemble_summary(d, cfg, settling=True)
     marker.unlink(missing_ok=True)
     return True
