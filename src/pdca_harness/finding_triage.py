@@ -83,7 +83,8 @@ reviewers), once each, and give each a type and a priority exactly as the rubric
 defines them. Do not decide what the round does next: fixed code routes it from your list. \
 The reviewer's "Validation — fitness-to-purpose" NEEDS-HUMAN row is a standing reminder that \
 the human validates every round; it is not a finding, so leave it out unless it states a \
-concrete objection, which is then a finding like any other.
+concrete objection, which is then a finding like any other. A gate row whose result is \
+"pending" is a settled check the engine runs later in this round: not a finding.
 
 For each finding: summary and why in one sentence each; path_line where the documents give \
 one; source = the gate or reviewer it came from. For DESIGN P2/P3, put in decision the choice \
@@ -191,6 +192,9 @@ def _input_key(d: Path, cfg: Config, request: tuple[str, str]) -> str:
     return h.hexdigest()
 
 
+#: Part of the §6 item ``assemble._pending_items`` adds for a settled row not yet run.
+_PENDING_ROW_ITEM = "NEVER RAN — deferred to the settled round"
+
 #: Start of the §6 item ``assemble.collect_needs_human`` adds while ``settle.MARKER`` exists.
 _SETTLE_MARKER_ITEM = "settled round INTERRUPTED"
 
@@ -207,8 +211,10 @@ def _open_items(d: Path, cfg: Config) -> str:
     # removes it; here it would read as an interrupted round, which it is not. (A genuinely
     # interrupted round is resumed through settle() before any triage runs.)
     # STANDING rows (the reviewer's mandatory Validation reminder) are not findings.
+    # Pending settled rows (Pass A) are not findings either: the engine runs them in Pass B.
     lines = [f"- [{i.kind}] {i.text}" for i in items
-             if not i.text.startswith(_SETTLE_MARKER_ITEM) and i.kind != assemble.STANDING]
+             if not i.text.startswith(_SETTLE_MARKER_ITEM) and i.kind != assemble.STANDING
+             and _PENDING_ROW_ITEM not in i.text]
     # …plus the HUMAN findings an earlier auto-iterate round deferred (#409): assembly adds
     # them to §6 from the ledger, and a clean rebuild may not raise them again.
     try:

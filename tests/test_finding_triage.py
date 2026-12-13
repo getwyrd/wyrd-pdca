@@ -491,6 +491,16 @@ class Run(_Bundle):
         self.assertIn("stale", block)
         self.assertNotIn("stub triage", block)
 
+    def test_pending_settled_rows_are_not_sent_as_findings(self) -> None:
+        rows = [mock.Mock(kind=assemble.HUMAN, text="C5 mutants NEVER RAN — deferred to the "
+                          "settled round, which did not run on this patch; `pdca run <id>` runs it"),
+                mock.Mock(kind=assemble.HUMAN, text="a real scope call")]
+        with mock.patch.object(assemble, "collect_needs_human", return_value=rows), \
+                mock.patch.object(assemble, "_deferred_needs_human", return_value=[]):
+            items = ft._open_items(self.d, self.cfg)
+        self.assertIn("a real scope call", items)
+        self.assertNotIn("C5 mutants", items)
+
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)
         self.assertIn(ft.MD, state.DOWNSTREAM_OF_BRIEF)
