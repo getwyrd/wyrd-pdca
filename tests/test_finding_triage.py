@@ -747,6 +747,28 @@ class Live(_Bundle):
             self.assertEqual(signoff.open_needs_human(summary), open_rows)
             self.cfg.finding_triage_route = "shadow"
 
+    def test_every_accept_path_refuses_while_a_triage_blocker_is_open(self) -> None:
+        # An accept already recorded never reaches _triage_iterate, and `pdca signoff
+        # --accept` never routes at all: the shared C6 read must add the blockers itself.
+        from pdca_harness import flow
+        summary = self.d / "SUMMARY.md"
+        summary.write_text("## 6. NEEDS-HUMAN\n- (none — nothing open)\n", encoding="utf-8")
+        self._triage([_f("HUMAN", "P1", summary="accept the risk?")])
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(flow.accept_blockers(self.d, self.cfg), [])   # shadow: advisory
+            self.cfg.finding_triage_route = "live"
+            blockers = flow.accept_blockers(self.d, self.cfg)
+            self.assertTrue(any("accept the risk?" in b for b in blockers), blockers)
+            summary.write_text(summary.read_text(encoding="utf-8").replace("- [ ]", "- [x]"),
+                               encoding="utf-8")
+            self.assertEqual(flow.accept_blockers(self.d, self.cfg), [])   # the tick clears it
+
+    def test_findings_worded_alike_at_two_places_are_two_rows(self) -> None:
+        a, b = _f("HUMAN", "P1", summary="same words"), _f("HUMAN", "P1", summary="same words")
+        a["path_line"], b["path_line"] = "x.py:1", "y.py:9"
+        self.assertNotEqual(ft.for_human_row(a), ft.for_human_row(b))
+        self.assertIn("y.py:9", ft.for_human_row(b))
+
     def test_the_budget_and_the_size_backstop_still_stop_the_loop(self) -> None:
         from pdca_harness import autoiterate, size_signal
         self._triage([_f("IMPL", "P1")])

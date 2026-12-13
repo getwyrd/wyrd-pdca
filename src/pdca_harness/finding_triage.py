@@ -626,8 +626,11 @@ def live_rationale(t: dict, *, attempt: int) -> str:
 
 
 def for_human_row(f: dict) -> str:
-    """The §6 / ledger text of a finding the triage leaves to the human."""
-    return f"{_plain(f['summary'])} (finding triage: {f['type']} {f['priority']})"
+    """The §6 / ledger text of a finding the triage leaves to the human. The location is
+    part of it, so two findings worded alike at different places are two rows, each ticked
+    on its own: §6 and the ledger both deduplicate on the text."""
+    where = f" at {_plain(f['path_line'], 120)}" if f.get("path_line") else ""
+    return f"{_plain(f['summary'])}{where} (finding triage: {f['type']} {f['priority']})"
 
 
 def hand_over(d: Path, t: dict) -> int:

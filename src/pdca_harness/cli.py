@@ -1544,7 +1544,7 @@ def _signoff(cfg: Config, args: argparse.Namespace) -> int:
         action = "accept"
         # The C6 read every accept path shares — it also puts an unreadable deferred-findings
         # ledger into §6 first (#409), which a check of this path's own would skip.
-        open_items = flow.accept_blockers(d)
+        open_items = flow.accept_blockers(d, cfg)
         if open_items:
             print("cannot accept — §6 NEEDS-HUMAN still open (C6):", file=sys.stderr)
             for it in open_items:

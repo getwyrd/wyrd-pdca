@@ -73,7 +73,8 @@ choice the patch has not made (or made indefensibly) is listed, so it always mea
 
 Whenever the live route hands over instead of rebuilding (a stop, a rebuild the spent cap
 turned into a stop, the size backstop, an unreadable ledger), every DESIGN P0/P1 and HUMAN
-finding the triage raised is added to §6 as an open row, `<summary> (finding triage: <type>
-<priority>)`, unless the row is already there. C6 then refuses an accept until the human
-has ticked each one, so a finding only the triage raised cannot be accepted past unseen
-(#349).
+finding the triage raised is added to §6 as an open row, `<summary> at <path:line>
+(finding triage: <type> <priority>)`, unless the row is already there. The shared accept
+guard does the same before it reads §6, so an accept recorded in the bundle and `pdca
+signoff --accept` are held too. C6 then refuses an accept until the human has ticked each
+one, so a finding only the triage raised cannot be accepted past unseen (#349).

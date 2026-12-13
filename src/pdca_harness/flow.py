@@ -174,7 +174,7 @@ def _apply_decision(
     problem = signoff.unrecordable(d / "SUMMARY.md")
     if problem:
         return _repair_unsignable(d, action=action, today=today, why=problem)
-    if action == "accept" and accept_blockers(d):
+    if action == "accept" and accept_blockers(d, cfg):
         print(f"flow: {d.name} — cannot accept, §6 NEEDS-HUMAN still open (C6)", file=sys.stderr)
         return "blocked"
     # The iterate rationale ("why rejected / what to change") rides §9 → the driver
@@ -212,7 +212,7 @@ def _apply_decision(
     return action
 
 
-def accept_blockers(d: Path) -> list[str]:
+def accept_blockers(d: Path, cfg: Config | None = None) -> list[str]:
     """The open §6 rows that refuse an accept (C6) — read the same way on every accept path.
 
     There are two, and both take their C6 check from here: :func:`_apply_decision` (every
@@ -230,11 +230,20 @@ def accept_blockers(d: Path) -> list[str]:
     The row is written to, and C6 read from, the same §6: the one ``assemble`` wrote, never a
     ``## 6. NEEDS-HUMAN`` block a leaf quoted into §5 (``signoff._needs_human_section``).
     Read from the quote, a block of ticked rows passed an accept over open rows below it.
+
+    With the finding triage live (``cfg`` given), the blockers of this round's triage record
+    are put into §6 too (``finding_triage.hand_over``), so neither an accept already recorded
+    in the bundle, which never reaches ``_triage_iterate``, nor ``pdca signoff --accept``
+    passes a DESIGN P0/P1 or HUMAN finding only the triage raised (wyrd-pdca#349).
     """
     problem = autoiterate.ledger_problem(d)
     if problem and signoff.ensure_needs_human_item(d / "SUMMARY.md",
                                                   autoiterate.UNREADABLE_LEDGER_ITEM):
         print(f"{d.name} — {problem}; added it to §6 NEEDS-HUMAN", file=sys.stderr)
+    record = finding_triage.live_record(d, cfg) if cfg is not None else None
+    if record is not None and (added := finding_triage.hand_over(d, record)):
+        print(f"{d.name} — finding triage: added {added} finding(s) for the human to §6 "
+              "NEEDS-HUMAN", file=sys.stderr)
     return signoff.open_needs_human(d / "SUMMARY.md")
 
 
