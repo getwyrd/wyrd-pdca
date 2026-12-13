@@ -1,0 +1,5 @@
+- NEEDS-HUMAN [impl] — `docs/design/proposals/draft/0016-multipart-commit-protocol.md:1445`: The added GC citations still point to unrelated code on the supplied target. `gc.rs:1084-1087` documents `commit_sweep` error handling; the cited retention arm is at `crates/custodian/src/gc.rs:1044`. Likewise, the retirement-token arm cited at proposal line 1435 is at `crates/custodian/src/gc.rs:1037`, the late-publication rationale cited at line 1439 is at `crates/custodian/src/gc.rs:983`, and the grace check cited at line 1673 is at `crates/custodian/src/gc.rs:767`. The sweep overview at proposal lines 1429–1430 also misses the described rules and arms. Correct these references throughout the changed prose and tables so readers can verify the mechanism this documentation correction depends on.
+
+No additional correctness or actionable reuse/efficiency findings. The new regression test reuses the existing rig, checks retained mark bytes before publication, and verifies reclamation and committed-fragment preservation; the frozen C4-ci log records it passing.
+
+<!-- pdca:leaf-complete -->
