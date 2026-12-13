@@ -267,8 +267,10 @@ class OnlyWhenAcceptable(unittest.TestCase):
         import tempfile
         self.d = Path(tempfile.mkdtemp()) / "issue_9"
         self.d.mkdir()
+        # As gates records it: the row carries its gating flag (C5-mutants is advisory).
         (self.d / "check-gates.json").write_text(json.dumps({"rows": [
-            {"rule_id": "C5-mutants", "result": settle.PENDING}]}), encoding="utf-8")
+            {"rule_id": "C5-mutants", "result": settle.PENDING, "gating": False}]}),
+            encoding="utf-8")
 
     def tearDown(self) -> None:
         import shutil
@@ -289,6 +291,17 @@ class OnlyWhenAcceptable(unittest.TestCase):
 
     def test_a_round_ready_for_acceptance_runs_them(self) -> None:
         self.assertEqual(self._decide([]), 1)
+
+    def test_a_pending_gating_row_always_runs(self) -> None:
+        # wyrd-pdca#363: the shortcut is for advisory rows only. A gating row left pending
+        # could reach COMPLETE unrun once its §6 notice is ticked, breaking the invariant
+        # that no bundle reaches the human without every gating row having run.
+        (self.d / "check-gates.json").write_text(json.dumps({"rows": [
+            {"rule_id": "C5-mutants", "result": settle.PENDING, "gating": False},
+            {"rule_id": "T9-slow", "result": settle.PENDING, "gating": True}]}),
+            encoding="utf-8")
+        self.assertEqual(self._decide(["T4 batch-review FAILED"]), 1)
+        self.assertEqual(settle.pending_gating_ids(self.d), frozenset({"T9-slow"}))
 
     def test_an_interrupted_settlement_always_resumes(self) -> None:
         (self.d / settle.MARKER).write_text('{"ids": ["C5-mutants"]}\n', encoding="utf-8")

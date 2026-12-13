@@ -322,10 +322,13 @@ def _auto_iterate_or_settle(
         return True
     if state.state(d) != state.AWAITING_SIGNOFF:
         return False
-    if settle.pending_ids(d) and not (d / settle.MARKER).is_file():
+    if (settle.pending_ids(d) and not (d / settle.MARKER).is_file()
+            and not settle.pending_gating_ids(d)):
         # Run the settled rows only on a round that could be accepted as it stands. One that
         # still has IMPL work is going back to Do whatever they say, so they stay pending
-        # (§6 lists them; C6 refuses accept) — `pdca run <id>` runs them on demand.
+        # (§6 lists them; C6 refuses accept) — `pdca run <id>` runs them on demand. Advisory
+        # rows only: a pending gating row always runs, or the bundle could reach COMPLETE
+        # with that gate never run on its patch once the §6 notice is ticked (#363).
         impl = settle.open_impl(d, cfg)
         if impl:
             print(f"flow: {d.name} — settled row(s) left pending: the round is not ready for "

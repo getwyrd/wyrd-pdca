@@ -10,7 +10,8 @@ rebuilds without a human), Check then runs in two passes:
   ready for acceptance: §6 holds no implementation-level (IMPL) finding (:func:`open_impl`).
   A hand-over that still has IMPL work (the size backstop or the budget stopped the loop)
   cannot be accepted as it stands, so the rows stay pending: the human iterates, or runs
-  them with ``pdca run <id>``. Otherwise the pending rows run on the same reconstructed tree and are spliced into ``check-gates.json``. If any of
+  them with ``pdca run <id>``. That holds for advisory rows only: while a gating row is
+  pending, Pass B always runs (:func:`pending_gating_ids`, wyrd-pdca#363). Otherwise the pending rows run on the same reconstructed tree and are spliced into ``check-gates.json``. If any of
   them is not a pass, the reviewer leaf runs again so it can read the new evidence. SUMMARY
   is re-assembled and auto-iterate decides once more. A gating settled row that failed is
   an IMPL item (``assemble._failed_gating_items``), so it rebuilds as it always did.
@@ -73,6 +74,18 @@ def pending_ids(d: Path) -> frozenset[str]:
         return frozenset()
     return frozenset(r.get("rule_id", "") for r in rec.get("rows", [])
                      if r.get("result") == PENDING)
+
+
+def pending_gating_ids(d: Path) -> frozenset[str]:
+    """Rule ids of the bundle's GATING rows still :data:`PENDING` (each row records its
+    ``gating`` flag; a row without one is gating, as in ``gates``). Pass B may never be
+    skipped while one is pending: that is the invariant above (wyrd-pdca#363)."""
+    try:
+        rec = json.loads((d / "check-gates.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return frozenset()
+    return frozenset(r.get("rule_id", "") for r in rec.get("rows", [])
+                     if r.get("result") == PENDING and r.get("gating", True))
 
 
 def _marked_ids(d: Path) -> frozenset[str] | None:
