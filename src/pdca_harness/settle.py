@@ -107,7 +107,7 @@ def settle(d: Path, cfg: Config) -> bool:
 
     Returns True iff anything ran. Callers re-read the bundle afterwards (state, §6): the
     SUMMARY on disk is the one assembled from the settled record."""
-    from . import assemble, driver, gates, leaves  # lazy: driver imports this module
+    from . import assemble, driver, finding_triage, gates, leaves  # lazy: driver imports this
 
     ids = pending_ids(d)
     marker = d / MARKER
@@ -142,6 +142,18 @@ def settle(d: Path, cfg: Config) -> bool:
                     "re-running the reviewer on the new evidence…")
         leaves.run_review(d, cfg)
     driver._size_backstop(d, cfg)
+    # Pass B changed the evidence (settled rows, maybe a re-review): triage it again so the
+    # shadow triage describes the round actually handed over or rebuilt (#331 review).
+    before = finding_triage.fingerprint(d)
+    finding_triage.run(d, cfg)
+    if finding_triage.fingerprint(d) != before:
+        # A sign-off landed while the model was asked (up to 120 s): never re-assemble
+        # over it (the wider Pass B window predates the triage: wyrd-pdca#335).
+        driver._say(f"→ {d.name}: a sign-off was recorded during the triage; "
+                    "SUMMARY left as it is")
+        # The marker stays: final assembly has not happened, so a later run must still
+        # be able to settle (and a new attempt's marker is never this round's to remove).
+        return True
     assemble.assemble_summary(d, cfg)
     marker.unlink(missing_ok=True)
     return True
