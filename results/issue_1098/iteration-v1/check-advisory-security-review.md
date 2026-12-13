@@ -1,0 +1,8 @@
+Assets: chunk data, multipart metadata/admission state, commit atomicity, fencing/GC timing and maintenance audit events. Boundaries: custodian (L4), zonal metadata/coordination (L4/L5), and D-server reclamation.
+
+- No security findings. The new exits preserve epoch advancement, session CAS and atomic retirement obligations (`crates/core/src/multipart/session.rs:573`, `crates/custodian/src/reaper.rs:1472`); clock-source and timestamp guards remain fail-closed (`crates/custodian/src/reaper.rs:982`, `crates/custodian/src/reaper.rs:1122`). These preserve §14.5 Torn write / half-commit, Premature GC and Clock skew mitigations.
+- No missing abuse-case coverage identified for these changes. Crash recovery and both publication/rollback interleavings assert atomicity and preservation of published segments (`crates/dst/tests/custodian.rs:11793`, `crates/dst/tests/custodian.rs:12096`). The deployed grace remains 60 seconds with both strict late-write bounds, and the boundary test checks retention before expiry and reclamation at equality (`crates/custodian/src/gc.rs:334`, `crates/custodian/tests/gc.rs:1840`): §14.5 Premature GC; §14.6–14.7 atomicity and GC tests.
+- No supply-chain widening beyond existing workspace code: both added dependencies are test-only `wyrd-core` references (`crates/metadata-fdb/Cargo.toml:47`, `crates/metadata-tikv/Cargo.toml:40`), with no new external package, build script or CI action (§14.5 Supply-chain compromise).
+
+Reading review only, including frozen C4-ci and C4-verify evidence. No builds or tests were run. No threat-model wording update is needed for these existing mitigation paths.
+<!-- pdca:leaf-complete -->
