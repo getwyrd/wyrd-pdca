@@ -29,6 +29,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 from .config import Config
@@ -447,10 +448,14 @@ def _atomic_write(p: Path, text: str) -> None:
     """Write a fresh temp file and rename it over ``p``. The rename replaces the directory
     entry, so a ``p`` that is a symlink is replaced, never written through; and a failed
     write leaves the old file whole."""
-    tmp = p.with_name(p.name + ".triage-tmp")
-    tmp.unlink(missing_ok=True)
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, p)
+    fd, name = tempfile.mkstemp(dir=p.parent, prefix=f".{p.name}.", suffix=".triage-tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:   # unique: no two writers share it
+            fh.write(text)
+        os.replace(name, p)
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
 
 
 #: Inputs whose triage failed in THIS process: not retried until the next invocation, so an
@@ -465,15 +470,17 @@ def _attempt(d: Path) -> int:
 
 
 def fingerprint(d: Path) -> tuple:
-    """What a human acting on the bundle changes: its state, the recorded decision, the
-    attempt. Equal before and after a triage means nobody signed off meanwhile."""
-    try:
-        decision = (d / "signoff-decision").read_bytes()
-    except OSError:
-        decision = None
+    """What a human acting on the bundle changes: its state, the recorded decision,
+    SUMMARY (a ticked §6 box, §9), the attempt. Equal before and after a triage means
+    nobody touched the bundle meanwhile."""
+    def read(name: str) -> bytes | None:
+        try:
+            return (d / name).read_bytes()
+        except OSError:
+            return None
     from . import state
     try:
-        return (state.state(d), decision, _attempt(d))
+        return (state.state(d), read("signoff-decision"), read("SUMMARY.md"), _attempt(d))
     except Exception:  # noqa: BLE001 — unreadable: never equal to a readable one
         return (object(),)
 

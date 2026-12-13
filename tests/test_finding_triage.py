@@ -575,6 +575,17 @@ class Run(_Bundle):
             driver.advance(self.d, self.cfg)
         asm.assert_not_called()
 
+    def test_a_ticked_box_during_the_call_counts_as_a_change(self) -> None:
+        (self.d / "SUMMARY.md").write_text("## 6. NEEDS-HUMAN\n- [ ] x\n", encoding="utf-8")
+        before = ft.fingerprint(self.d)
+        (self.d / "SUMMARY.md").write_text("## 6. NEEDS-HUMAN\n- [x] x\n", encoding="utf-8")
+        self.assertNotEqual(ft.fingerprint(self.d), before)
+
+    def test_writes_leave_no_temporary_files(self) -> None:
+        self.cfg.finding_triage_mode = "stub"
+        ft.run(self.d, self.cfg)
+        self.assertFalse(list(self.d.glob("*.triage-tmp")))
+
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)
         self.assertIn(ft.MD, state.DOWNSTREAM_OF_BRIEF)
