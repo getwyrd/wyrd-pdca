@@ -508,6 +508,11 @@ def section(d: Path, cfg: Config) -> str:
         return ""  # switched off: an old triage stays out of SUMMARY
     try:
         t = json.loads((d / JSON).read_text(encoding="utf-8"))
+        if (isinstance(t, dict) and not t.get("error")
+                and t.get("input_key") != _input_key(d, cfg, _request(d, cfg))):
+            # Judged other evidence (a refresh that failed to write, e.g. after Pass B):
+            # never show an old recommendation beside the final gate results.
+            t = {"error": "the stored triage does not match this round's evidence (stale)"}
         body = render(_validated(t))
     except Exception:  # noqa: BLE001 — a damaged record shows nothing, never breaks assembly
         return ""

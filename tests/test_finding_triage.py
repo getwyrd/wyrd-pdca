@@ -411,7 +411,7 @@ class Run(_Bundle):
         block = ft.section(self.d, self.cfg)
         self.assertFalse([ln for ln in block.splitlines() if ln.startswith("## ")])
         (self.d / ft.JSON).write_text('{"findings": [{"type": "BOGUS"}]}', encoding="utf-8")
-        self.assertEqual(ft.section(self.d, self.cfg), "")
+        self.assertNotIn("BOGUS", ft.section(self.d, self.cfg))   # stale or empty, never shown
 
     def test_a_truncated_cache_is_a_miss_and_classified_again(self) -> None:
         self.cfg.finding_triage_mode = "api"
@@ -481,6 +481,15 @@ class Run(_Bundle):
         from pdca_harness import driver
         src = Path(driver.__file__).read_text(encoding="utf-8")
         self.assertNotIn("if not settle.pending_ids(d):\n            finding_triage.run", src)
+
+    def test_a_record_for_other_evidence_is_shown_as_stale(self) -> None:
+        self.cfg.finding_triage_mode = "stub"
+        ft.run(self.d, self.cfg)
+        self.assertIn("stub triage", ft.section(self.d, self.cfg))
+        (self.d / "check-review.md").write_text("new evidence\n", encoding="utf-8")
+        block = ft.section(self.d, self.cfg)          # the refresh never happened
+        self.assertIn("stale", block)
+        self.assertNotIn("stub triage", block)
 
     def test_files_are_archived_with_their_attempt(self) -> None:
         self.assertIn(ft.JSON, state.DOWNSTREAM_OF_BRIEF)
