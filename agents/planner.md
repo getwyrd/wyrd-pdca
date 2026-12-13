@@ -208,6 +208,20 @@ reviewer's C5 symptom-guard smell-test, moved to where the error starts. Keep it
 category-gated; a category graduates to an unconditional gate only on evidence
 (`docs/principles.md` §8).
 
+## Deferred gaps carry a marker in the code (Act 2026-12-10)
+
+When Scope puts out of scope a gap that the rubric would still flag in the code this slice
+touches (wyrd `AGENTS.md` § Review rubric — e.g. a missing request-body deadline, or seeded
+Tier-0 DST coverage for a crate not built under madsim), the brief must:
+
+1. name the tracker issue that owns the gap (file it first if none exists), and
+2. tell Do to put `// deferred: #N` at each site the rubric would flag.
+
+The rubric treats a marker as settled (`AGENTS.md`, "Deferrals are settled"). Without it, the
+gating T4 batch review blocks on a gap the brief already deferred, and the human or a
+`review-rejected.md` row has to clear it by hand (668: 5 blocking findings, two deferred
+classes, no marker; 1192 round 1: blocked on the deadline deferred to #1191).
+
 ## If the slice is too big, split it HERE — the whole split happens in this beat
 
 A split produces briefs, and authoring briefs is your beat. Nobody downstream can do it:
