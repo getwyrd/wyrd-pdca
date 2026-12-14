@@ -1,0 +1,7 @@
+- NEEDS-HUMAN [impl] — `crates/server/tests/s3_bucket_create_head.rs:136`: The overlap barrier can publish its read count out of order. One worker can increment to 1 and release the mutex, another increment to 2 and publish 2, then the first publish 1. Its subsequent commit waits for a count that will never increase again, times out, and marks `overlap_forced` false despite both reads having observed absence. Publish while holding the counter's mutex, or make the watch update monotonic, so the concurrency regression test cannot fail because of its own race.
+
+- NEEDS-HUMAN [impl] — `crates/server/tests/s3_bucket_create_head.rs:425` and `crates/server/tests/s3_bucket_create_head.rs:433`: The new response parser accepts incomplete HTTP responses: it stops at the zero chunk without checking the terminal CRLF, skips data-chunk delimiters without validating them, and never checks `Content-Length`. A truncated response containing the expected S3 code, or a prematurely closed successful response, can therefore satisfy the assertions. Share/adapt the stricter parser already in `crates/server/tests/s3_multipart_sessions.rs:700`, preserving its HEAD handling and complete-framing checks.
+
+No additional reuse or efficiency findings. These findings come from source inspection; validation uses the supplied frozen gate evidence, without rerunning builds. ACL/ownership handling is explicitly outside this brief, and request-body deadlines are already deferred to #1191 (`crates/gateway-s3/src/multipart.rs:325`).
+
+<!-- pdca:leaf-complete -->
