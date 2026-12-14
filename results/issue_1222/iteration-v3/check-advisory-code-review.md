@@ -1,0 +1,5 @@
+- NEEDS-HUMAN [impl] — `crates/gateway-s3/src/bucket.rs:509`: **A successful page can issue an unusable continuation token.** The token encodes the entire stored name, while `bucket_name_text` only rejects empty or XML-invalid names (`crates/gateway-s3/src/bucket.rs:523`) and the new scan accepts longer names when the record matches its key (`crates/server/src/lib.rs:873`). A 50,000-byte XML-safe name produces a 66,668-byte token, already beyond the HTTP URI ceiling before query encoding and overhead. If that name ends a truncated page, the client cannot follow its token to the remaining buckets. Use a bounded cursor or explicitly fail the page before returning `200` when its continuation cannot fit; account for percent-encoding and cover the stored-name boundary. This confirms one distinct defect reported twice in the frozen batch-review evidence.
+
+No additional correctness or material reuse, simplification, or efficiency findings. Reviewed the diff against the target source and frozen gate evidence; no tests were rerun and no target files were changed.
+
+<!-- pdca:leaf-complete -->

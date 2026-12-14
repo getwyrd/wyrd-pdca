@@ -1,0 +1,8 @@
+Assets: metadata/namespace (bucket names, creation times, existence); boundaries: Internet → S3 gateway (L1) → metadata store, within ADR-0046's single-owner Alpha scope.
+
+- NEEDS-HUMAN [impl] — Missing authentication abuse-case coverage for the new namespace reads. The new suite signs every request through its helper (`crates/server/tests/s3_bucket_list_location.rs:329`) or credentialed SDK (`crates/server/tests/s3_bucket_list_location.rs:269`); it never asserts that anonymous or invalidly signed ListBuckets/GetBucketLocation requests are refused. Existing unsigned-request tests exercise object paths (`crates/server/tests/s3_http_wire.rs:241`, `crates/gateway-s3/src/tests.rs:650`), leaving a route-specific bypass unguarded. Add cases for both new reads asserting `403`, no bucket document, and no container lookup/scan before authentication succeeds. This pins **§14.5 External-principal impersonation** at the **§14.2 L1 boundary**, as required by **§14.6 Abuse-case tests**. The current dispatcher authenticates first (`crates/gateway-s3/src/dispatch.rs:54`); this is a missing regression test, not an observed authentication bypass.
+
+No implementation-level weakening of an existing defence was found. The patch preserves selector refusals, bounded token decoding, complete-or-error scans, and generic client-facing backend errors. It adds no dependency, unsafe code, TLS change, or destructive storage path. Alpha's whole-store bucket listing follows ADR-0046 decision 4; it does not remove an existing tenant partition.
+
+Reading review only; no builds or tests run. Frozen evidence reports passing CI and all 18 new integration tests passing.
+<!-- pdca:leaf-complete -->

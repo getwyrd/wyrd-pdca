@@ -1,0 +1,8 @@
+Assets and boundaries touched: bucket namespace metadata (names and creation times); Internet → L1 S3 gateway → metadata store (§14.1–§14.2).
+
+- No security findings: no adverse security effect identified in this diff. The new routes remain behind SigV4 authentication (`crates/gateway-s3/src/dispatch.rs:52`, `crates/gateway-s3/src/dispatch.rs:103`). Enumerating the bucket namespace matches ADR-0046 decision 4's single-owner Alpha model; it does not bypass an existing tenant partition (§14.5 External-principal impersonation; §14.5 Cross-tenant read / traversal).
+- The routing defences remain intact: denylisted selectors retain priority, mixed location/multipart selectors are refused, and bulk delete explicitly retains its location guard (`crates/gateway-s3/src/routing.rs:193`, `crates/gateway-s3/src/routing.rs:313`). Regression assertions check refusals and preservation of the object (`crates/server/tests/s3_bucket_list_location.rs:843`). Multipart dispatch still enters its existing restore gate (`crates/gateway-s3/src/dispatch.rs:456`), preserving the §14.5 multipart-restoration mitigation and §14.7 test surface.
+- The new listing uses the existing capped metadata scan and propagates scan/decode/key-mismatch errors (`crates/server/src/lib.rs:869`); refusal tests cover scan failure and inconsistent records (`crates/server/tests/s3_bucket_list_location.rs:683`, `crates/server/tests/s3_bucket_list_location.rs:699`). No scan-bound defence is removed (§14.4 Denial of service).
+
+Reading review only; no builds or tests run. Frozen evidence records all 10 new tests passing. Full CI timed out, and the separate review gate reports XML/pagination correctness defects; this advisory does not override those results.
+<!-- pdca:leaf-complete -->

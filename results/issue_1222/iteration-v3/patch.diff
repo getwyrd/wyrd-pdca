@@ -1,0 +1,2467 @@
+diff --git a/crates/gateway-core/src/lib.rs b/crates/gateway-core/src/lib.rs
+index 4094024..dd693eb 100644
+--- a/crates/gateway-core/src/lib.rs
++++ b/crates/gateway-core/src/lib.rs
+@@ -232,6 +232,17 @@ pub struct ListedObject {
+     pub modified: Option<u64>,
+ }
+ 
++/// One container in [`ContainerGateway::list_containers`]'s answer: its name and its creation
++/// time, as its record holds them (#1222, ADR-0046 decision 4).
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct ListedContainer {
++    /// The container's name.
++    pub name: String,
++    /// When the container was created, in milliseconds since the Unix epoch, as its record
++    /// holds it; the wire layer renders it (S3's `CreationDate`).
++    pub created_millis: u64,
++}
++
+ /// The payload-integrity instruction a gateway hands its object-store for a streaming PUT.
+ ///
+ /// Neutral by design: a protocol that authenticated the body against a known hash (S3's
+@@ -461,7 +472,8 @@ pub enum ContainerCreateAnswer {
+ 
+ /// The **container** side of the gateway seam — ADR-0046 decision 6: [`ObjectGateway`] stays
+ /// object-only and bucket-free, and container operations arrive as this narrow companion
+-/// trait speaking container vocabulary (create, head and list now; delete arrives with #1224).
++/// trait speaking container vocabulary (create, head, list the containers and list one
++/// container's objects now; delete arrives with #1224).
+ /// Implemented by `wyrd-server` at the composition root per ADR-0010; the S3 crate alone
+ /// projects containers as buckets.
+ pub trait ContainerGateway: Send + Sync + 'static {
+@@ -492,6 +504,19 @@ pub trait ContainerGateway: Send + Sync + 'static {
+         std::future::ready(Ok(false))
+     }
+ 
++    /// Every container there is, **complete** and sorted by name, each with its creation time
++    /// (#1222, ADR-0046 decision 4: one scan of the container records plus a deterministic
++    /// sort). The set is exactly the set of container records: no object and no multipart
++    /// session is ever one. Like [`list_container`](Self::list_container), the answer is one
++    /// materialized, `SCAN_CAP`-bounded [`Vec`], and a scan past the cap is `Err`, never a
++    /// silently truncated list; any paging is the wire layer's, over this one sorted view.
++    ///
++    /// The default answers no containers, as [`head_container`](Self::head_container)'s default
++    /// answers that none exists: a gateway with no container concept has none.
++    fn list_containers(&self) -> impl Future<Output = Result<Vec<ListedContainer>>> + Send {
++        std::future::ready(Ok(Vec::new()))
++    }
++
+     /// List `container`'s **complete**, lexicographically-sorted object set — each key
+     /// (relative to the container) with its size/etag/modified — as one materialized,
+     /// `SCAN_CAP`-bounded [`Vec`] (issue #507, ADR-0046). Grouping (`delimiter`), the
+diff --git a/crates/gateway-s3/src/bucket.rs b/crates/gateway-s3/src/bucket.rs
+index deb0d71..ea814bf 100644
+--- a/crates/gateway-s3/src/bucket.rs
++++ b/crates/gateway-s3/src/bucket.rs
+@@ -1,5 +1,6 @@
+-//! **CreateBucket** (`PUT /{bucket}`) and **HeadBucket** (`HEAD /{bucket}`) on the S3 wire
+-//! surface (#1221, ADR-0046 decisions 1, 2, 4 and 6). The bucket is the container the seam
++//! **CreateBucket** (`PUT /{bucket}`) and **HeadBucket** (`HEAD /{bucket}`) (#1221), and
++//! **ListBuckets** (`GET /`) and **GetBucketLocation** (`GET /{bucket}?location`) (#1222), on the
++//! S3 wire surface (ADR-0046 decisions 1, 2, 4 and 6). The bucket is the container the seam
+ //! speaks of ([`ContainerGateway`]): this module alone holds the S3 projection — the naming
+ //! rules, the `CreateBucketConfiguration` body and the S3 answers — and the composition root
+ //! holds the record, which it creates once under `require_absent` and never changes.
+@@ -7,11 +8,13 @@
+ use axum::body::Body;
+ use axum::http::{HeaderMap, HeaderValue, StatusCode};
+ use axum::response::Response;
+-use wyrd_gateway_core::{ContainerCreateAnswer, ContainerGateway};
++use wyrd_gateway_core::{ContainerCreateAnswer, ContainerGateway, ListedContainer};
++use wyrd_traits::BoxError;
+ 
+ use crate::bulk_delete::{char_data, malformed_xml};
+-use crate::error::{error_response, gateway_error_response};
+-use crate::multipart::read_intact_body;
++use crate::error::{error_response, gateway_error_response, xml_escape};
++use crate::listing::{iso8601, list_response};
++use crate::multipart::{read_intact_body, xml10_text};
+ use crate::object::empty_response;
+ use crate::request_id::RequestId;
+ use crate::routing::DecodedQuery;
+@@ -183,11 +186,14 @@ fn requested_region(body: &[u8]) -> Result<String, ConfigError> {
+     Ok(constraint.unwrap_or_else(|| DEFAULT_LOCATION.to_string()))
+ }
+ 
+-/// The `501` message for a CreateBucket query key outside [`CREATE_BUCKET_QUERY_KEYS`]. The key
+-/// is the client's, decoded, and may hold any character: it is named only when it is printable
+-/// ASCII, so the error document never carries a character XML 1.0 cannot (`error_response`
+-/// escapes markup, not control characters).
+-fn unsupported_query_message(key: &str) -> String {
++/// The `501` message for a query key a route refuses as not supported: a CreateBucket key outside
++/// [`CREATE_BUCKET_QUERY_KEYS`], and every [`QueryRoute::Unsupported`](crate::routing::QueryRoute)
++/// the classifier answers, which since #1222 includes a key beside `location` that no list names.
++/// The key is the client's, decoded, and may hold any character: it is named only when it is
++/// printable ASCII, so the error document never carries a character XML 1.0 cannot
++/// (`error_response` escapes markup, not control characters). A denylisted key is printable
++/// ASCII, so its message is unchanged.
++pub(crate) fn unsupported_query_message(key: &str) -> String {
+     if !key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic()) {
+         format!("the `{key}` S3 subresource/operation is not supported")
+     } else {
+@@ -422,10 +428,330 @@ where
+     }
+ }
+ 
++/// The S3 namespace every bucket document of this module is in.
++const S3_XMLNS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
++
++/// The `<Owner><ID>` of every ListBuckets answer. Alpha has one owner and no account id
++/// (ADR-0046 decision 4), so the owner is one fixed name: the same on every call and every node,
++/// and naming no credential.
++const OWNER_ID: &str = "wyrd";
++
++/// The most buckets one ListBuckets page may ask for (`max-buckets`), as S3 bounds it, and the
++/// size of a page that resumes from a `continuation-token` without naming one, as S3 sizes it.
++const MAX_BUCKETS_LIMIT: usize = 10_000;
++
++/// The ListBuckets filters this gateway does not implement. A request naming one is refused `501`,
++/// never answered with the unfiltered list.
++const UNSUPPORTED_LIST_BUCKETS_KEYS: [&str; 2] = ["prefix", "bucket-region"];
++
++/// The value of the ListBuckets query parameter `name`: `None` when it is not sent, `Err` when it
++/// is sent more than once (two values ask for two pages; neither is chosen).
++fn single_value<'q>(query: &'q DecodedQuery, name: &'q str) -> Result<Option<&'q str>, String> {
++    let mut values = query.values(name);
++    let first = values.next();
++    if values.next().is_some() {
++        return Err(format!(
++            "the `{name}` query parameter appears more than once; it may appear at most once"
++        ));
++    }
++    Ok(first)
++}
++
++/// `max-buckets` as S3 takes it: canonical decimal digits from 1 to [`MAX_BUCKETS_LIMIT`]. No
++/// sign (`usize::from_str` alone accepts `+5`), no leading zero, no whitespace.
++fn parse_max_buckets(value: &str) -> Option<usize> {
++    let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
++    if !digits || value.starts_with('0') {
++        return None;
++    }
++    value
++        .parse::<usize>()
++        .ok()
++        .filter(|n| *n <= MAX_BUCKETS_LIMIT)
++}
++
++/// The opaque ListBuckets continuation token for a page that ended at bucket `last`: standard
++/// base64 of its name, as ListObjectsV2's tokens are. Never empty, since no page names a bucket
++/// with an empty name ([`bucket_name_text`]): an empty token is read by a client as the end of
++/// the listing.
++fn encode_bucket_token(last: &str) -> String {
++    crate::checksum::base64_encode(last.as_bytes())
++}
++
++/// The bucket name a ListBuckets continuation token resumes after. `None` for a token this
++/// gateway cannot have issued — not canonical base64, not UTF-8, or empty — which is refused,
++/// never read as "start from the top".
++fn decode_bucket_token(token: &str) -> Option<String> {
++    let bytes = crate::checksum::base64_decode(token)?;
++    String::from_utf8(bytes)
++        .ok()
++        .filter(|name| !name.is_empty())
++}
++
++/// One ListBuckets page over `all`, the complete set sorted by name (the seam's contract,
++/// [`ContainerGateway::list_containers`]): the buckets strictly after `after` (every bucket when
++/// `None`), at most `max` of them (all when `None`), and the token that resumes after the last
++/// one when more remain. Resuming strictly after a NAME, not at an index, keeps a page whole
++/// when a bucket is created or deleted between pages: none is listed twice, and none that
++/// existed throughout is skipped.
++fn bucket_page<'a>(
++    all: &'a [ListedContainer],
++    after: Option<&str>,
++    max: Option<usize>,
++) -> (&'a [ListedContainer], Option<String>) {
++    let start = after.map_or(0, |after| {
++        all.partition_point(|bucket| bucket.name.as_str() <= after)
++    });
++    let rest = &all[start..];
++    match max {
++        Some(max) if rest.len() > max => {
++            let page = &rest[..max];
++            let next = page.last().map(|last| encode_bucket_token(&last.name));
++            (page, next)
++        }
++        _ => (rest, None),
++    }
++}
++
++/// A listed bucket's `<Name>` text: its name, escaped as XML 1.0 character data ([`xml10_text`]),
++/// or `None` for a name no ListBuckets page can carry. That is a name holding a character XML 1.0
++/// cannot carry (a C0 control other than tab, line feed and carriage return, or U+FFFE /
++/// U+FFFF), which no escape makes legal, and the empty name: a page that ended on it would carry
++/// an empty `ContinuationToken`, which a client reads as the last page, so every bucket after it
++/// would be lost to the client. CreateBucket creates neither, but the container seam refuses
++/// neither, and a restore or a hand edit can leave such a record.
++fn bucket_name_text(name: &str) -> Option<String> {
++    if name.is_empty() {
++        return None;
++    }
++    xml10_text(name)
++}
++
++/// Why a ListBuckets page fails when a bucket it would name has a name no page can carry
++/// ([`bucket_name_text`]): the name, Rust-escaped, for the operator's log. The wire answers it
++/// `500 InternalError`, as it answers a record that does not decode: the store holds a bucket
++/// this listing cannot show, and leaving it out would tell the client of a set that is not the
++/// store's.
++fn unlistable_bucket(name: &str) -> BoxError {
++    format!(
++        "ListBuckets: the bucket {name:?} has a name a ListBuckets page cannot carry (empty, or \
++         holding a character XML 1.0 cannot carry), so the page that would name it is refused"
++    )
++    .into()
++}
++
++/// **ListBuckets**: `GET /` (#1222, ADR-0046 decision 4). `200` with a `ListAllMyBucketsResult`
++/// naming exactly the buckets whose records exist, sorted by name, each with the `CreationDate`
++/// its record holds, under one fixed [`OWNER_ID`].
++///
++/// Paging is served, never ignored: `max-buckets` (1 to [`MAX_BUCKETS_LIMIT`]) bounds the page
++/// and a truncated page carries a `ContinuationToken` that resumes strictly after its last
++/// bucket ([`bucket_page`]). A request that resumes from a token without a `max-buckets` is
++/// paged at [`MAX_BUCKETS_LIMIT`], as S3 pages it; one with neither is answered whole, as S3
++/// answers an unpaginated ListBuckets, within the seam's `SCAN_CAP`. A `max-buckets` S3 would
++/// not take, a token this gateway cannot have issued, or either parameter sent twice is
++/// `400 InvalidArgument`. The `prefix` and `bucket-region` filters are not implemented and are
++/// refused `501`, naming the parameter ([`UNSUPPORTED_LIST_BUCKETS_KEYS`]).
++///
++/// A page that would name a bucket whose name no page can carry ([`bucket_name_text`]) is
++/// `500 InternalError`, the bucket named in the log, never sent malformed or with the bucket left
++/// out. Every name on the page is rendered before any of the document is.
++pub(crate) async fn list_buckets<G>(
++    state: &AppState<G>,
++    request_id: RequestId,
++    query: &DecodedQuery,
++) -> Response
++where
++    G: ContainerGateway,
++{
++    let invalid = |message: &str| {
++        error_response(
++            request_id,
++            StatusCode::BAD_REQUEST,
++            "InvalidArgument",
++            message,
++        )
++    };
++    if let Some(key) = UNSUPPORTED_LIST_BUCKETS_KEYS
++        .iter()
++        .find(|key| query.values(key).next().is_some())
++    {
++        return error_response(
++            request_id,
++            StatusCode::NOT_IMPLEMENTED,
++            "NotImplemented",
++            &format!("the ListBuckets `{key}` filter is not supported"),
++        );
++    }
++    let max = match single_value(query, "max-buckets") {
++        Ok(None) => None,
++        Ok(Some(value)) => match parse_max_buckets(value) {
++            Some(max) => Some(max),
++            None => {
++                return invalid(&format!(
++                    "max-buckets must be a whole number from 1 to {MAX_BUCKETS_LIMIT}"
++                ))
++            }
++        },
++        Err(why) => return invalid(&why),
++    };
++    let after = match single_value(query, "continuation-token") {
++        Ok(None) => None,
++        Ok(Some(token)) => match decode_bucket_token(token) {
++            Some(after) => Some(after),
++            None => return invalid("the continuation-token is not valid"),
++        },
++        Err(why) => return invalid(&why),
++    };
++    // A token without a `max-buckets` asks for S3's default page, not for the rest of the list.
++    let max = max.or(after.is_some().then_some(MAX_BUCKETS_LIMIT));
++    let all = match state.gateway.list_containers().await {
++        Ok(all) => all,
++        Err(err) => return gateway_error_response(request_id, &err),
++    };
++    let (page, next) = bucket_page(&all, after.as_deref(), max);
++    let mut names = Vec::with_capacity(page.len());
++    for bucket in page {
++        match bucket_name_text(&bucket.name) {
++            Some(name) => names.push(name),
++            None => return gateway_error_response(request_id, &unlistable_bucket(&bucket.name)),
++        }
++    }
++    let region = xml_escape(&state.config.region);
++    let mut out = String::with_capacity(256 + page.len() * 160);
++    out.push_str(&format!(
++        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
++         <ListAllMyBucketsResult xmlns=\"{S3_XMLNS}\">\
++         <Owner><ID>{OWNER_ID}</ID><DisplayName>{OWNER_ID}</DisplayName></Owner><Buckets>"
++    ));
++    for (bucket, name) in page.iter().zip(&names) {
++        out.push_str(&format!("<Bucket><Name>{name}</Name>"));
++        // A creation time past year 9999 has no RFC 3339 form; the element is left out rather
++        // than rendered as a date a strict SDK parser refuses (the ADR-0047 degradation).
++        if let Some(created) = iso8601(bucket.created_millis) {
++            out.push_str(&format!("<CreationDate>{created}</CreationDate>"));
++        }
++        out.push_str(&format!("<BucketRegion>{region}</BucketRegion></Bucket>"));
++    }
++    out.push_str("</Buckets>");
++    if let Some(next) = next {
++        out.push_str(&format!(
++            "<ContinuationToken>{}</ContinuationToken>",
++            xml_escape(&next)
++        ));
++    }
++    out.push_str("</ListAllMyBucketsResult>");
++    list_response(out)
++}
++
++/// **GetBucketLocation**: `GET /{bucket}?location` (#1222, ADR-0046 decision 4). `200` with a
++/// `LocationConstraint` naming the configured region on an existing bucket — rendered empty for
++/// `us-east-1`, as S3 renders its default region — and `404 NoSuchBucket` on an absent one, the
++/// listing's answer to an absent bucket.
++pub(crate) async fn get_bucket_location<G>(
++    state: &AppState<G>,
++    request_id: RequestId,
++    bucket: &str,
++) -> Response
++where
++    G: ContainerGateway,
++{
++    match state.gateway.head_container(bucket).await {
++        Ok(true) => {
++            let region = if state.config.region == DEFAULT_LOCATION {
++                String::new()
++            } else {
++                xml_escape(&state.config.region)
++            };
++            list_response(format!(
++                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
++                 <LocationConstraint xmlns=\"{S3_XMLNS}\">{region}</LocationConstraint>"
++            ))
++        }
++        Ok(false) => error_response(
++            request_id,
++            StatusCode::NOT_FOUND,
++            "NoSuchBucket",
++            "the specified bucket does not exist",
++        ),
++        Err(err) => gateway_error_response(request_id, &err),
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    fn bucket(name: &str) -> ListedContainer {
++        ListedContainer {
++            name: name.to_string(),
++            created_millis: 0,
++        }
++    }
++
++    fn names(page: &[ListedContainer]) -> Vec<&str> {
++        page.iter().map(|bucket| bucket.name.as_str()).collect()
++    }
++
++    #[test]
++    fn max_buckets_is_strict() {
++        assert_eq!(parse_max_buckets("1"), Some(1));
++        assert_eq!(parse_max_buckets("10000"), Some(10_000));
++        for bad in ["", "0", "01", "+1", "-1", " 1", "1 ", "10001", "1.0", "x"] {
++            assert_eq!(parse_max_buckets(bad), None, "{bad:?}");
++        }
++    }
++
++    #[test]
++    fn a_token_resumes_strictly_after_its_bucket() {
++        let all = [bucket("aaa"), bucket("abc"), bucket("abcd"), bucket("bbb")];
++        let (page, next) = bucket_page(&all, None, Some(2));
++        assert_eq!(names(page), ["aaa", "abc"]);
++        let next = next.expect("a truncated page carries a token");
++        let after = decode_bucket_token(&next).expect("the token decodes");
++        let (page, next) = bucket_page(&all, Some(&after), Some(2));
++        assert_eq!(names(page), ["abcd", "bbb"]);
++        assert_eq!(next, None, "the last page carries no token");
++        // A token naming a bucket deleted since resumes after where it stood.
++        let (page, _) = bucket_page(&all, Some("abca"), None);
++        assert_eq!(names(page), ["abcd", "bbb"]);
++        let (page, next) = bucket_page(&all, None, None);
++        assert_eq!((page.len(), next), (4, None));
++    }
++
++    #[test]
++    fn a_page_names_only_a_bucket_xml_can_carry_and_a_token_can_resume_after() {
++        assert_eq!(bucket_name_text("aaa").as_deref(), Some("aaa"));
++        // Escaped so it reads back as itself, carriage return included.
++        assert_eq!(
++            bucket_name_text("a&b<c>\r").as_deref(),
++            Some("a&amp;b&lt;c&gt;&#xD;")
++        );
++        assert_eq!(
++            bucket_name_text("tab\tand\nline").as_deref(),
++            Some("tab\tand\nline")
++        );
++        for unlistable in ["", "a\u{1}b", "\u{0}", "a\u{FFFE}", "\u{FFFF}"] {
++            assert_eq!(bucket_name_text(unlistable), None, "{unlistable:?}");
++        }
++        // Every name a page can carry gives a token that is not empty and resumes after it.
++        for name in ["a", "a&b", "ü", "a\rb"] {
++            let token = encode_bucket_token(name);
++            assert!(!token.is_empty(), "{name:?}");
++            assert_eq!(decode_bucket_token(&token).as_deref(), Some(name));
++        }
++    }
++
++    #[test]
++    fn a_token_this_gateway_cannot_have_issued_is_refused() {
++        assert_eq!(decode_bucket_token(""), None);
++        assert_eq!(decode_bucket_token("not base64!"), None);
++        assert_eq!(
++            decode_bucket_token(&encode_bucket_token("aaa")).as_deref(),
++            Some("aaa")
++        );
++    }
++
+     #[test]
+     fn naming_rules_allow_and_refuse_as_s3_does() {
+         // A reserved suffix is refused as a suffix only: these end in its letters, not in it.
+diff --git a/crates/gateway-s3/src/dispatch.rs b/crates/gateway-s3/src/dispatch.rs
+index 515e42b..7270fb7 100644
+--- a/crates/gateway-s3/src/dispatch.rs
++++ b/crates/gateway-s3/src/dispatch.rs
+@@ -8,7 +8,9 @@ use futures_util::StreamExt;
+ use wyrd_gateway_core::{ContainerGateway, ContentHash, MultipartGateway, ObjectGateway};
+ use wyrd_traits::BoxError;
+ 
+-use crate::bucket::{create_bucket, head_bucket};
++use crate::bucket::{
++    create_bucket, get_bucket_location, head_bucket, list_buckets, unsupported_query_message,
++};
+ use crate::bulk_delete::delete_objects;
+ use crate::error::{error_response, gateway_error_response};
+ use crate::listing::list_objects;
+@@ -96,6 +98,17 @@ where
+     // ignored where `?list-type=3` is refused.
+     let decoded = DecodedQuery::decode(&query);
+ 
++    // ListBuckets (#1222): `GET /`, the service path, which names no bucket and so is neither
++    // bucket-scoped nor an object path. Its query is classified like every other route's, so a
++    // denylisted or multipart key on `/` is refused as it is anywhere else, and `?location` on it
++    // is refused too. Other methods on `/` keep the object-path guard's `400` below.
++    if path == "/" && method == Method::GET {
++        return match classify_query(&method, QueryTarget::Service, &decoded) {
++            None => list_buckets(&state, request_id, &decoded).await,
++            Some(route) => service_route_refusal(request_id, route),
++        };
++    }
++
+     // Bucket-scoped dispatch, split off BEFORE the object-path guard (issue #507, ADR-0046
+     // routing decision). A path naming a bucket but no object (`/{bucket}` or `/{bucket}/`)
+     // is a bucket-level request, not the malformed object path the guard below rejects —
+@@ -130,11 +143,13 @@ where
+         }
+         // The bucket path MUST still classify its query first: only a listing form
+         // (`?list-type=2`, the v1 bare / `marker` / `prefix` / `delimiter` / `max-keys` forms,
+-        // and benign params) routes to listing. `GET /bucket?acl` / `?policy` / `?versions` /
+-        // `?location` etc. stay `501 NotImplemented` so a bucket subresource op is never
+-        // silently answered with a listing document (which would let `aws s3api
+-        // get-bucket-acl` read a listing). `?uploads` is ListMultipartUploads, and
+-        // `?uploadId` / `?partNumber` are refused `400`: no multipart key reaches the listing.
++        // and benign params) routes to listing. `GET /bucket?acl` / `?policy` / `?versions`
++        // etc. stay `501 NotImplemented` so a bucket subresource op is never silently answered
++        // with a listing document (which would let `aws s3api get-bucket-acl` read a listing).
++        // `?uploads` is ListMultipartUploads, and `?uploadId` / `?partNumber` are refused `400`:
++        // no multipart key reaches the listing. `GET /bucket?location` alone is
++        // GetBucketLocation (#1222); beside a denylisted key it is that key's `501`, beside a
++        // multipart key or ListObjectsV2's `list-type` `400`, and on any other method `501`.
+         // The keys are DECODED before matching so a percent-encoded subresource (`?%61cl`,
+         // `?upload%73`) cannot dodge the fence (issue #507 adversary).
+         if let Some(route) = classify_query(&method, QueryTarget::Bucket, &decoded) {
+@@ -417,7 +432,7 @@ async fn query_route_response<G>(
+     route: QueryRoute,
+ ) -> Response
+ where
+-    G: MultipartGateway,
++    G: ContainerGateway + MultipartGateway,
+ {
+     let bucket = target.bucket();
+     match route {
+@@ -425,7 +440,7 @@ where
+             request_id,
+             StatusCode::NOT_IMPLEMENTED,
+             "NotImplemented",
+-            &format!("the `{sub}` S3 subresource/operation is not supported"),
++            &unsupported_query_message(&sub),
+         ),
+         QueryRoute::PartRead => error_response(
+             request_id,
+@@ -443,6 +458,32 @@ where
+         QueryRoute::Multipart(op) => {
+             multipart_response(state, request_id, target, request, op).await
+         }
++        // `classify_query` answers `Location` for `GET /{bucket}` only: the target is a bucket.
++        QueryRoute::Location => get_bucket_location(state, request_id, bucket).await,
++    }
++}
++
++/// Answer a `GET /` whose query [`classify_query`] routed away from ListBuckets (#1222). The
++/// service path takes no subresource and no multipart operation, so the classifier only ever
++/// answers it [`QueryRoute::Unsupported`] or [`QueryRoute::IllFormed`]; every other arm is
++/// refused `400` all the same, never served as a listing.
++fn service_route_refusal(request_id: RequestId, route: QueryRoute) -> Response {
++    match route {
++        QueryRoute::Unsupported(sub) => error_response(
++            request_id,
++            StatusCode::NOT_IMPLEMENTED,
++            "NotImplemented",
++            &unsupported_query_message(&sub),
++        ),
++        QueryRoute::IllFormed(why) => {
++            error_response(request_id, StatusCode::BAD_REQUEST, "InvalidArgument", &why)
++        }
++        QueryRoute::PartRead | QueryRoute::Multipart(_) | QueryRoute::Location => error_response(
++            request_id,
++            StatusCode::BAD_REQUEST,
++            "InvalidArgument",
++            "the query selects an operation the service path `/` does not take",
++        ),
+     }
+ }
+ 
+diff --git a/crates/gateway-s3/src/routing.rs b/crates/gateway-s3/src/routing.rs
+index df317ae..c9521dd 100644
+--- a/crates/gateway-s3/src/routing.rs
++++ b/crates/gateway-s3/src/routing.rs
+@@ -11,7 +11,7 @@ use crate::multipart::MultipartOp;
+ /// operations, not a ban on all query strings.
+ ///
+ /// Keys are matched **percent-decoded**, on every route ([`DecodedQuery`]), so no spelling
+-/// slips past. The three [`MULTIPART_KEYS`] are routed, not listed.
++/// slips past. The three [`MULTIPART_KEYS`] and [`LOCATION_KEY`] are routed, not listed.
+ const UNSUPPORTED_SUBRESOURCES: &[&str] = &[
+     "tagging",
+     "acl",
+@@ -21,7 +21,6 @@ const UNSUPPORTED_SUBRESOURCES: &[&str] = &[
+     "lifecycle",
+     "policy",
+     "website",
+-    "location",
+     "delete",
+     "restore",
+     "select",
+@@ -59,6 +58,25 @@ const UNSUPPORTED_SUBRESOURCES: &[&str] = &[
+ /// ([`foreign_subresource_on_delete`]).
+ const MULTIPART_KEYS: [&str; 3] = ["uploads", "uploadId", "partNumber"];
+ 
++/// The query key that selects **GetBucketLocation** (`GET /{bucket}?location`, #1222). Routed by
++/// [`classify_query`] after the denylist and the multipart keys, so it never outranks another
++/// operation's key; bulk delete refuses it by name ([`foreign_subresource_on_delete`]).
++const LOCATION_KEY: &str = "location";
++
++/// The query keys a GetBucketLocation may carry: [`LOCATION_KEY`] and the operation's name an SDK
++/// may add (`x-id`), which selects nothing. GetBucketLocation takes no parameter of its own, and
++/// any other key beside `location` may select an operation no list names (S3 adds bucket
++/// configurations over time: `?abac`, `?metadataConfiguration`), so [`classify_query`] serves
++/// `location` only when every key is one of these (#1222), as CreateBucket takes only
++/// `CREATE_BUCKET_QUERY_KEYS` (`bucket.rs`, #1221).
++const LOCATION_QUERY_KEYS: &[&str] = &[LOCATION_KEY, "x-id"];
++
++/// The query key that selects **ListObjectsV2** on `GET /{bucket}` (`?list-type=2`), an operation
++/// this gateway serves on the same route as GetBucketLocation. The listing reads it itself;
++/// [`classify_query`] reads it only to answer it beside [`LOCATION_KEY`] as two operations' keys
++/// at once, `400`, where any other key outside [`LOCATION_QUERY_KEYS`] is `501` (#1222).
++const LIST_TYPE_KEY: &str = "list-type";
++
+ /// A request's query string with every parameter's key and value percent-decoded **exactly
+ /// once**: `dispatch` builds it after SigV4, and every route chooses by it (issue #667). The
+ /// multipart listings read their parameters from it too ([`DecodedQuery::values`]); ListObjects'
+@@ -123,6 +141,8 @@ pub(crate) enum QueryTarget {
+     Bucket,
+     /// `/{bucket}/{key}` ([`split_bucket_key`]).
+     Object,
++    /// `/`, the service: ListBuckets' path (#1222).
++    Service,
+ }
+ 
+ /// Where a request's query sends it, when not to the target's plain verb: the classification
+@@ -130,7 +150,10 @@ pub(crate) enum QueryTarget {
+ #[derive(Debug, PartialEq, Eq)]
+ pub(crate) enum QueryRoute {
+     /// A denylisted subresource ([`UNSUPPORTED_SUBRESOURCES`]), decoded: `501`, naming it.
+-    /// Checked first, so it wins over any multipart key beside it.
++    /// Checked first, so it wins over any multipart key beside it. Also a key beside
++    /// `location` that GetBucketLocation does not take ([`LOCATION_QUERY_KEYS`]): that key is the
++    /// client's and may hold any character, so it is named only through
++    /// `bucket::unsupported_query_message`.
+     Unsupported(String),
+     /// A multipart key in a shape no S3 operation takes: a key missing or extra, a key
+     /// repeated, a `partNumber` that is not canonical digits, or a method and path no
+@@ -142,6 +165,9 @@ pub(crate) enum QueryRoute {
+     PartRead,
+     /// A well-formed multipart operation.
+     Multipart(MultipartOp),
++    /// `GET /{bucket}?location` with no key outside [`LOCATION_QUERY_KEYS`]: GetBucketLocation
++    /// (#1222).
++    Location,
+ }
+ 
+ /// `partNumber` parsed as S3 numbers parts: canonical decimal digits that fit a `u32`. Strict
+@@ -169,9 +195,17 @@ pub(crate) fn parse_part_number(value: &str) -> Option<u32> {
+ /// 3. A multipart key that appears twice is refused, never first-wins: two `uploadId`s name
+ ///    two uploads, and two `partNumber`s two parts.
+ /// 4. `partNumber` must parse ([`parse_part_number`]).
+-/// 5. The keys present must be exactly the set one operation takes, on that operation's
++/// 5. `location` beside a multipart key is two operations' keys at once:
++///    [`QueryRoute::IllFormed`], never either operation.
++/// 6. The keys present must be exactly the set one operation takes, on that operation's
+ ///    method and path. Anything else is [`QueryRoute::IllFormed`], so no multipart key can
+ ///    reach a plain verb or a listing.
++/// 7. With no multipart key, `location` on `GET /{bucket}` is GetBucketLocation
++///    ([`QueryRoute::Location`]) only when every key is one it takes ([`LOCATION_QUERY_KEYS`]).
++///    `list-type`, ListObjectsV2's key, beside it is two operations' keys at once,
++///    [`QueryRoute::IllFormed`]; any other key beside it is [`QueryRoute::Unsupported`], naming
++///    that key, as it was while `location` was denylisted. On any other method or path
++///    `location` is [`QueryRoute::Unsupported`] too.
+ pub(crate) fn classify_query(
+     method: &Method,
+     target: QueryTarget,
+@@ -192,8 +226,30 @@ pub(crate) fn classify_query(
+             )));
+         }
+     }
++    let location = query.keys().any(|key| key == LOCATION_KEY);
+     if found.iter().all(Option::is_none) {
+-        return None;
++        return match (location, target, method) {
++            (false, _, _) => None,
++            (true, QueryTarget::Bucket, &Method::GET) => {
++                if query.keys().any(|key| key == LIST_TYPE_KEY) {
++                    Some(QueryRoute::IllFormed(format!(
++                        "the `{LOCATION_KEY}` query parameter selects GetBucketLocation and \
++                         cannot be combined with `{LIST_TYPE_KEY}`, which selects ListObjectsV2"
++                    )))
++                } else if let Some(key) = query.key_outside(LOCATION_QUERY_KEYS) {
++                    Some(QueryRoute::Unsupported(key.to_string()))
++                } else {
++                    Some(QueryRoute::Location)
++                }
++            }
++            (true, _, _) => Some(QueryRoute::Unsupported(LOCATION_KEY.to_string())),
++        };
++    }
++    if location {
++        return Some(QueryRoute::IllFormed(format!(
++            "the `{LOCATION_KEY}` query parameter selects GetBucketLocation and cannot be combined \
++             with a multipart query parameter"
++        )));
+     }
+     let [uploads, upload_id, part_number] = found;
+     let part_number =
+@@ -248,6 +304,7 @@ pub(crate) fn classify_query(
+             let path = match target {
+                 QueryTarget::Bucket => "a bucket",
+                 QueryTarget::Object => "an object",
++                QueryTarget::Service => "the service",
+             };
+             QueryRoute::IllFormed(format!(
+                 "the multipart query parameters {keys} are not a valid {method} request on {path}"
+@@ -280,13 +337,17 @@ pub(crate) fn is_delete_subresource(query: &DecodedQuery) -> bool {
+ /// the query spelling instead (PR #612 review).
+ ///
+ /// Only the `delete` marker is exempt; every other denylisted key still refuses, and so does each
+-/// of the [`MULTIPART_KEYS`]. Those left the denylist for [`classify_query`], which this route
+-/// never reaches, so they are refused here by name: `POST /bucket?delete&uploadId=U` must not run
+-/// a bulk delete the client did not ask for (issue #667). Benign query params are untouched, so
++/// of the [`MULTIPART_KEYS`] and [`LOCATION_KEY`]. Those left the denylist for [`classify_query`],
++/// which this route never reaches, so they are refused here by name: `POST /bucket?delete&uploadId=U`
++/// must not run a bulk delete the client did not ask for (issue #667), nor
++/// `POST /bucket?delete&location` (#1222). Benign query params are untouched, so
+ /// this narrows nothing a client legitimately sends.
+ pub(crate) fn foreign_subresource_on_delete(query: &DecodedQuery) -> Option<&str> {
+     query.keys().find(|key| {
+-        *key != "delete" && (UNSUPPORTED_SUBRESOURCES.contains(key) || MULTIPART_KEYS.contains(key))
++        *key != "delete"
++            && (UNSUPPORTED_SUBRESOURCES.contains(key)
++                || MULTIPART_KEYS.contains(key)
++                || *key == LOCATION_KEY)
+     })
+ }
+ 
+diff --git a/crates/gateway-s3/src/tests/routing.rs b/crates/gateway-s3/src/tests/routing.rs
+index f24b465..38a7be3 100644
+--- a/crates/gateway-s3/src/tests/routing.rs
++++ b/crates/gateway-s3/src/tests/routing.rs
+@@ -705,6 +705,109 @@ fn bulk_delete_refuses_multipart_and_denylisted_keys_but_not_its_marker() {
+         foreign("delete&part%4Eumber=1").as_deref(),
+         Some("partNumber")
+     );
++    assert_eq!(foreign("delete&l%6Fcation").as_deref(), Some("location"));
++}
++
++#[test]
++fn classify_query_routes_location_only_when_no_other_selector_is_present() {
++    use QueryTarget::{Bucket, Object, Service};
++    let location = Some(QueryRoute::Location);
++    // GetBucketLocation: `GET /{bucket}?location` in any spelling, benign keys beside it.
++    assert_eq!(route(Method::GET, Bucket, "location"), location);
++    assert_eq!(route(Method::GET, Bucket, "location="), location);
++    assert_eq!(route(Method::GET, Bucket, "%6Cocation"), location);
++    assert_eq!(
++        route(Method::GET, Bucket, "location&x-id=GetBucketLocation"),
++        location
++    );
++    // A denylisted key beside it wins, whichever comes first and however it is spelled.
++    for query in [
++        "location&acl",
++        "acl&location",
++        "location&%61cl",
++        "%6Cocation&policy",
++    ] {
++        let refused = route(Method::GET, Bucket, query);
++        assert!(
++            matches!(refused, Some(QueryRoute::Unsupported(ref key)) if key != "location"),
++            "{query}: {refused:?}"
++        );
++    }
++    // A multipart key beside it, or ListObjectsV2's `list-type`, is two operations at once:
++    // ill-formed, neither, whichever comes first and however either is spelled.
++    for query in [
++        "location&uploads",
++        "uploads&location",
++        "%6Cocation&upload%73",
++        "location&list-type=2",
++        "list-type=2&location",
++        "location&%6Cist-type=2",
++        "%6Cocation&list%2Dtype=2",
++        "location&list-type",
++    ] {
++        let refused = route(Method::GET, Bucket, query);
++        assert!(
++            matches!(refused, Some(QueryRoute::IllFormed(_))),
++            "{query}: {refused:?}"
++        );
++    }
++    // Any other key beside it, one no list names, is refused naming that key, whichever comes
++    // first and however it is spelled: GetBucketLocation takes no parameter of its own, and S3
++    // adds bucket configurations no list here names yet. `list-type` beside it stays two
++    // operations at once, wherever it comes.
++    for (query, key) in [
++        ("location&abac", "abac"),
++        ("abac&location", "abac"),
++        ("location&%73ession", "session"),
++        ("%6Cocation&metadataConfiguration", "metadataConfiguration"),
++        ("location&x-id=GetBucketLocation&abac", "abac"),
++        ("location&prefix=a", "prefix"),
++        ("location&a%01b", "a\u{1}b"),
++    ] {
++        assert_eq!(
++            route(Method::GET, Bucket, query),
++            unsupported(key),
++            "{query}"
++        );
++    }
++    for query in ["location&abac&list-type=2", "location&list-type=2&abac"] {
++        let refused = route(Method::GET, Bucket, query);
++        assert!(
++            matches!(refused, Some(QueryRoute::IllFormed(_))),
++            "{query}: {refused:?}"
++        );
++    }
++    // Any other method, an object path, or the service path: refused as before.
++    for method in [Method::PUT, Method::DELETE, Method::HEAD, Method::POST] {
++        assert_eq!(
++            route(method.clone(), Bucket, "location"),
++            unsupported("location"),
++            "{method}"
++        );
++    }
++    assert_eq!(
++        route(Method::GET, Object, "location"),
++        unsupported("location")
++    );
++    assert_eq!(
++        route(Method::GET, Object, "location&list-type=2"),
++        unsupported("location")
++    );
++    // `list-type` alone is the listing's own key: the classifier leaves it to the listing.
++    assert_eq!(route(Method::GET, Bucket, "list-type=2"), None);
++    assert_eq!(
++        route(Method::GET, Service, "location"),
++        unsupported("location")
++    );
++    // The service path classifies like the others: a denylisted key is refused, a multipart one
++    // is ill-formed, and no query is ListBuckets.
++    assert_eq!(route(Method::GET, Service, "acl"), unsupported("acl"));
++    assert!(matches!(
++        route(Method::GET, Service, "uploads"),
++        Some(QueryRoute::IllFormed(_))
++    ));
++    assert_eq!(route(Method::GET, Service, ""), None);
++    assert_eq!(route(Method::GET, Service, "max-buckets=1"), None);
+ }
+ 
+ /// The query routes through the REAL router, SigV4 included, against a backend that records
+@@ -757,6 +860,11 @@ async fn the_router_answers_each_query_route_and_reaches_no_write() {
+         ("POST", "/b", "d%65lete&part%4Eumber=1", 501, NOT_IMPL, "`partNumber`"),
+         ("POST", "/b", "d%2565lete", 400, "InvalidRequest", "bucket-scoped"),
+         ("POST", "/b/k", "d%65lete", 501, NOT_IMPL, "`delete`"),
++        // GetBucketLocation takes only `location` and `x-id` (#1222): another key beside it is
++        // refused naming that key, and one that is not printable ASCII is refused unnamed, so
++        // the error document stays well-formed XML.
++        ("GET", "/b", "location&abac", 501, NOT_IMPL, "`abac`"),
++        ("GET", "/b", "location&a%01b", 501, NOT_IMPL, "a query parameter names"),
+     ];
+     let gateway = Arc::new(RecordingGateway::default());
+     for (method, path, query, status, code, text) in TABLE {
+diff --git a/crates/server/src/lib.rs b/crates/server/src/lib.rs
+index 2ae636d..c0ee9e2 100644
+--- a/crates/server/src/lib.rs
++++ b/crates/server/src/lib.rs
+@@ -45,8 +45,8 @@ use wyrd_traits::{
+ pub use wyrd_gateway_core::GatewayError;
+ use wyrd_gateway_core::{
+     resolve_byte_range, ByteRange, ContainerCreateAnswer, ContainerGateway, ContentHash,
+-    ListedObject, MultipartAbortAnswer, MultipartCompleteAnswer, MultipartCreateAnswer,
+-    MultipartGateway, MultipartListPartsAnswer, MultipartListUploadsAnswer,
++    ListedContainer, ListedObject, MultipartAbortAnswer, MultipartCompleteAnswer,
++    MultipartCreateAnswer, MultipartGateway, MultipartListPartsAnswer, MultipartListUploadsAnswer,
+     MultipartUploadPartAnswer, NamedParts, ObjectGateway, ObjectMeta, ObjectRead, RangeOutcome,
+     RangeRead,
+ };
+@@ -855,6 +855,41 @@ where
+             .is_some())
+     }
+ 
++    /// LIST the containers (#1222, ADR-0046 decision 4): one scan of the `bucket:` prefix — the
++    /// `SCAN_CAP`-bounded, complete-or-`Err` `scan` [`list_container`](Self::list_container)
++    /// makes — each record decoded, then a sort by name, since `scan`'s order is unspecified.
++    /// The prefix is the record key's own (`bucket_key("")`): no object (a `dirent:`), no
++    /// multipart session and no other record shares it, so the answer is exactly the set of
++    /// bucket records, each once.
++    ///
++    /// A record that does not decode, or whose `name` is not the name its key carries, is a
++    /// structural fault and fails the listing (ADR-0045): listing it under either name, or
++    /// skipping it, would tell the client of a bucket set that is not the store's.
++    async fn list_containers(&self) -> Result<Vec<ListedContainer>> {
++        let records = self.meta.scan(&metadata::bucket_key("")).await?;
++        let mut listed = Vec::with_capacity(records.len());
++        for (raw_key, value) in &records {
++            let record: metadata::BucketRecord = metadata::decode(value)?;
++            if metadata::bucket_key(&record.name) != *raw_key {
++                return Err(std::io::Error::new(
++                    std::io::ErrorKind::InvalidData,
++                    format!(
++                        "the bucket record under `{}` names the bucket `{}`",
++                        String::from_utf8_lossy(raw_key),
++                        record.name
++                    ),
++                )
++                .into());
++            }
++            listed.push(ListedContainer {
++                name: record.name,
++                created_millis: record.created_millis,
++            });
++        }
++        listed.sort_by(|a, b| a.name.cmp(&b.name));
++        Ok(listed)
++    }
++
+     /// LIST a container's objects (issue #507, ADR-0046): the bucket-existence read plus the
+     /// per-bucket dirent scan, returned as the container's **complete**, lexicographically
+     /// sorted key set. The wire layer computes `prefix`/`delimiter`/`max-keys`/pagination over
+diff --git a/crates/server/tests/s3_bucket_list_location.rs b/crates/server/tests/s3_bucket_list_location.rs
+new file mode 100644
+index 0000000..04cbf62
+--- /dev/null
++++ b/crates/server/tests/s3_bucket_list_location.rs
+@@ -0,0 +1,1295 @@
++//! ListBuckets (`GET /`) and GetBucketLocation (`GET /{bucket}?location`) on the S3 wire
++//! surface (#1222, ADR-0046 decision 4), served in-process through `wyrd_server::cli::serve_s3`
++//! over a real `Gateway` on a redb store in memory, with signed raw HTTP requests. Every bucket
++//! is created over S3 by #1221's CreateBucket, never seeded; the test keeps a handle on the store
++//! to read the records the answers must agree with.
++//!
++//! The legs:
++//!
++//! * (A) ListBuckets names exactly the buckets created (`ccc`, `aaa`, `bbb`, in that order), sorted
++//!   `aaa`, `bbb`, `ccc`, each with the `CreationDate` its record holds, under an `Owner` that is
++//!   the same on every call; with no bucket it is a `200` with an empty `Buckets`. A real SDK
++//!   reads the same list, and its paginator walks it a page at a time;
++//! * (B) objects and a multipart session in the store are never buckets, and `abc` and `abcd`
++//!   are listed once each; a listing the store cannot finish, or a record that is not what its
++//!   key says, is `500 InternalError`, never a partial or invented list. A stored name no S3
++//!   CreateBucket would take is listed as stored when XML can carry it, and is `500
++//!   InternalError` when it cannot or is empty, never a malformed document or an empty token;
++//! * (C) `max-buckets` and `continuation-token` are never silently ignored: a page of one plus a
++//!   token that resumes without loss or repetition, or `501 NotImplemented` naming the parameter;
++//!   a token alone gets S3's default page of 10,000; the service path refuses every key it does
++//!   not take (a subresource, a multipart key, a filter, a malformed or repeated page key);
++//! * (D) GetBucketLocation names the configured region (empty for `us-east-1`), answers
++//!   `404 NoSuchBucket` on an absent bucket, and answers `?%6Cocation` as `?location`; a real
++//!   SDK reads the region; a bucket record the store cannot read is `500 InternalError`, never
++//!   `404 NoSuchBucket`;
++//! * (E) `?acl`, `?policy` and `?versioning` stay `501 NotImplemented` (regression guard);
++//! * (F) `location` never outranks another selector: beside a denylisted key it is that key's
++//!   `501`, beside a multipart key or ListObjectsV2's `list-type` `400 InvalidArgument`, beside
++//!   any other key but `x-id` (one no list names, such as `abac`) `501` naming that key, and on
++//!   another method or an object path `501`; no answer in (F) is a location document.
++//!
++//! The store hands back a scan of the bucket records in reverse key order, an order its trait
++//! allows (`MetadataStore::scan` leaves the order unspecified), so the listing's own sort is what
++//! puts the buckets in order. Every response is parsed strictly: its framing must prove the body
++//! whole, so a torn answer cannot pass for the expected one. Every exchange is bounded by
++//! [`HTTP_TIMEOUT`], the SDK's included. The test imports only symbols the base already has, so on
++//! the base every red leg fails by assertion, never by a build error.
++
++#![forbid(unsafe_code)]
++
++use std::net::SocketAddr;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::Arc;
++use std::time::{Duration, SystemTime};
++
++use async_trait::async_trait;
++use aws_sdk_s3::config::timeout::TimeoutConfig;
++use aws_sdk_s3::config::{Credentials as SdkCredentials, Region};
++use aws_sdk_s3::Client;
++use bytes::Bytes;
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
++use tokio::net::{TcpListener, TcpStream};
++use tokio::task::JoinHandle;
++use wyrd_chunkstore_fs::FsChunkStore;
++use wyrd_coordination_mem::MemCoordination;
++use wyrd_gateway_core::{MultipartCreateAnswer, MultipartGateway};
++use wyrd_gateway_s3::sigv4::{format_amz_date, sign, Credentials, SignedHeaders};
++use wyrd_metadata_redb::RedbMetadataStore;
++use wyrd_server::cli::serve_s3;
++use wyrd_server::Gateway;
++use wyrd_traits::{CommitOutcome, MetadataStore, Result, ScanPage, WriteBatch};
++
++const ACCESS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
++const SECRET_KEY: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
++/// S3's default region, whose location constraint S3 renders empty.
++const US_EAST_1: &str = "us-east-1";
++/// Another region, whose location constraint S3 renders by name.
++const EU_WEST_1: &str = "eu-west-1";
++
++/// How long one request/response exchange may take before the test fails instead of hanging.
++const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
++
++// ---- the store the test keeps a handle on ---------------------------------------------------
++
++/// The gateway's metadata store: the redb store in memory, which this wrapper forwards every call
++/// to and which the test reads directly. A scan of the `bucket:` prefix comes back in reverse key
++/// order, which the trait allows, so no listing is sorted by the store's accident. Set to fail, it
++/// fails every such scan, as a store whose scan passes its cap does, or every read of one
++/// `bucket:` record, as a store that cannot be reached does.
++#[derive(Clone)]
++struct Shared {
++    inner: Arc<RedbMetadataStore>,
++    fail_bucket_scans: Arc<AtomicBool>,
++    fail_bucket_gets: Arc<AtomicBool>,
++}
++
++impl Shared {
++    fn new() -> Self {
++        Self {
++            inner: Arc::new(RedbMetadataStore::in_memory().expect("redb")),
++            fail_bucket_scans: Arc::new(AtomicBool::new(false)),
++            fail_bucket_gets: Arc::new(AtomicBool::new(false)),
++        }
++    }
++
++    /// Every record in the store, read straight from redb.
++    async fn all_records(&self) -> Vec<(Vec<u8>, Bytes)> {
++        self.inner.scan(b"").await.expect("scan the store")
++    }
++
++    /// The `bucket:{name}` record's creation time, read straight from redb.
++    async fn created_millis(&self, name: &str) -> u64 {
++        let bytes = self
++            .inner
++            .get(format!("bucket:{name}").as_bytes())
++            .await
++            .expect("read the bucket record")
++            .unwrap_or_else(|| panic!("no record for bucket {name}"));
++        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("the record is JSON");
++        assert_eq!(value["name"].as_str(), Some(name), "the record's name");
++        value["created_millis"]
++            .as_u64()
++            .expect("`created_millis` is an unsigned integer")
++    }
++
++    /// Write `value` under `key` straight into redb, as a record from outside the S3 surface.
++    async fn put_raw(&self, key: &str, value: &str) {
++        let batch = WriteBatch::new().put(
++            key.as_bytes().to_vec(),
++            Bytes::copy_from_slice(value.as_bytes()),
++        );
++        let outcome = self.inner.commit(batch).await.expect("commit");
++        assert_eq!(outcome, CommitOutcome::Committed);
++    }
++
++    /// Write a bucket record for each of `names` straight into redb, in one commit, as a restore
++    /// or a hand edit would: the two fields [`created_millis`](Self::created_millis) reads off a
++    /// record CreateBucket wrote, under the key that names it, with any name, S3's naming rules
++    /// unchecked.
++    async fn put_buckets(&self, names: &[String]) {
++        let mut batch = WriteBatch::new();
++        for name in names {
++            let record =
++                serde_json::json!({ "name": name, "created_millis": 1_700_000_000_000u64 });
++            batch = batch.put(
++                format!("bucket:{name}").into_bytes(),
++                Bytes::from(record.to_string()),
++            );
++        }
++        let outcome = self.inner.commit(batch).await.expect("commit");
++        assert_eq!(outcome, CommitOutcome::Committed);
++    }
++}
++
++#[async_trait]
++impl MetadataStore for Shared {
++    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
++        if key.starts_with(b"bucket:") && self.fail_bucket_gets.load(Ordering::SeqCst) {
++            return Err(std::io::Error::other("the test store cannot be read").into());
++        }
++        self.inner.get(key).await
++    }
++
++    async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
++        if !prefix.starts_with(b"bucket:") {
++            return self.inner.scan(prefix).await;
++        }
++        if self.fail_bucket_scans.load(Ordering::SeqCst) {
++            return Err(std::io::Error::other("the test store's scan passed its cap").into());
++        }
++        let mut records = self.inner.scan(prefix).await?;
++        records.reverse();
++        Ok(records)
++    }
++
++    async fn scan_page(
++        &self,
++        prefix: &[u8],
++        after: Option<&[u8]>,
++        limit: usize,
++    ) -> Result<ScanPage> {
++        self.inner.scan_page(prefix, after, limit).await
++    }
++
++    async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
++        self.inner.commit(batch).await
++    }
++}
++
++// ---- the served gateway -----------------------------------------------------------------------
++
++fn credentials() -> Credentials {
++    Credentials {
++        access_key_id: ACCESS_KEY.to_string(),
++        secret_access_key: SECRET_KEY.to_string(),
++    }
++}
++
++type TestGateway = Gateway<Shared, FsChunkStore, MemCoordination>;
++
++/// A gateway serving on loopback over a fresh store, and the test's handles on it.
++struct Served {
++    addr: SocketAddr,
++    /// The region the gateway is configured with, which every request is signed for.
++    region: &'static str,
++    store: Shared,
++    gateway: Arc<TestGateway>,
++    server: JoinHandle<()>,
++    /// The chunk store's directory, which must outlive the gateway.
++    _dir: tempfile::TempDir,
++}
++
++impl Drop for Served {
++    fn drop(&mut self) {
++        self.server.abort();
++    }
++}
++
++/// Serve a fresh gateway configured for `region` through `serve_s3`, and wait until it answers.
++async fn start_in(region: &'static str) -> Served {
++    let store = Shared::new();
++    let dir = tempfile::tempdir().expect("temp dir");
++    let gateway = Arc::new(Gateway::new(
++        store.clone(),
++        FsChunkStore::open(dir.path()).expect("fs store"),
++        MemCoordination::new(),
++    ));
++    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
++    let addr = listener.local_addr().expect("addr");
++    let serving = Arc::clone(&gateway);
++    let server = tokio::spawn(async move {
++        serve_s3(
++            serving,
++            vec![credentials()],
++            region.to_string(),
++            listener,
++            None,
++        )
++        .await
++        .expect("serve_s3");
++    });
++    let served = Served {
++        addr,
++        region,
++        store,
++        gateway,
++        server,
++        _dir: dir,
++    };
++    // `serve_s3` recovers the store before it serves: once an object GET is answered, the
++    // start-up is done. The object path answers the same on the base and after the fix.
++    let probe = served.send("GET", "/probe/no-such-key", "", b"").await;
++    assert_eq!(probe.status, 404, "the start-up probe: {}", probe.text());
++    served
++}
++
++async fn start() -> Served {
++    start_in(US_EAST_1).await
++}
++
++impl Served {
++    /// A stock `aws-sdk-s3` client on this gateway, signing for its region: path-style, static
++    /// credentials, plaintext, retries and stalled-stream protection off, and every operation,
++    /// each page of a paginator included, bounded at [`HTTP_TIMEOUT`]. Its XML parser reads an
++    /// answer as an SDK does, strictly, decoding character references and refusing a character
++    /// XML 1.0 cannot carry. Mirrors `s3_multipart_complete.rs::sdk_client`.
++    fn sdk(&self) -> Client {
++        let timeouts = TimeoutConfig::builder()
++            .operation_timeout(HTTP_TIMEOUT)
++            .build();
++        let config =
++            aws_sdk_s3::Config::builder()
++                .behavior_version_latest()
++                .region(Region::new(self.region))
++                .endpoint_url(format!("http://{}", self.addr))
++                .credentials_provider(SdkCredentials::new(
++                    ACCESS_KEY, SECRET_KEY, None, None, "static",
++                ))
++                .http_client(aws_smithy_http_client::Builder::new().build_http())
++                .force_path_style(true)
++                .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
++                .stalled_stream_protection(
++                    aws_sdk_s3::config::StalledStreamProtectionConfig::disabled(),
++                )
++                .timeout_config(timeouts)
++                .build();
++        Client::from_conf(config)
++    }
++
++    /// Every bucket name an SDK's ListBuckets paginator collects with pages of `page_size`, page
++    /// by page, or the first page it could not get.
++    async fn sdk_pages(&self, page_size: i32) -> std::result::Result<Vec<Vec<String>>, String> {
++        let mut pages = self
++            .sdk()
++            .list_buckets()
++            .into_paginator()
++            .page_size(page_size)
++            .send();
++        let mut names = Vec::new();
++        while let Some(page) = pages.next().await {
++            let page = page.map_err(|e| format!("{e:?}"))?;
++            names.push(
++                page.buckets()
++                    .iter()
++                    .map(|bucket| bucket.name().unwrap_or_default().to_string())
++                    .collect(),
++            );
++            assert!(names.len() <= 100, "the paginator does not stop: {names:?}");
++        }
++        Ok(names)
++    }
++
++    /// Create `name` over S3 (#1221's CreateBucket), in this gateway's region.
++    async fn create(&self, name: &str) {
++        let body = if self.region == US_EAST_1 {
++            String::new()
++        } else {
++            format!(
++                "<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
++                 <LocationConstraint>{}</LocationConstraint></CreateBucketConfiguration>",
++                self.region
++            )
++        };
++        let reply = self
++            .send("PUT", &format!("/{name}"), "", body.as_bytes())
++            .await;
++        reply.expect(200, None, &format!("create bucket {name}"));
++    }
++
++    async fn get(&self, path: &str, query: &str) -> Reply {
++        self.send("GET", path, query, b"").await
++    }
++
++    /// Send one SigV4-signed `method` on `path` with `query` and `body`, and read and strictly
++    /// parse the whole response.
++    async fn send(&self, method: &str, path: &str, query: &str, body: &[u8]) -> Reply {
++        let signed = sign(
++            method,
++            path,
++            query,
++            &self.addr.to_string(),
++            &amz_date(),
++            body,
++            &credentials(),
++            self.region,
++            "s3",
++        );
++        let length = body.len().to_string();
++        let head = head(
++            self.addr,
++            method,
++            path,
++            query,
++            &signed,
++            &[("content-length", &length)],
++        );
++        let raw = exchange(self.addr, &head, body).await;
++        parse_response(&raw, method == "HEAD").unwrap_or_else(|e| {
++            panic!(
++                "{method} {path}?{query}: {e}\nraw response: {}",
++                String::from_utf8_lossy(&raw)
++            )
++        })
++    }
++}
++
++// ---- the answers ------------------------------------------------------------------------------
++
++struct Reply {
++    status: u16,
++    body: Vec<u8>,
++}
++
++impl Reply {
++    fn text(&self) -> String {
++        String::from_utf8_lossy(&self.body).into_owned()
++    }
++
++    /// The text of the body's first `<name>` element, if any.
++    fn element(&self, name: &str) -> Option<String> {
++        element(&self.text(), name)
++    }
++
++    /// Fail unless this is exactly `status` with S3 error code `code` (`None`: no error code).
++    fn expect(&self, status: u16, code: Option<&str>, context: &str) {
++        assert_eq!(
++            (self.status, self.element("Code").as_deref()),
++            (status, code),
++            "{context}: {}",
++            self.text()
++        );
++    }
++
++    /// Whether the body is a GetBucketLocation or ListBuckets document.
++    fn is_bucket_document(&self) -> bool {
++        let text = self.text();
++        text.contains("<LocationConstraint") || text.contains("<ListAllMyBucketsResult")
++    }
++}
++
++/// The text of `text`'s first `<name>` element, if any.
++fn element(text: &str, name: &str) -> Option<String> {
++    let open = format!("<{name}>");
++    let close = format!("</{name}>");
++    let start = text.find(&open)? + open.len();
++    let end = start + text[start..].find(&close)?;
++    Some(text[start..end].to_string())
++}
++
++/// One `<Bucket>` of a `ListAllMyBucketsResult`.
++#[derive(Debug, PartialEq, Eq)]
++struct Listed {
++    name: String,
++    creation_date: Option<String>,
++}
++
++/// A `200` ListBuckets answer, read strictly: its root, its `Owner`'s `ID`, its buckets in
++/// document order, and its `ContinuationToken`, if any.
++struct Listing {
++    owner: String,
++    buckets: Vec<Listed>,
++    token: Option<String>,
++}
++
++impl Listing {
++    fn names(&self) -> Vec<&str> {
++        self.buckets.iter().map(|b| b.name.as_str()).collect()
++    }
++}
++
++fn listing(reply: &Reply, context: &str) -> Listing {
++    reply.expect(200, None, context);
++    let text = reply.text();
++    assert!(
++        text.contains("<ListAllMyBucketsResult"),
++        "{context}: not a ListAllMyBucketsResult: {text}"
++    );
++    let owner = element(&text, "Owner")
++        .and_then(|owner| element(&owner, "ID"))
++        .unwrap_or_else(|| panic!("{context}: no <Owner><ID>: {text}"));
++    let section = if text.contains("<Buckets/>") {
++        String::new()
++    } else {
++        element(&text, "Buckets").unwrap_or_else(|| panic!("{context}: no <Buckets>: {text}"))
++    };
++    let mut buckets = Vec::new();
++    let mut rest = section.as_str();
++    while let Some(start) = rest.find("<Bucket>") {
++        let after = &rest[start + "<Bucket>".len()..];
++        let end = after
++            .find("</Bucket>")
++            .unwrap_or_else(|| panic!("{context}: an unclosed <Bucket>: {text}"));
++        let one = &after[..end];
++        buckets.push(Listed {
++            name: element(one, "Name").unwrap_or_else(|| panic!("{context}: no <Name>: {one}")),
++            creation_date: element(one, "CreationDate"),
++        });
++        rest = &after[end + "</Bucket>".len()..];
++    }
++    Listing {
++        owner,
++        buckets,
++        token: element(&text, "ContinuationToken"),
++    }
++}
++
++/// The `LocationConstraint` of a `200` GetBucketLocation answer: the element's text, which is
++/// empty for `us-east-1`.
++fn location(reply: &Reply, context: &str) -> String {
++    reply.expect(200, None, context);
++    let text = reply.text();
++    let start = text
++        .find("<LocationConstraint")
++        .unwrap_or_else(|| panic!("{context}: not a LocationConstraint document: {text}"));
++    let rest = &text[start..];
++    let open_end = rest.find('>').expect("the element's start tag ends");
++    if rest[..open_end].ends_with('/') {
++        return String::new();
++    }
++    let inner = &rest[open_end + 1..];
++    let close = inner
++        .find("</LocationConstraint>")
++        .unwrap_or_else(|| panic!("{context}: an unclosed LocationConstraint: {text}"));
++    inner[..close].to_string()
++}
++
++/// `epoch_millis` as the RFC 3339 instant S3 renders a `CreationDate` in, to the whole second.
++fn rfc3339(epoch_millis: u64) -> String {
++    let secs = epoch_millis / 1_000;
++    let days = (secs / 86_400) as i64;
++    let sod = secs % 86_400;
++    // Howard Hinnant's civil-from-days.
++    let z = days + 719_468;
++    let era = z.div_euclid(146_097);
++    let doe = z.rem_euclid(146_097);
++    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
++    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
++    let mp = (5 * doy + 2) / 153;
++    let day = doy - (153 * mp + 2) / 5 + 1;
++    let month = if mp < 10 { mp + 3 } else { mp - 9 };
++    let year = yoe + era * 400 + i64::from(month <= 2);
++    format!(
++        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.000Z",
++        sod / 3_600,
++        (sod % 3_600) / 60,
++        sod % 60
++    )
++}
++
++/// `value` percent-encoded for a query string: everything but RFC 3986's unreserved characters.
++fn query_encode(value: &str) -> String {
++    value
++        .bytes()
++        .map(|b| {
++            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
++                (b as char).to_string()
++            } else {
++                format!("%{b:02X}")
++            }
++        })
++        .collect()
++}
++
++// ---- the wire -------------------------------------------------------------------------------
++
++fn amz_date() -> String {
++    // wall-clock exempt (test crate): a SigV4 request date must be the real clock the gateway
++    // checks a signature's freshness against; no lifecycle under test reads it.
++    #[allow(clippy::disallowed_methods)]
++    let now = SystemTime::now();
++    format_amz_date(now)
++}
++
++/// The head of a request signed as `signed`, with the headers `headers` beside the signed ones,
++/// ending in its blank line.
++fn head(
++    addr: SocketAddr,
++    method: &str,
++    path: &str,
++    query: &str,
++    signed: &SignedHeaders,
++    headers: &[(&str, &str)],
++) -> String {
++    let target = if query.is_empty() {
++        path.to_string()
++    } else {
++        format!("{path}?{query}")
++    };
++    let mut head = format!(
++        "{method} {target} HTTP/1.1\r\nhost: {addr}\r\nauthorization: {}\r\nx-amz-date: {}\r\n\
++         x-amz-content-sha256: {}\r\nconnection: close\r\n",
++        signed.authorization, signed.amz_date, signed.content_sha256,
++    );
++    for (name, value) in headers {
++        head.push_str(&format!("{name}: {value}\r\n"));
++    }
++    head.push_str("\r\n");
++    head
++}
++
++/// Write `head` and `body` to a fresh connection and read every byte the server sends before it
++/// closes. Bounded: a server that never closes fails the test instead of hanging it.
++async fn exchange(addr: SocketAddr, head: &str, body: &[u8]) -> Vec<u8> {
++    let talk = async {
++        let mut stream = TcpStream::connect(addr).await.expect("connect");
++        stream.write_all(head.as_bytes()).await.expect("write head");
++        stream.write_all(body).await.expect("write body");
++        let mut raw = Vec::new();
++        let _ = stream.read_to_end(&mut raw).await;
++        raw
++    };
++    tokio::time::timeout(HTTP_TIMEOUT, talk)
++        .await
++        .unwrap_or_else(|_| panic!("no end of the response within {HTTP_TIMEOUT:?}: {head}"))
++}
++
++fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
++    haystack.windows(needle.len()).position(|w| w == needle)
++}
++
++/// Parse one HTTP/1.1 response whose framing must prove the body whole: a `content-length`
++/// equal to the bytes received, or a chunked body that ends exactly at its final CRLF. A HEAD,
++/// `204` or `304` has no body at all. The rules of `s3_bucket_create_head.rs`'s parser; a test
++/// crate has no shared module to put it in.
++fn parse_response(raw: &[u8], head_only: bool) -> std::result::Result<Reply, String> {
++    let head_end = find(raw, b"\r\n\r\n").ok_or("no end of the header section")?;
++    let head = std::str::from_utf8(&raw[..head_end]).map_err(|e| format!("head: {e}"))?;
++    let mut lines = head.split("\r\n");
++    let status_line = lines.next().ok_or("empty response")?;
++    let mut parts = status_line.splitn(3, ' ');
++    if !matches!(parts.next(), Some("HTTP/1.1" | "HTTP/1.0")) {
++        return Err(format!("status line `{status_line}`: bad version"));
++    }
++    let status = parts
++        .next()
++        .filter(|code| code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()))
++        .and_then(|code| code.parse::<u16>().ok())
++        .ok_or_else(|| format!("status line `{status_line}`: bad status code"))?;
++    let mut content_length = None;
++    let mut chunked = false;
++    for line in lines {
++        let (name, value) = line
++            .split_once(':')
++            .ok_or_else(|| format!("header line `{line}` has no colon"))?;
++        let value = value.trim();
++        if name.eq_ignore_ascii_case("content-length") {
++            if content_length.is_some()
++                || value.is_empty()
++                || !value.bytes().all(|b| b.is_ascii_digit())
++            {
++                return Err(format!("bad or repeated content-length `{value}`"));
++            }
++            content_length = Some(
++                value
++                    .parse::<usize>()
++                    .map_err(|e| format!("content-length `{value}`: {e}"))?,
++            );
++        } else if name.eq_ignore_ascii_case("transfer-encoding") {
++            if chunked || !value.eq_ignore_ascii_case("chunked") {
++                return Err(format!(
++                    "unsupported or repeated transfer-encoding `{value}`"
++                ));
++            }
++            chunked = true;
++        }
++    }
++    let rest = &raw[head_end + 4..];
++    let bodyless = head_only || status == 204 || status == 304;
++    let body = if bodyless {
++        if !rest.is_empty() {
++            return Err(format!("{} bytes after a bodyless response", rest.len()));
++        }
++        Vec::new()
++    } else {
++        match (chunked, content_length) {
++            (true, Some(_)) => return Err("both chunked and content-length".to_string()),
++            (true, None) => decode_chunked(rest)?,
++            (false, Some(declared)) => {
++                if rest.len() != declared {
++                    return Err(format!(
++                        "content-length declared {declared} bytes, received {}",
++                        rest.len()
++                    ));
++                }
++                rest.to_vec()
++            }
++            (false, None) => {
++                return Err("neither content-length nor chunked: body length unprovable".into())
++            }
++        }
++    };
++    Ok(Reply { status, body })
++}
++
++/// Decode a chunked body that must end exactly at the final CRLF.
++fn decode_chunked(mut rest: &[u8]) -> std::result::Result<Vec<u8>, String> {
++    let mut body = Vec::new();
++    loop {
++        let line_end = find(rest, b"\r\n").ok_or("chunk-size line without CRLF (truncated)")?;
++        let line =
++            std::str::from_utf8(&rest[..line_end]).map_err(|e| format!("chunk size: {e}"))?;
++        let size_hex = line.split(';').next().unwrap_or_default();
++        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
++            return Err(format!("bad chunk-size line `{line}`"));
++        }
++        let size = usize::from_str_radix(size_hex, 16)
++            .map_err(|e| format!("chunk-size line `{line}`: {e}"))?;
++        rest = &rest[line_end + 2..];
++        if size == 0 {
++            break;
++        }
++        let framed = size
++            .checked_add(2)
++            .filter(|&framed| rest.len() >= framed)
++            .ok_or_else(|| format!("chunk of {size} bytes truncated"))?;
++        if &rest[size..framed] != b"\r\n" {
++            return Err("chunk data not followed by CRLF".to_string());
++        }
++        body.extend_from_slice(&rest[..size]);
++        rest = &rest[framed..];
++    }
++    loop {
++        let line_end =
++            find(rest, b"\r\n").ok_or("chunked body lacks its final CRLF (truncated)")?;
++        if line_end == 0 {
++            rest = &rest[2..];
++            break;
++        }
++        rest = &rest[line_end + 2..];
++    }
++    if !rest.is_empty() {
++        return Err(format!("{} bytes after the chunked body", rest.len()));
++    }
++    Ok(body)
++}
++
++// ---- the legs -------------------------------------------------------------------------------
++
++/// (A) With no bucket, ListBuckets is a `200` with an empty `Buckets`.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_no_buckets_lists_empty() {
++    let served = start().await;
++    let listed = listing(&served.get("/", "").await, "(A) no buckets");
++    assert!(
++        listed.buckets.is_empty(),
++        "(A) no buckets: {:?}",
++        listed.buckets
++    );
++    assert!(listed.token.is_none(), "(A) no buckets: no token");
++    assert!(!listed.owner.is_empty(), "(A) the owner has an ID");
++}
++
++/// (A) Buckets created `ccc`, `aaa`, `bbb` list sorted, each with its record's creation time,
++/// under one owner on every call.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_buckets_list_sorted_with_their_creation_dates() {
++    let served = start().await;
++    for name in ["ccc", "aaa", "bbb"] {
++        served.create(name).await;
++    }
++    let first = listing(&served.get("/", "").await, "(A) first call");
++    assert_eq!(first.names(), ["aaa", "bbb", "ccc"], "(A) sorted by name");
++    assert!(first.token.is_none(), "(A) one page: no token");
++    for bucket in &first.buckets {
++        let created = served.store.created_millis(&bucket.name).await;
++        assert_eq!(
++            bucket.creation_date.as_deref(),
++            Some(rfc3339(created).as_str()),
++            "(A) {}'s CreationDate is its record's",
++            bucket.name
++        );
++    }
++    let second = listing(&served.get("/", "").await, "(A) second call");
++    assert_eq!(second.names(), first.names(), "(A) the same list again");
++    assert_eq!(
++        second.owner, first.owner,
++        "(A) the owner is the same on every call"
++    );
++    assert!(!first.owner.is_empty(), "(A) the owner has an ID");
++}
++
++/// (A) A real SDK parses the same listing, dates included, and its paginator walks it a page of
++/// one at a time, to the end, without loss or repetition.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_a_real_sdk_reads_the_listing_page_by_page() {
++    let served = start().await;
++    for name in ["ccc", "aaa", "bbb"] {
++        served.create(name).await;
++    }
++    let listed = served
++        .sdk()
++        .list_buckets()
++        .send()
++        .await
++        .expect("(A) the SDK's ListBuckets");
++    let names: Vec<&str> = listed
++        .buckets()
++        .iter()
++        .map(|bucket| bucket.name().unwrap_or_default())
++        .collect();
++    assert_eq!(
++        names,
++        ["aaa", "bbb", "ccc"],
++        "(A) the SDK reads them sorted"
++    );
++    for bucket in listed.buckets() {
++        let name = bucket.name().unwrap_or_default();
++        let created = served.store.created_millis(name).await;
++        let read = bucket
++            .creation_date()
++            .unwrap_or_else(|| panic!("(A) {name} has a CreationDate"));
++        assert_eq!(
++            read.secs(),
++            i64::try_from(created / 1_000).expect("a creation time in range"),
++            "(A) {name}'s CreationDate is its record's, to the second"
++        );
++    }
++    assert!(
++        listed.continuation_token().is_none(),
++        "(A) one page: no token"
++    );
++    assert!(
++        listed.owner().and_then(|owner| owner.id()).is_some(),
++        "(A) the SDK reads an owner ID"
++    );
++    let pages = served.sdk_pages(1).await.expect("(A) the SDK's pages");
++    assert_eq!(
++        pages,
++        [["aaa"], ["bbb"], ["ccc"]],
++        "(A) the SDK's paginator, one bucket a page"
++    );
++}
++
++/// (B) Objects and a multipart session are never buckets, and a bucket whose name is a prefix of
++/// another's is listed once, beside it.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn b_only_bucket_records_are_buckets() {
++    let served = start().await;
++    served.create("abc").await;
++    served.create("abcd").await;
++    for path in ["/abc/object", "/abc/nested/key", "/abcd/x"] {
++        let put = served.send("PUT", path, "", b"bytes").await;
++        put.expect(200, None, &format!("(B) PUT {path}"));
++    }
++    let before = served.store.all_records().await.len();
++    let created = served
++        .gateway
++        .create_multipart_upload("abc", "upload/key", None)
++        .await
++        .expect("create a multipart upload");
++    assert!(
++        matches!(created, MultipartCreateAnswer::Created { .. }),
++        "(B) the multipart session was created: {created:?}"
++    );
++    // The fixture holds what must not be listed: records beside the two bucket records, the
++    // multipart session's among them.
++    let records = served.store.all_records().await;
++    assert!(
++        records.len() > before,
++        "(B) the multipart session wrote records"
++    );
++    let others = records
++        .iter()
++        .filter(|(key, _)| !key.starts_with(b"bucket:"))
++        .count();
++    assert!(
++        others > 0,
++        "(B) the store holds records that are not buckets"
++    );
++    let listed = listing(&served.get("/", "").await, "(B)");
++    assert_eq!(
++        listed.names(),
++        ["abc", "abcd"],
++        "(B) exactly the buckets, once each"
++    );
++}
++
++/// (B) A listing the store cannot finish is an error, never a partial or empty list.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn b_a_listing_the_store_cannot_finish_is_an_internal_error() {
++    let served = start().await;
++    served.create("aaa").await;
++    served.store.fail_bucket_scans.store(true, Ordering::SeqCst);
++    let reply = served.get("/", "").await;
++    reply.expect(500, Some("InternalError"), "(B) the scan failed");
++    assert!(
++        !reply.is_bucket_document(),
++        "(B) no listing: {}",
++        reply.text()
++    );
++}
++
++/// (B) A record that is not what its key says fails the listing: it is neither listed under
++/// either name nor skipped.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn b_a_record_unlike_its_key_is_an_internal_error() {
++    let served = start().await;
++    served.create("aaa").await;
++    served
++        .store
++        .put_raw("bucket:zzz", r#"{"name":"yyy","created_millis":0}"#)
++        .await;
++    let reply = served.get("/", "").await;
++    reply.expect(
++        500,
++        Some("InternalError"),
++        "(B) a record naming another bucket",
++    );
++    assert!(
++        !reply.is_bucket_document(),
++        "(B) no listing: {}",
++        reply.text()
++    );
++}
++
++/// (B) A stored name S3's naming rules forbid, written outside the S3 surface, is listed as it is
++/// stored when XML can carry it: escaped so an SDK reads back exactly that name.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn b_a_stored_name_xml_can_carry_reads_back_as_stored() {
++    let served = start().await;
++    served.create("aaa").await;
++    let stored = ["a&b", "c<d>\"e'", "cr\rlf\ttab"];
++    served.store.put_buckets(&stored.map(str::to_string)).await;
++    let listed = served
++        .sdk()
++        .list_buckets()
++        .send()
++        .await
++        .expect("(B) the SDK's ListBuckets parses the listing");
++    let names: Vec<&str> = listed
++        .buckets()
++        .iter()
++        .map(|bucket| bucket.name().unwrap_or_default())
++        .collect();
++    assert_eq!(
++        names,
++        ["a&b", "aaa", "c<d>\"e'", "cr\rlf\ttab"],
++        "(B) every name reads back as stored, in name order"
++    );
++}
++
++/// (B) A stored name no ListBuckets page can carry, one holding a character XML 1.0 cannot carry
++/// or the empty one, fails the page that would name it: never a `200` an SDK cannot parse, never
++/// the bucket left out, and never a page that ends in an empty token, which an SDK reads as the
++/// last page.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn b_a_stored_name_no_page_can_carry_is_an_internal_error() {
++    for stored in ["a\u{1}b", ""] {
++        let served = start().await;
++        served.create("aaa").await;
++        served.create("bbb").await;
++        served.store.put_buckets(&[stored.to_string()]).await;
++        let context = format!("(B) a bucket named {stored:?}");
++        for query in ["", "max-buckets=1"] {
++            let reply = served.get("/", query).await;
++            reply.expect(500, Some("InternalError"), &format!("{context}, ?{query}"));
++            assert!(
++                !reply.is_bucket_document() && !reply.body.contains(&0x01),
++                "{context}, ?{query}: {}",
++                reply.text()
++            );
++        }
++        let pages = served.sdk_pages(1).await;
++        assert!(
++            pages.is_err(),
++            "{context}: the SDK's paginator ends in an error, never in a short list: {pages:?}"
++        );
++    }
++}
++
++/// (C) `max-buckets` and `continuation-token` are served or refused, never ignored.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn c_paging_parameters_are_never_silently_ignored() {
++    let served = start().await;
++    for name in ["aaa", "bbb", "ccc"] {
++        served.create(name).await;
++    }
++    let first = served.get("/", "max-buckets=1").await;
++    if first.status == 501 {
++        first.expect(501, Some("NotImplemented"), "(C) max-buckets refused");
++        assert!(
++            first.text().contains("max-buckets"),
++            "(C) the refusal names max-buckets: {}",
++            first.text()
++        );
++        let token = served.get("/", "continuation-token=YWFh").await;
++        token.expect(
++            501,
++            Some("NotImplemented"),
++            "(C) continuation-token refused",
++        );
++        assert!(
++            token.text().contains("continuation-token"),
++            "(C) the refusal names continuation-token: {}",
++            token.text()
++        );
++        return;
++    }
++    // Served: walk every page, one bucket each, following the tokens.
++    let mut page = listing(&first, "(C) page 1");
++    let mut seen = Vec::new();
++    let mut pages = 1;
++    loop {
++        assert_eq!(page.buckets.len(), 1, "(C) page {pages} holds one bucket");
++        seen.extend(page.names().into_iter().map(str::to_string));
++        let Some(token) = page.token.take() else {
++            break;
++        };
++        assert!(pages < 3, "(C) a page after the last bucket: token {token}");
++        pages += 1;
++        let query = format!("continuation-token={}&max-buckets=1", query_encode(&token));
++        page = listing(&served.get("/", &query).await, &format!("(C) page {pages}"));
++    }
++    assert_eq!(seen, ["aaa", "bbb", "ccc"], "(C) no loss, no repetition");
++    // A token alone resumes too, to the end.
++    let first = listing(&served.get("/", "max-buckets=1").await, "(C) again");
++    let token = first.token.expect("(C) a token after the first page");
++    let rest = listing(
++        &served
++            .get("/", &format!("continuation-token={}", query_encode(&token)))
++            .await,
++        "(C) token alone",
++    );
++    assert_eq!(
++        rest.names(),
++        ["bbb", "ccc"],
++        "(C) the token resumes after aaa"
++    );
++    // A token this gateway cannot have issued is never read as "from the top".
++    let bogus = served.get("/", "continuation-token=not%20a%20token").await;
++    assert!(
++        matches!(bogus.status, 400 | 501),
++        "(C) a bogus token is refused: {} {}",
++        bogus.status,
++        bogus.text()
++    );
++    assert!(!bogus.is_bucket_document(), "(C) {}", bogus.text());
++}
++
++/// (C) A request that resumes from a token without a `max-buckets` gets S3's default page of
++/// 10,000 and a token past it, never the whole rest of the list.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn c_a_token_alone_gets_a_page_of_ten_thousand() {
++    const BUCKETS: usize = 10_002;
++    let served = start().await;
++    let all: Vec<String> = (0..BUCKETS).map(|i| format!("b{i:05}")).collect();
++    served.store.put_buckets(&all).await;
++    let first = listing(
++        &served.get("/", "max-buckets=1").await,
++        "(C) the first page",
++    );
++    assert_eq!(first.names(), [all[0].as_str()], "(C) the first page");
++    let token = first
++        .token
++        .clone()
++        .expect("(C) a token after the first page");
++    let second = listing(
++        &served
++            .get("/", &format!("continuation-token={}", query_encode(&token)))
++            .await,
++        "(C) a token alone",
++    );
++    assert_eq!(
++        second.buckets.len(),
++        10_000,
++        "(C) a token alone gets a page of 10,000"
++    );
++    let token = second
++        .token
++        .clone()
++        .expect("(C) a token after a page of 10,000 with one bucket left");
++    let third = listing(
++        &served
++            .get("/", &format!("continuation-token={}", query_encode(&token)))
++            .await,
++        "(C) the last page",
++    );
++    assert!(third.token.is_none(), "(C) the last page has no token");
++    let seen: Vec<&str> = [first.names(), second.names(), third.names()].concat();
++    assert_eq!(seen, all, "(C) every bucket once, in order");
++}
++
++/// (C) The service path refuses every key it does not take: a subresource, `location` and a
++/// multipart key as the classifier answers them anywhere, an unimplemented filter `501` naming
++/// it, and a malformed or repeated page key `400`. None is answered with the listing.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn c_the_service_path_refuses_what_it_does_not_take() {
++    let served = start().await;
++    served.create("aaa").await;
++    served.create("bbb").await;
++    // (query, status, code, a word the message must name)
++    let cases: [(&str, u16, &str, &str); 17] = [
++        ("acl", 501, "NotImplemented", "acl"),
++        ("%61cl", 501, "NotImplemented", "acl"),
++        ("location", 501, "NotImplemented", "location"),
++        ("%6Cocation", 501, "NotImplemented", "location"),
++        ("uploads", 400, "InvalidArgument", "uploads"),
++        ("uploadId=u", 400, "InvalidArgument", "uploadId"),
++        ("prefix=a", 501, "NotImplemented", "prefix"),
++        ("prefix=", 501, "NotImplemented", "prefix"),
++        (
++            "bucket-region=us-east-1",
++            501,
++            "NotImplemented",
++            "bucket-region",
++        ),
++        ("max-buckets=0", 400, "InvalidArgument", "max-buckets"),
++        ("max-buckets=10001", 400, "InvalidArgument", "max-buckets"),
++        ("max-buckets=%2B1", 400, "InvalidArgument", "max-buckets"),
++        ("max-buckets=01", 400, "InvalidArgument", "max-buckets"),
++        (
++            "max-buckets=1&max-buckets=2",
++            400,
++            "InvalidArgument",
++            "max-buckets",
++        ),
++        (
++            "continuation-token=",
++            400,
++            "InvalidArgument",
++            "continuation-token",
++        ),
++        (
++            "continuation-token=not%20a%20token",
++            400,
++            "InvalidArgument",
++            "continuation-token",
++        ),
++        (
++            "continuation-token=YWFh&continuation-token=YmJi",
++            400,
++            "InvalidArgument",
++            "continuation-token",
++        ),
++    ];
++    for (query, status, code, named) in cases {
++        let context = format!("(C) GET /?{query}");
++        let reply = served.get("/", query).await;
++        reply.expect(status, Some(code), &context);
++        let message = reply.element("Message").unwrap_or_default();
++        assert!(
++            message.contains(named),
++            "{context}: the message names `{named}`: {message}"
++        );
++        assert!(!reply.is_bucket_document(), "{context}: {}", reply.text());
++    }
++}
++
++/// (D) GetBucketLocation in `us-east-1`: an empty constraint, the encoded key alike, and
++/// `NoSuchBucket` on an absent bucket.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn d_location_in_us_east_1_is_empty() {
++    let served = start().await;
++    served.create("aaa").await;
++    let plain = served.get("/aaa", "location").await;
++    assert_eq!(
++        location(&plain, "(D) ?location"),
++        "",
++        "(D) us-east-1 is empty"
++    );
++    let encoded = served.get("/aaa", "%6Cocation").await;
++    assert_eq!(
++        location(&encoded, "(D) ?%6Cocation"),
++        "",
++        "(D) the encoded key is the same request"
++    );
++    let slash = served.get("/aaa/", "location").await;
++    assert_eq!(location(&slash, "(D) /aaa/?location"), "");
++    let absent = served.get("/zzz", "location").await;
++    absent.expect(404, Some("NoSuchBucket"), "(D) an absent bucket");
++    let absent = served.get("/zzz", "%6Cocation").await;
++    absent.expect(404, Some("NoSuchBucket"), "(D) an absent bucket, encoded");
++}
++
++/// (D) GetBucketLocation elsewhere names the configured region.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn d_location_names_the_configured_region() {
++    let served = start_in(EU_WEST_1).await;
++    served.create("aaa").await;
++    let reply = served.get("/aaa", "location").await;
++    assert_eq!(location(&reply, "(D) eu-west-1"), EU_WEST_1);
++    let absent = served.get("/zzz", "location").await;
++    absent.expect(404, Some("NoSuchBucket"), "(D) an absent bucket");
++}
++
++/// (D) A real SDK reads the location: the configured region by name, and no constraint for
++/// `us-east-1`.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn d_a_real_sdk_reads_the_location() {
++    for (region, expected) in [(EU_WEST_1, EU_WEST_1), (US_EAST_1, "")] {
++        let served = start_in(region).await;
++        served.create("aaa").await;
++        let read = served
++            .sdk()
++            .get_bucket_location()
++            .bucket("aaa")
++            .send()
++            .await
++            .unwrap_or_else(|e| panic!("(D) the SDK's GetBucketLocation in {region}: {e:?}"));
++        assert_eq!(
++            read.location_constraint().map_or("", |c| c.as_str()),
++            expected,
++            "(D) the SDK reads the location in {region}"
++        );
++    }
++}
++
++/// (D) A bucket record the store cannot read is an error, never `NoSuchBucket`: the client must
++/// not be told an existing bucket is absent, nor an absent one, while the store cannot say.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn d_a_location_the_store_cannot_read_is_an_internal_error() {
++    let served = start().await;
++    served.create("aaa").await;
++    served.store.fail_bucket_gets.store(true, Ordering::SeqCst);
++    for path in ["/aaa", "/zzz"] {
++        let context = format!("(D) GET {path}?location, the read failed");
++        let reply = served.get(path, "location").await;
++        reply.expect(500, Some("InternalError"), &context);
++        assert!(!reply.is_bucket_document(), "{context}: {}", reply.text());
++    }
++    served.store.fail_bucket_gets.store(false, Ordering::SeqCst);
++    let reply = served.get("/aaa", "location").await;
++    assert_eq!(
++        location(&reply, "(D) the read succeeds again"),
++        "",
++        "(D) us-east-1 is empty"
++    );
++}
++
++/// (E) The other bucket subresources stay refused (a regression guard, green on the base too).
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn e_other_subresources_stay_refused() {
++    let served = start().await;
++    served.create("aaa").await;
++    for query in ["acl", "policy", "versioning"] {
++        let reply = served.get("/aaa", query).await;
++        reply.expect(501, Some("NotImplemented"), &format!("(E) ?{query}"));
++        assert!(
++            !reply.is_bucket_document(),
++            "(E) ?{query}: {}",
++            reply.text()
++        );
++    }
++}
++
++/// (F) `location` never outranks another selector (a denylisted key, a multipart key,
++/// ListObjectsV2's `list-type`, or a key no list names, in any spelling), nor reaches another
++/// method or an object path.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn f_location_never_outranks_another_selector() {
++    let served = start().await;
++    served.create("aaa").await;
++    let put = served.send("PUT", "/aaa/k", "", b"bytes").await;
++    put.expect(200, None, "(F) PUT /aaa/k");
++    // (method, path, query, status, code)
++    let cases: [(&str, &str, &str, u16, &str); 22] = [
++        ("GET", "/aaa", "location&acl", 501, "NotImplemented"),
++        ("GET", "/aaa", "acl&location", 501, "NotImplemented"),
++        ("GET", "/aaa", "location&%61cl", 501, "NotImplemented"),
++        ("GET", "/aaa", "%6Cocation&acl", 501, "NotImplemented"),
++        ("GET", "/aaa", "location&uploads", 400, "InvalidArgument"),
++        ("GET", "/aaa", "uploads&location", 400, "InvalidArgument"),
++        (
++            "GET",
++            "/aaa",
++            "%6Cocation&upload%73",
++            400,
++            "InvalidArgument",
++        ),
++        (
++            "GET",
++            "/aaa",
++            "location&list-type=2",
++            400,
++            "InvalidArgument",
++        ),
++        (
++            "GET",
++            "/aaa",
++            "list-type=2&location",
++            400,
++            "InvalidArgument",
++        ),
++        (
++            "GET",
++            "/aaa",
++            "location&%6Cist-type=2",
++            400,
++            "InvalidArgument",
++        ),
++        (
++            "GET",
++            "/aaa",
++            "%6Cocation&list-type=2",
++            400,
++            "InvalidArgument",
++        ),
++        // A key no list names beside it: a bucket configuration S3 added after the denylist
++        // was written. GetBucketLocation takes no such key, so it is refused, never ignored.
++        ("GET", "/aaa", "location&abac", 501, "NotImplemented"),
++        ("GET", "/aaa", "abac&location", 501, "NotImplemented"),
++        ("GET", "/aaa", "location&session", 501, "NotImplemented"),
++        ("GET", "/aaa", "location&%73ession", 501, "NotImplemented"),
++        (
++            "GET",
++            "/aaa",
++            "%6Cocation&metadataConfiguration",
++            501,
++            "NotImplemented",
++        ),
++        (
++            "GET",
++            "/aaa",
++            "location&x-id=GetBucketLocation&abac",
++            501,
++            "NotImplemented",
++        ),
++        // One that is not printable ASCII is refused all the same, in a well-formed document.
++        ("GET", "/aaa", "location&a%01b", 501, "NotImplemented"),
++        ("PUT", "/aaa", "location", 501, "NotImplemented"),
++        ("DELETE", "/aaa", "location", 501, "NotImplemented"),
++        ("GET", "/aaa/k", "location", 501, "NotImplemented"),
++        ("POST", "/aaa", "delete&location", 501, "NotImplemented"),
++    ];
++    for (method, path, query, status, code) in cases {
++        let context = format!("(F) {method} {path}?{query}");
++        let reply = served.send(method, path, query, b"").await;
++        reply.expect(status, Some(code), &context);
++        assert!(!reply.is_bucket_document(), "{context}: {}", reply.text());
++        assert!(
++            !reply.body.contains(&0x01),
++            "{context}: the client's control character is echoed: {}",
++            reply.text()
++        );
++    }
++    // The bucket and the object are still there: nothing above wrote or deleted.
++    let listed = listing(&served.get("/", "").await, "(F) afterwards");
++    assert_eq!(listed.names(), ["aaa"], "(F) the bucket is intact");
++    let get = served.get("/aaa/k", "").await;
++    assert_eq!(
++        (get.status, get.body.as_slice()),
++        (200, &b"bytes"[..]),
++        "(F) the object is intact"
++    );
++}
+diff --git a/crates/validate/src/matrix.rs b/crates/validate/src/matrix.rs
+index df8b5f0..a44fff8 100644
+--- a/crates/validate/src/matrix.rs
++++ b/crates/validate/src/matrix.rs
+@@ -278,14 +278,15 @@ const fn invalid(operation: Operation, cites: &'static str) -> Row {
+ 
+ use Operation as Op;
+ 
+-/// The multipart and `?location` refusals come from the subresource denylist at `:410-422`.
++/// The multipart refusals came from the subresource denylist at `:410-422`.
+ /// Until the first `0.1.0` release this profile describes `main` and is edited in place (0017
+ /// §3; every untagged build reports `0.0.0+git.<sha>`, so no second pre-release profile could
+ /// be selected). The six multipart rows moved to `supported, not checked (#750)` as #508's
+ /// children served them: `CreateMultipartUpload` and `AbortMultipartUpload` with #668,
+ /// `ListMultipartUploads` with #1193, `UploadPart` and `ListParts` with #1194, and
+ /// `CompleteMultipartUpload` with #670. `CreateBucket` and `HeadBucket` moved to `supported, not
+-/// checked (#735)` when #1221 served them, by the same precedent.
++/// checked (#735)` when #1221 served them, by the same precedent, and `ListBuckets` and
++/// `GetBucketLocation` when #1222 served them.
+ const PRE_0_1_ROWS: &[Row] = &[
+     Row::required(Op::PutObject, gw!("2008 (put_object_response :3401-3404)")),
+     Row::required(Op::GetObject, gw!("2017 (serve_get :2469)")),
+@@ -324,10 +325,10 @@ const PRE_0_1_ROWS: &[Row] = &[
+         750,
+         gw!("1797-1804 (bucket ?uploads)"),
+     ),
+-    nimpl(
++    Row::not_checked(
+         Op::GetBucketLocation,
+-        511,
+-        gw!("1797-1804 (bucket ?location)"),
++        735,
++        gw!("1797-1804 (bucket ?location: GetBucketLocation)"),
+     ),
+     Row::not_checked(
+         Op::CreateBucket,
+@@ -335,7 +336,11 @@ const PRE_0_1_ROWS: &[Row] = &[
+         gw!("1809-1815 (bucket path, PUT: CreateBucket)"),
+     ),
+     invalid(Op::DeleteBucket, gw!("1809-1815 (bucket path, DELETE)")),
+-    invalid(Op::ListBuckets, gw!("1819-1826 (root path /)")),
++    Row::not_checked(
++        Op::ListBuckets,
++        735,
++        gw!("1819-1826 (root path /: ListBuckets)"),
++    ),
+     Row::not_checked(
+         Op::HeadBucket,
+         735,
+diff --git a/crates/validate/src/smoke/sim.rs b/crates/validate/src/smoke/sim.rs
+index 313200f..3a47781 100644
+--- a/crates/validate/src/smoke/sim.rs
++++ b/crates/validate/src/smoke/sim.rs
+@@ -1133,7 +1133,7 @@ fn the_profile_refuses_every_probe_the_simulation_answers() {
+     // not checked` row's probe is never sent (`Smoke::probes`), so the simulation never answers
+     // it: `CreateMultipartUpload` and `AbortMultipartUpload` since #668, `ListMultipartUploads`
+     // since #1193, `UploadPart` and `ListParts` since #1194, `CreateBucket` and `HeadBucket`
+-    // since #1221.
++    // since #1221, `ListBuckets` and `GetBucketLocation` since #1222.
+     let profile = profile();
+     for probe in super::probes(PREFIX, "src", &super::probe_bucket("sim-run")) {
+         let operation: Operation = super::operation_of(&probe);
+diff --git a/crates/validate/tests/capability_matrix.rs b/crates/validate/tests/capability_matrix.rs
+index d99f393..4973d32 100644
+--- a/crates/validate/tests/capability_matrix.rs
++++ b/crates/validate/tests/capability_matrix.rs
+@@ -332,15 +332,16 @@ fn pre_0_1_declares_exactly_todays_rows() {
+         (AbortMultipartUpload, served),
+         (ListParts, served),
+         (ListMultipartUploads, served),
+-        (GetBucketLocation, unsupported(511, 501, NIMPL)),
++        (GetBucketLocation, bucket_served),
+         (CreateBucket, bucket_served),
+         (DeleteBucket, invalid),
+-        (ListBuckets, invalid),
++        (ListBuckets, bucket_served),
+         (HeadBucket, bucket_served),
+     ];
+     // Exactly these rows, in any order: `supported, not checked` the six multipart verbs, the
+     // two session verbs #668 serves, the upload listing #1193 serves, the two part verbs #1194
+-    // serves, and Complete #670 serves; and (#735) the two bucket verbs #1221 serves.
++    // serves, and Complete #670 serves; and (#735) the two bucket verbs #1221 serves and the two
++    // #1222 serves.
+     let rows = PRE_0_1.rows();
+     let mut got: Vec<_> = rows.iter().map(|r| (r.operation, r.expected)).collect();
+     got.sort_by_key(|(op, _)| *op);
+@@ -356,9 +357,7 @@ fn pre_0_1_declares_exactly_todays_rows() {
+     }
+     let refusals = [
+         (CopyObject, ":1865-1871"),
+-        (GetBucketLocation, ":1797-1804"),
+         (DeleteBucket, ":1809-1815"),
+-        (ListBuckets, ":1819-1826"),
+         (DeleteObject, ":2026-2028"),
+         (DeleteObjects, ":1766-1788"),
+     ];
+@@ -721,15 +720,10 @@ fn a_no_body_row_passes_on_its_status_with_no_body_only() {
+ #[test]
+ fn any_2xx_to_an_unsupported_row_is_unexpected_support() {
+     // No multipart row is unsupported any more: since #670 serves `CompleteMultipartUpload`, the
+-    // last of the six is `supported, not checked`, and `GetBucketLocation` is the `501` row here.
+-    // Nor is `HeadBucket` since #1221: the no-body refusal is [`CHECKED`]'s row.
+-    for r in [
+-        row(CopyObject),
+-        row(GetBucketLocation),
+-        row(ListBuckets),
+-        row(DeleteBucket),
+-        no_body_row(),
+-    ] {
++    // last of the six is `supported, not checked`, and `CopyObject` is the `501` row here.
++    // Nor is `HeadBucket` since #1221: the no-body refusal is [`CHECKED`]'s row. Nor are
++    // `GetBucketLocation` and `ListBuckets` since #1222.
++    for r in [row(CopyObject), row(DeleteBucket), no_body_row()] {
+         let op = r.operation;
+         // A 2xx head, whatever the body did after: nothing, cut, unreadable, a clean <Error>.
+         for answer in [
+@@ -752,7 +746,7 @@ fn any_2xx_to_an_unsupported_row_is_unexpected_support() {
+             );
+         }
+     }
+-    fails(other(GetBucketLocation, just(200)), UnexpectedSupport);
++    fails(other(DeleteBucket, just(200)), UnexpectedSupport);
+     fails(other(CopyObject, body(200, cutn(3))), UnexpectedSupport);
+     // A typed exercise of a row a profile declares `unsupported` is judged the same way.
+     const PUT_UNSUPPORTED: Row = Row::unsupported(PutObject, 1, 501, NIMPL, "test");
+diff --git a/crates/validate/tests/s3_client_smoke_verbs.rs b/crates/validate/tests/s3_client_smoke_verbs.rs
+index 15c72c0..c3a3e91 100644
+--- a/crates/validate/tests/s3_client_smoke_verbs.rs
++++ b/crates/validate/tests/s3_client_smoke_verbs.rs
+@@ -1004,8 +1004,11 @@ struct ProbeCase {
+     /// What the request's body must be, the framing off.
+     body: SentBody,
+     status: u16,
+-    /// The S3 error code the answer carries; `None` for a success with no body.
++    /// The S3 error code the answer carries; `None` for a success.
+     code: Option<ErrorCode>,
++    /// For a success with a document: text the document must contain. `None` for a success
++    /// with no body, or an error.
++    document: Option<String>,
+ }
+ 
+ impl ProbeCase {
+@@ -1086,6 +1089,7 @@ fn probe_cases() -> Vec<ProbeCase> {
+         body: SentBody::Empty,
+         status,
+         code: Some(code),
++        document: None,
+     };
+     let with_upload_id = [("uploadId", UPLOAD_ID)];
+     vec![
+@@ -1163,14 +1167,20 @@ fn probe_cases() -> Vec<ProbeCase> {
+             503,
+             service_unavailable(),
+         ),
+-        case(
+-            Probe::GetBucketLocation,
+-            "GET",
+-            &bucket_path,
+-            &[("location", "")],
+-            501,
+-            not_implemented(),
+-        ),
++        // Served since #1222: the probed bucket's record is seeded, and the gateway is in
++        // `us-east-1`, which S3 renders as an empty constraint.
++        ProbeCase {
++            code: None,
++            document: Some("\"></LocationConstraint>".to_string()),
++            ..case(
++                Probe::GetBucketLocation,
++                "GET",
++                &bucket_path,
++                &[("location", "")],
++                200,
++                ErrorCode::NoBody,
++            )
++        },
+         // Served since #1221: a name S3's rules forbid is refused by those rules.
+         case(
+             Probe::CreateBucket {
+@@ -1192,7 +1202,12 @@ fn probe_cases() -> Vec<ProbeCase> {
+             400,
+             invalid_request(),
+         ),
+-        case(Probe::ListBuckets, "GET", "/", &[], 400, invalid_request()),
++        // Served since #1222: the one seeded bucket, listed.
++        ProbeCase {
++            code: None,
++            document: Some(format!("<Buckets><Bucket><Name>{BUCKET}</Name>")),
++            ..case(Probe::ListBuckets, "GET", "/", &[], 200, ErrorCode::NoBody)
++        },
+         // Served since #1221: the probed bucket's record is seeded, so it exists, and the
+         // answer is a `200` with no body.
+         ProbeCase {
+@@ -1279,14 +1294,21 @@ async fn probe_reaches_the_gateway(
+                 assert_eq!(message, &None, "{name}: no body, so no message");
+             }
+         }
+-        (None, Outcome::Success { body }) => {
+-            assert!(
++        (None, Outcome::Success { body }) => match &case.document {
++            None => assert!(
+                 body.is_empty(),
+                 "{name}: a success with no body: {answer:?}"
+-            );
+-        }
++            ),
++            Some(text) => {
++                let document = String::from_utf8_lossy(body);
++                assert!(
++                    document.contains(text.as_str()),
++                    "{name}: the success document carries `{text}`: {document}"
++                );
++            }
++        },
+         (Some(_), other) => panic!("{name}: not an S3 error response: {other:?}"),
+-        (None, other) => panic!("{name}: not a success with no body: {other:?}"),
++        (None, other) => panic!("{name}: not a success: {other:?}"),
+     }
+     assert_gateway_answered(&answer, name);
+ }
+diff --git a/crates/validate/tests/smoke_loopback.rs b/crates/validate/tests/smoke_loopback.rs
+index a93c2a0..05db3d4 100644
+--- a/crates/validate/tests/smoke_loopback.rs
++++ b/crates/validate/tests/smoke_loopback.rs
+@@ -27,7 +27,7 @@
+ //!   lines), the forms the client frames a body by, passes too.
+ //! * **(B)** a wrong success fails the run (exit 4, FAIL): the relay answers `CopyObject` 200 with
+ //!   a `<CopyObjectResult>` (the key it named left in place, nothing sent after it); answers
+-//!   `GetBucketLocation` with a 200 head and cuts the body; flips one byte of a whole GET's body;
++//!   `CopyObject` with a 200 head and cuts the body; flips one byte of a whole GET's body;
+ //!   flips one byte of a 206 body; answers the 64 KiB object's whole GET, and its ranged GET,
+ //!   with a correctly framed 64 MiB body, which the client stops reading one byte past the
+ //!   object or the span. After a wrong body the run sends nothing more, and every object it
+@@ -1986,11 +1986,14 @@ async fn b_a_copy_object_answered_200_is_unexpected_support() {
+ }
+ 
+ #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+-async fn b_a_get_bucket_location_200_cut_mid_body_is_still_unexpected_support() {
++async fn b_a_document_probe_200_cut_mid_body_is_still_unexpected_support() {
++    // `CopyObject`, the `unsupported` row whose S3 success is a document. Until #1222 this leg cut
++    // `GetBucketLocation`'s answer; that row is `supported, not checked (#735)` now, so smoke no
++    // longer sends its probe.
+     let run_id = "smoke-b2";
+     let gateway = start_gateway(BUILD, run_id).await;
+     let policy: Policy = Arc::new(|request: &Request| {
+-        if request.operation() == Operation::GetBucketLocation {
++        if request.operation() == Operation::CopyObject {
+             // A 200 head declaring 200 bytes, 40 of them, then the connection closed.
+             let mut cut = answer(
+                 "200 OK",
+@@ -2006,7 +2009,7 @@ async fn b_a_get_bucket_location_200_cut_mid_body_is_still_unexpected_support()
+     let relay = Relay::start(gateway.addr, policy).await;
+     let ran = smoke(&relay, run_id, &[], &[]).await;
+     ran.expect_code(EXIT_FAIL, "(B)(ii)");
+-    ran.expect_in_output("fatal: unexpected-support on GetBucketLocation", "(B)(ii)");
++    ran.expect_in_output("fatal: unexpected-support on CopyObject", "(B)(ii)");
+     assert!(
+         !ran.both().contains("INCONCLUSIVE"),
+         "(B)(ii): a 2xx head is never read as INCONCLUSIVE:\n{}",
+diff --git a/docs/design/architecture/05-building-block-view.md b/docs/design/architecture/05-building-block-view.md
+index 1c56400..b5a32e1 100644
+--- a/docs/design/architecture/05-building-block-view.md
++++ b/docs/design/architecture/05-building-block-view.md
+@@ -134,9 +134,9 @@ Stateless protocol translators. They hold no durable state, scale horizontally,
+ | WebDAV / Drive | Rust | The consumer Drive surface: sync, sharing links, web UI |
+ | Native SDK | gRPC + prost | The real interface; streaming reads, atomic commit, append, CAS |
+ 
+-The S3 gateway names no concrete backend. `gateway-s3` is generic over the gateway seam in `gateway-core`, and `wyrd-server`'s `Gateway` implements that seam at the composition root (ADR-0010). The seam is `ObjectGateway` (streaming object PUT, GET and ranged GET, HEAD, DELETE) plus narrow companion traits for what that trait deliberately leaves out (ADR-0046 decision 6): `ContainerGateway` creates, heads and lists a container (#1221: create commits the container's `bucket:{name}` record under `require_absent` and answers `Created` or `AlreadyExists`, head answers whether the record exists; a gateway with no container concept answers create `Unsupported` and head `false` by the trait's defaults), and `MultipartGateway` carries the six multipart-upload verbs (create, upload part, complete, abort, list parts, list uploads) in container/object vocabulary. Every multipart answer is a typed value, success or a refusal such as `NoSuchUpload`, and none names an HTTP status; the S3 crate maps them onto the wire. `Gateway` serves all six: create and abort over core's Create and Abort (#668), list uploads over the session records, keeping those core's answer table lists (#1193), upload part over core's `commit::upload_part`, which reserves a slot, stages the body into chunks and commits the part, list parts over the upload's part summaries (#1194), and complete over core's `complete::complete_upload`, which fences the upload, checks the list and publishes the object, after which the gateway starts the drain of what the publication left owed with the custodian's own steps, `retirement::drain_publication` (#670; section 6.7). `Gateway` holds its metadata store, its chunk store and its chunk-id sequence in shared ownership so that each multipart call that commits, create, abort, upload part and complete, runs on a task of its own, which a dropped request detaches and never cancels: a commit once sent is always settled or reported. Beside the seam the S3 crate asks one question of the store, through a port of its own, `MultipartRestoreGate`: whether a post-restore pass has begun and not completed. `wyrd-server` answers it from the store's restore-fence record alone (section 6.5). The two listings only read, so each runs on the request's own task. An upload part whose upload was stamped under another clock than the gateway's wall clock writes nothing and answers `GatewayError::ForeignClock` (`503 ServiceUnavailable`), proposal 0016's one-clock rule. A PUT carries its **declared object length** across the seam: the S3 crate reads it from the headers (`Content-Length`, or `x-amz-decoded-content-length` for `aws-chunked`; a PUT that declares none is refused `411 MissingContentLength`), and the implementer refuses a length past the single-PUT ceiling, `MAX_MAP_CHUNKS × chunk size` from `wyrd_core::multipart::max_single_put_bytes`, with `GatewayError::EntityTooLarge` (`400 EntityTooLarge`) before it reads the body, then holds the body to the declared length (`GatewayError::LengthMismatch`). The buffered `Gateway::put_object` applies the same ceiling (#671).
++The S3 gateway names no concrete backend. `gateway-s3` is generic over the gateway seam in `gateway-core`, and `wyrd-server`'s `Gateway` implements that seam at the composition root (ADR-0010). The seam is `ObjectGateway` (streaming object PUT, GET and ranged GET, HEAD, DELETE) plus narrow companion traits for what that trait deliberately leaves out (ADR-0046 decision 6): `ContainerGateway` creates, heads and lists a container, and lists the containers (#1221: create commits the container's `bucket:{name}` record under `require_absent` and answers `Created` or `AlreadyExists`, head answers whether the record exists; #1222: `list_containers` answers every container by name and creation time, sorted by name, from one `SCAN_CAP`-bounded scan of the `bucket:` prefix, complete or an error; a gateway with no container concept answers create `Unsupported`, head `false` and the container list empty by the trait's defaults), and `MultipartGateway` carries the six multipart-upload verbs (create, upload part, complete, abort, list parts, list uploads) in container/object vocabulary. Every multipart answer is a typed value, success or a refusal such as `NoSuchUpload`, and none names an HTTP status; the S3 crate maps them onto the wire. `Gateway` serves all six: create and abort over core's Create and Abort (#668), list uploads over the session records, keeping those core's answer table lists (#1193), upload part over core's `commit::upload_part`, which reserves a slot, stages the body into chunks and commits the part, list parts over the upload's part summaries (#1194), and complete over core's `complete::complete_upload`, which fences the upload, checks the list and publishes the object, after which the gateway starts the drain of what the publication left owed with the custodian's own steps, `retirement::drain_publication` (#670; section 6.7). `Gateway` holds its metadata store, its chunk store and its chunk-id sequence in shared ownership so that each multipart call that commits, create, abort, upload part and complete, runs on a task of its own, which a dropped request detaches and never cancels: a commit once sent is always settled or reported. Beside the seam the S3 crate asks one question of the store, through a port of its own, `MultipartRestoreGate`: whether a post-restore pass has begun and not completed. `wyrd-server` answers it from the store's restore-fence record alone (section 6.5). The two listings only read, so each runs on the request's own task. An upload part whose upload was stamped under another clock than the gateway's wall clock writes nothing and answers `GatewayError::ForeignClock` (`503 ServiceUnavailable`), proposal 0016's one-clock rule. A PUT carries its **declared object length** across the seam: the S3 crate reads it from the headers (`Content-Length`, or `x-amz-decoded-content-length` for `aws-chunked`; a PUT that declares none is refused `411 MissingContentLength`), and the implementer refuses a length past the single-PUT ceiling, `MAX_MAP_CHUNKS × chunk size` from `wyrd_core::multipart::max_single_put_bytes`, with `GatewayError::EntityTooLarge` (`400 EntityTooLarge`) before it reads the body, then holds the body to the declared length (`GatewayError::LengthMismatch`). The buffered `Gateway::put_object` applies the same ceiling (#671).
+ 
+-**S3 multipart routing (#667).** The S3 crate decodes the query once, as SigV4 does, and every route chooses by those decoded keys, so no spelling of `uploads`, `uploadId` or `partNumber` reaches a plain object verb or a listing. ListObjects' own parameters (`prefix`, `list-type`, `max-keys` and the rest) are still matched on the raw key, so an encoded one such as `list%2Dtype=3` is ignored, not honoured; ListMultipartUploads and ListParts read their parameters from the decoded query (#1193, #1194). A well-formed CreateMultipartUpload or AbortMultipartUpload (#668), ListMultipartUploads (#1193), UploadPart or ListParts (#1194), or CompleteMultipartUpload (#670) is served once it passes two gates, at the one point every multipart verb passes: unless the deployment declares its multipart reaper (`WYRD_S3_MULTIPART_REAPER_DEPLOYED=true`, section 6.7), it is refused `503 ServiceUnavailable` naming the variable, before the gateway is asked anything; and while the store's restore-fence record names a post-restore pass that has begun and not completed, it is refused `503 ServiceUnavailable` naming that, after that one read (section 6.5). An UploadPart that carries `x-amz-copy-source` (UploadPartCopy, refused before the gate and before its body is read) answers `501 NotImplemented`, and so does the part-ranged `GET` or `HEAD /b/k?partNumber=N`, which is a form of GetObject this gateway does not implement. An ill-formed shape answers `400 InvalidArgument`: a key missing or repeated, a `partNumber` that is not canonical decimal digits, or a method and path no multipart operation takes (`GET /b?uploadId=U`). A multipart request whose decoded bucket contains `/` answers `400 InvalidBucketName`. A denylisted subresource wins over any multipart key beside it and is refused `501` in any spelling, on the object route as on the bucket route. The bulk-delete marker is matched on the same decoded keys, so `POST /b?d%65lete` is a DeleteObjects like `POST /b?delete`, and it refuses a multipart or denylisted key beside it with `501`.
++**S3 multipart routing (#667).** The S3 crate decodes the query once, as SigV4 does, and every route chooses by those decoded keys, so no spelling of `uploads`, `uploadId` or `partNumber` reaches a plain object verb or a listing. ListObjects' own parameters (`prefix`, `list-type`, `max-keys` and the rest) are still matched on the raw key, so an encoded one such as `list%2Dtype=3` is ignored, not honoured; ListMultipartUploads and ListParts read their parameters from the decoded query (#1193, #1194). A well-formed CreateMultipartUpload or AbortMultipartUpload (#668), ListMultipartUploads (#1193), UploadPart or ListParts (#1194), or CompleteMultipartUpload (#670) is served once it passes two gates, at the one point every multipart verb passes: unless the deployment declares its multipart reaper (`WYRD_S3_MULTIPART_REAPER_DEPLOYED=true`, section 6.7), it is refused `503 ServiceUnavailable` naming the variable, before the gateway is asked anything; and while the store's restore-fence record names a post-restore pass that has begun and not completed, it is refused `503 ServiceUnavailable` naming that, after that one read (section 6.5). An UploadPart that carries `x-amz-copy-source` (UploadPartCopy, refused before the gate and before its body is read) answers `501 NotImplemented`, and so does the part-ranged `GET` or `HEAD /b/k?partNumber=N`, which is a form of GetObject this gateway does not implement. An ill-formed shape answers `400 InvalidArgument`: a key missing or repeated, a `partNumber` that is not canonical decimal digits, or a method and path no multipart operation takes (`GET /b?uploadId=U`). A multipart request whose decoded bucket contains `/` answers `400 InvalidBucketName`. A denylisted subresource wins over any multipart key beside it and is refused `501` in any spelling, on the object route as on the bucket route. `location` left the denylist for the same classifier (#1222): with no other operation's key it is GetBucketLocation on `GET /{bucket}` and `501` on any other method or path; beside a denylisted key that key's `501` wins, beside a multipart key or ListObjectsV2's `list-type`, in any spelling, it is `400 InvalidArgument`, and beside any other key but `x-id`, one no list names (S3 adds bucket configurations such as `?abac` over time), it is `501` naming that key, as CreateBucket refuses a key outside its own allowlist. The service path `/` classifies its query the same way before `GET /` is ListBuckets. The bulk-delete marker is matched on the same decoded keys, so `POST /b?d%65lete` is a DeleteObjects like `POST /b?delete`, and it refuses a multipart or denylisted key beside it with `501`.
+ 
+ **S3 object-key limit (#620).** The S3 gateway holds a key it *creates* to S3's limit of 1,024 bytes of UTF-8. It measures the percent-decoded key alone: not its characters, not its encoded wire form, and not the flat `bucket/key` name it is stored under. The limit is enforced in two places: object `PUT`, where a longer key is refused `400 KeyTooLongError` before any body byte is read and in every payload form alike (a single-shot signed body, an `aws-chunked` stream, `UNSIGNED-PAYLOAD`), and CreateMultipartUpload, which opens the upload that will publish its key and is refused the same way before admission (#668); a `PUT` whose decoded bucket segment contains `/` is refused `400 InvalidBucketName`, since otherwise `/b%2Fa/k` would store the same object as `/b/a/k` and move part of the key out of the measured segment. No read or delete path checks the limit. Single-object `GET`, `HEAD` and `DELETE` take any key the request line can carry, and bulk `DeleteObjects` has **no per-key bound**: an entry is bounded only by the 8 MiB request-body cap (`MAX_DELETE_BODY_BYTES`, refused whole as `MalformedXML`). That is deliberate. Over-limit objects can already exist — stored before the limit, or written outside the S3 surface by `wyrd put --key` (whose key comes from argv, up to 128 KiB) or the in-process `Gateway::put_object` — and every stored key must stay exactly as deletable as it was. A key past hyper's 65,534-byte request-target ceiling cannot even be named on a request line (single-object `HEAD`/`DELETE` answer `414` before the gateway runs), so bulk delete is its only S3 exit; a length refusal there, whole-request or per-key, would strand it, and a whole-request refusal would also fail every 1,000-key `aws s3 rm --recursive` batch holding one legacy key. The residual: a key too large for the body cap (about 8 MiB of key text; only `Gateway::put_object` can write one) has no S3 exit. That gap predates #620 and is not widened by it; #893 tracks a native key limit below the S3 gateway.
+ 
+diff --git a/docs/design/architecture/06-runtime-view.md b/docs/design/architecture/06-runtime-view.md
+index e1b2dc2..2b0efa5 100644
+--- a/docs/design/architecture/06-runtime-view.md
++++ b/docs/design/architecture/06-runtime-view.md
+@@ -99,6 +99,8 @@ Delete is a commit-point operation too, and its cost is paid lazily, off the cri
+ 
+    A bucket is created and looked up through the S3 front door (#1221, ADR-0046 decisions 1, 2 and 4). **CreateBucket** (`PUT /{bucket}`) writes the bucket's record, `bucket:{name}` holding its name and creation time and nothing else, in one commit gated on that record being absent, and the record never changes after: of any number of concurrent creates of one name exactly one answers `200`, with the bucket's `Location`, and every other `409 BucketAlreadyOwnedByYou`, the answer a create of an existing bucket gets too (Alpha has one owner). A commit whose outcome the store cannot report (`CommitUnknownResult`) is `500 InternalError`, whether or not the record landed: never `200`, which it may not have, and never `409`, since no other create won; a HeadBucket then answers what the record says. Every refusal comes before that commit, so a refused create writes nothing: a query key other than the `x-id` an SDK may add names some other bucket operation, never a create, and is `501 NotImplemented` (the subresources the bucket route already refuses, such as `?acl`, are `501` there, and one it does not list, such as `?metadataJournalTable`, is `501` here); a namespace other than the global one every bucket here is in (`x-amz-bucket-namespace: account-regional`) is `501 NotImplemented`, and a value S3 does not define `400 InvalidArgument`; a name S3's bucket-naming rules forbid is `400 InvalidBucketName`, including one that ends in a suffix S3 reserves for buckets that are not general-purpose ones (such as `-an`, an account-regional namespace's); Object Lock asked for (`x-amz-bucket-object-lock-enabled: true`) is `501 NotImplemented`; and the body, read whole up to 4,096 bytes and held to its signature as the multipart session verbs hold theirs, must be empty (XML whitespace only: space, tab, CR and LF) or a `CreateBucketConfiguration`, and the region the create asks for must be the gateway's configured region. That region is the `LocationConstraint`'s (S3's legacy `EU` naming `eu-west-1`, and an empty one `us-east-1`), or `us-east-1` where the create names none, as S3 reads an empty body or a configuration with no constraint, so a gateway configured for another region never creates a bucket the client did not place there. A constraint naming the configured region creates, `us-east-1` included: S3 refuses an explicit `us-east-1` constraint (`400 InvalidLocationConstraint`), and this gateway deliberately serves it, since the client gets exactly the region it named. Another region is `400 IllegalLocationConstraintException`, a directory-bucket option or `<Tags>` `501 NotImplemented`, and anything else `400 MalformedXML`, a body of whitespace that is Unicode's but not XML's (such as U+00A0) included. Like the multipart session verbs' body, this read has no deadline of its own; a request-body deadline is #1191's. ACL, grant and object-ownership headers (`x-amz-acl`, `x-amz-grant-*`, `x-amz-object-ownership`) are not read, as no S3 verb here reads them: ACLs are outside the 0.1 Alpha S3 surface (#513), and since a bucket is open to the gateway's signed callers and no one else, ignoring one never opens it wider. **HeadBucket** (`HEAD /{bucket}`) reads the record: `200` with `x-amz-bucket-region` naming the configured region when it exists, `404` when it does not, each declaring `Content-Length: 0`; like every verb here it does not read `x-amz-expected-bucket-owner`, since Alpha has one owner and no account id to compare it with (#513). The naming rules apply only where a bucket is created, so a record written before them answers HeadBucket and listing as it is. The record is the one ListObjectsV2 and CreateMultipartUpload read, so a bucket created over S3 lists as empty and takes uploads.
+ 
++   **ListBuckets** (`GET /`, #1222) names exactly the buckets whose records exist: one scan of the `bucket:` prefix, which no object, multipart session or other record shares, sorted by name, each bucket with the `CreationDate` its record holds (cut to whole seconds, and left out past year 9999) and the configured region as its `BucketRegion`, under one fixed `Owner` (Alpha has one owner and no account id). A scan past `SCAN_CAP`, a record that does not decode, or a record whose name is not the one its key carries is `500 InternalError`, never a partial list. `max-buckets` (1 to 10,000) sizes a page, and a truncated page carries a `ContinuationToken`, opaque base64 of its last bucket's name, that the next request resumes strictly after, so paging loses and repeats nothing, even across a create or a delete between pages. A request that resumes from a token without a `max-buckets` gets S3's default page of 10,000; one with neither gets the whole list. A page that would name a bucket whose name it cannot carry, the empty name or one holding a character XML 1.0 cannot carry, is `500 InternalError`, the bucket named in the log, never sent malformed or with the bucket left out: CreateBucket creates no such name, but the container seam does not refuse one, and a restore or a hand edit can leave one, and a page ending on the empty name would carry an empty token, which a client reads as the last page. A malformed `max-buckets`, a token this gateway cannot have issued, or either sent twice is `400 InvalidArgument`; the `prefix` and `bucket-region` filters are not implemented and are `501 NotImplemented`. **GetBucketLocation** (`GET /{bucket}?location`) reads the record: `200` with a `LocationConstraint` naming the configured region, empty for `us-east-1` as S3 renders its default region, `404 NoSuchBucket` when the record is absent, and `500 InternalError`, never `404`, when the store cannot read it. It takes no query parameter but `location` and `x-id`. Both only read.
++
+    A client opens and abandons an upload through the S3 front door (#668). **CreateMultipartUpload** admits a session through the admission record and answers its upload id, the session stamped from the wall clock under the name the reaper judges by. It is refused `400 KeyTooLongError` for a key past 1,024 bytes, before admission; `400 MetadataTooLarge` when the session's record could not reach its later states inside the metadata value ceiling, naming both sizes; `503 SlowDown` when the admission record is full; and `503 ServiceUnavailable` when the admission record's budget profile differs from the gateway's own, which the gateway also raises to the operator as an audit event naming both profiles and a counter, `multipart_profile_skew_refusals`. Its answer names the bucket and key, each escaped so it reads back as itself, carriage returns included; a name holding a character XML 1.0 cannot carry is left out of the answer rather than altered. **AbortMultipartUpload** acts only on the bucket and key its upload was created for: any other target answers `404 NoSuchUpload`, as an unknown or malformed id does. It answers the cell of proposal 0016's table for the state it finds. An open upload is moved to aborting with its teardown obligation in one commit, the same commit the reaper makes, and that commit is the answer, `204`; an aborting one answers `204` again and writes nothing, a completing one `409 OperationAborted`, a completed one `404 NoSuchUpload`. The gateway does nothing after the fence: the aborted upload keeps its record and its admission slot until the reaper's pass drains its obligation and deletes it (the terminal delete below). Neither verb reads its arguments from the body, but each reads the body whole, up to 4,096 bytes, and checks it before it changes anything: a body that is torn, past that size, fails its signed digest or, as `aws-chunked`, its framing or chunk signatures is refused and the store is left as it was. Each call into Create or Abort runs on a task of its own that a dropped request detaches and never cancels, so a commit once sent is always settled or reported, and one whose outcome the store could not settle answers `500 InternalError` and is logged with the upload id.
+ 
+    **ListMultipartUploads** (`GET /{bucket}?uploads`, #1193) lists the bucket's uploads that proposal 0016's table lists, those `Open` or `Completing` (`:979`), each by key and upload id with its creation time; an `Aborting` or `Completed` one is never listed, so an aborted upload drops out of the next listing. Session records are keyed by upload id alone, so the gateway reads every one in a single scan and keeps those whose target is the named bucket; a record that does not decode fails the listing (`500`) rather than being skipped. The creation time is the wall-clock time the upload's record was stamped with. It is shown as stored, cut to whole seconds, and is not capped at the answering gateway's clock as an object's modification time is (#768): an upload shows the same creation time in every listing, whichever gateway answers, even when that time is ahead of the gateway's clock. A time past year 9999, which the timestamp format cannot carry, is left out of its entry, and the upload is still listed. An upload the listing would name whose record was stamped under any other clock, the kind the reaper will not judge (below), has no wall-clock time to show: its stamp read as a date would be a made-up one, so that bucket's listing fails (`500`, the upload and its clock named in the log), whatever `prefix` or page it asks for, until the upload is aborted, by its client while it is open or by the operator abort below; other buckets list as before. An upload the listing would name on the bucket's empty key fails that bucket's listing the same way (`500`, the upload named in the log), until the operator abort below fences it. No S3 request names an empty key (`/{bucket}/` is the bucket's own path), so the front door opens no such upload and no client can abort one; but the gateway's seam does not refuse the key, and a restore or a hand edit can leave such a record. The listing cannot page past one: a page that ended on it would name an empty `NextKeyMarker`, which a request reads as no marker, so the next request would be answered the same page again, without end. It answers `404 NoSuchBucket` for a bucket with no marker, never an empty list. The page is cut in the front door over the whole sorted set, by key and then upload id, as a ListObjects page is: `prefix` selects before the page is cut, `max-uploads` (1 to 1,000, default 1,000, larger values clamped) sizes it, and a truncated page names its last upload as the `NextKeyMarker` / `NextUploadIdMarker` pair the next request resumes after, so paging loses and repeats nothing; a `key-marker` alone resumes after every upload of that key. Uploads on the same key are therefore listed in upload-id order, the order the gateway's seam returns and the marker pair resumes by. AWS S3 lists them by initiation time. This is an accepted deviation: upload ids here are random and carry no time order, so a client that needs a key's uploads oldest first sorts them by `Initiated`. `encoding-type=url` percent-encodes the keys it names; without it, a page that would have to name a key holding a character XML 1.0 cannot carry is refused `400 InvalidArgument` asking for `encoding-type=url`, never sent with the key left out. A non-empty `delimiter` is refused `501 NotImplemented`; a parameter sent twice (`delimiter` too, even with empty values), a malformed `max-uploads` and an `encoding-type` other than `url` are refused `400 InvalidArgument`. The parameters are read as SigV4 signed them, so an encoded spelling of a parameter name counts as that parameter. The listing writes nothing.
