@@ -1,0 +1,10 @@
+Assets: metadata/namespace, commit point, stored fragments and lease/orphan state; boundaries: external clients → S3 gateway (L1) → zonal metadata (L4), plus reader/GC coordination.
+
+No security findings. The diff strengthens bucket-existence enforcement without an identified weakening of the target threat model's defences.
+
+- Bucket pins join the existing atomic create, overwrite and unlink batches; lease guards and retirement evidence remain intact (`crates/core/src/metadata/ops.rs:62`, `crates/core/src/metadata/ops.rs:181`, `crates/core/src/metadata/ops.rs:533`). Multipart Complete retains the same exact-byte precondition through the shared helper (`crates/core/src/multipart/complete.rs:1926`). This preserves §14.5 Torn write / half-commit observable and Premature GC mitigations (ADR-0015, ADR-0011).
+- Authentication still precedes routing, and bulk-delete body verification still precedes deletion. Decoded bucket slashes are now rejected consistently (`crates/gateway-s3/src/dispatch.rs:52`, `crates/gateway-s3/src/dispatch.rs:145`, `crates/gateway-s3/src/dispatch.rs:245`, `crates/gateway-s3/src/bulk_delete.rs:183`): §14.4 Gateway tampering and §14.5 External-principal impersonation / Cross-tenant read or traversal. No dependency, unsafe-code, TLS, credential-handling or logging expansion appears in the diff.
+- Regression assertions cover refused publication/removal without retirement side effects and rejection of bucket aliases (`crates/server/tests/s3_bucket_existence.rs:859`, `crates/server/tests/s3_bucket_existence.rs:898`, `crates/server/tests/s3_bucket_existence.rs:1011`, `crates/server/tests/s3_bucket_existence.rs:1105`), supporting §14.6–§14.7. Existing atomicity, lease and GC assertions are preserved. Seeded bucket-precondition DST remains explicitly deferred to #1226 (`crates/core/src/metadata.rs:115`), not a new finding.
+
+Reading review only: inspected target source and frozen gate evidence; no builds or tests run. The frozen CI and red→green gates report passing results. No threat-model wording update is required by this diff.
+<!-- pdca:leaf-complete -->

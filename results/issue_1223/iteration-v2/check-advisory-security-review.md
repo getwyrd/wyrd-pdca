@@ -1,0 +1,10 @@
+Assets: metadata/namespace, commit point, stored fragments and pending/orphan retirement state. Boundaries: Internet → S3 gateway (L1) → zonal metadata (L4), and metadata → custodian GC.
+
+No security findings. This diff strengthens bucket-existence enforcement; no weakening of the reviewed threat-model defences was found.
+
+- Commit atomicity and reader-safe reclamation remain intact: bucket pins join the existing lease, inode and retirement preconditions in the same batch (`crates/core/src/metadata/ops.rs:62`, `crates/core/src/metadata/ops.rs:181`, `crates/core/src/metadata/ops.rs:533`). Multipart Complete retains its exact-byte pin through the shared helper (`crates/core/src/multipart/complete.rs:1926`). Threat model: §14.5 Torn write / half-commit observable; §14.5 Premature GC.
+- Authentication still precedes routing, and the added decoded-slash guards reject ambiguous bucket identities before object access (`crates/gateway-s3/src/dispatch.rs:52`, `crates/gateway-s3/src/dispatch.rs:145`, `crates/gateway-s3/src/dispatch.rs:245`). Bucket-read failures propagate as errors; they never grant access (`crates/server/src/lib.rs:407`). Threat model: §14.2 Gateway boundary; §14.4 Gateway tampering.
+- Abuse assertions remain substantive: forced bucket-removal races check that creates, overwrites and deletes leave protected state unchanged (`crates/server/tests/s3_bucket_existence.rs:705`, `crates/server/tests/s3_bucket_existence.rs:744`, `crates/server/tests/s3_bucket_existence.rs:804`); the concurrent-reader regression still requires byte-identical data after deletion (`crates/server/tests/s3_http_wire.rs:453`). Seeded bucket-precondition DST is explicitly deferred to #1226 (`crates/core/src/metadata.rs:115`), a settled deferral. Threat model: §14.6–§14.7.
+
+No dependency, build-script or CI-action changes. Reading-only review; no builds or tests run. Frozen C4 evidence reports the seven bucket-existence tests and the existing lease, GC and multipart regressions passing.
+<!-- pdca:leaf-complete -->

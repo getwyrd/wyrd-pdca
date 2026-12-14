@@ -1,0 +1,3272 @@
+diff --git a/crates/core/src/metadata.rs b/crates/core/src/metadata.rs
+index b816f99..b87c6f8 100644
+--- a/crates/core/src/metadata.rs
++++ b/crates/core/src/metadata.rs
+@@ -70,8 +70,9 @@ pub fn pending_key(chunk: ChunkId) -> Vec<u8> {
+ /// Key for a **bucket record**: `bucket:<name>` (ADR-0046 decision 1) — disjoint from
+ /// `inode:`/`dirent:`/`pending:`/`orphan:`. The record is the authority on bucket
+ /// existence. CreateBucket (#1221) **writes** it, once, under `require_absent`; HeadBucket,
+-/// ListObjectsV2 (#507) and multipart Create **read** it, so an absent bucket answers
+-/// `NoSuchBucket` (or HeadBucket's `404`) rather than an empty listing.
++/// ListObjectsV2 (#507), the object verbs (#1223) and multipart Create **read** it, so an absent
++/// bucket answers `NoSuchBucket` (or HeadBucket's `404`) rather than an empty listing or a
++/// missing key. Every commit made in the bucket pins its exact bytes ([`require_bucket`]).
+ pub fn bucket_key(name: &str) -> Vec<u8> {
+     format!("bucket:{name}").into_bytes()
+ }
+@@ -100,6 +101,43 @@ pub struct BucketRecord {
+     pub created_millis: u64,
+ }
+ 
++/// The bucket-existence precondition of ADR-0046 §4 (`require` on the exact marker bytes read,
++/// `docs/design/adr/0046-bucket-model-real-namespace.md:93-95`), kept in this one place. Every
++/// commit made in a bucket reaches it: an object PUT's create or overwrite and a DeleteObject's
++/// unlink (through [`BucketPin`]), multipart Create's admission and multipart Complete's flip.
++/// The record is immutable (decision 2), so the bytes a writer read are the bytes it pins, and a
++/// commit whose bucket record is gone loses with [`CommitOutcome::Conflict`] and changes nothing.
++pub fn require_bucket(batch: WriteBatch, bucket_key: &[u8], marker: &Bytes) -> WriteBatch {
++    // deferred: #511. ADR-0046 §4 also requires `require_absent` on the bucket's deletion fence
++    // (decision 5, `0046:104-121`). No fence key exists yet: decision 5 only sketches one and
++    // leaves the choice to #511, and nothing writes one, so nothing can put a bucket into the
++    // deleting state today. #511 adds the fence's `require_absent` here.
++    // deferred: #1226 — seeded Tier-0 DST of the bucket precondition
++    batch.require(bucket_key.to_vec(), marker.clone())
++}
++
++/// A bucket's record as one read found it: its [`bucket_key`] and the record's exact bytes. An
++/// object write or delete made in the bucket carries [`require_bucket`] on these bytes in its own
++/// commit ([`BucketPin::require`]), so it lands only while the bucket exists (ADR-0046 §4).
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct BucketPin {
++    key: Vec<u8>,
++    marker: Bytes,
++}
++
++impl BucketPin {
++    /// Read the record of the bucket `name`: its pin, or `None` when the bucket has no record.
++    pub async fn read(store: &impl MetadataStore, name: &str) -> Result<Option<Self>> {
++        let key = bucket_key(name);
++        Ok(store.get(&key).await?.map(|marker| Self { key, marker }))
++    }
++
++    /// `batch` with this bucket's existence precondition ([`require_bucket`]).
++    pub fn require(&self, batch: WriteBatch) -> WriteBatch {
++        require_bucket(batch, &self.key, &self.marker)
++    }
++}
++
+ /// Key prefix for the **orphan ledger** — the reader-safe grace record an orphaning
+ /// operation (a delete, or a completed reconstruction / rebalance) writes when it
+ /// strands a fragment, so the custodian **GC** loop reclaims the bytes only once the
+diff --git a/crates/core/src/metadata/ops.rs b/crates/core/src/metadata/ops.rs
+index 9fe778d..e03800d 100644
+--- a/crates/core/src/metadata/ops.rs
++++ b/crates/core/src/metadata/ops.rs
+@@ -39,8 +39,15 @@ pub async fn create(
+ /// between the read-back and the commit yields [`CommitOutcome::Conflict`], never a publish;
+ /// an already-absent or already-lapsed lease refuses up front with the same `Conflict`.
+ /// [`create`] is this with no leases to guard.
++///
++/// `bucket` is the bucket the object is created in, as read (ADR-0046 §4): its exact record
++/// bytes are required in the same batch ([`BucketPin::require`]), so a create whose bucket record
++/// is gone by the commit answers `Conflict` and writes nothing. `None` for a create made in no
++/// bucket (the in-process and CLI writers).
++#[allow(clippy::too_many_arguments)]
+ pub async fn create_leased(
+     store: &impl MetadataStore,
++    bucket: Option<&BucketPin>,
+     parent: InodeId,
+     name: &str,
+     id: InodeId,
+@@ -52,7 +59,7 @@ pub async fn create_leased(
+     let Some(guards) = live_lease_guards(store, pending_chunks, now_millis).await? else {
+         return Ok(CommitOutcome::Conflict);
+     };
+-    let mut batch = WriteBatch::new()
++    let mut batch = in_bucket(bucket, WriteBatch::new())
+         .require_absent(inode_key(id))
+         .require_absent(dirent_key(parent, name))
+         .put(inode_key(id), encode(record))
+@@ -147,8 +154,14 @@ pub struct Unlinked {
+ /// to it. On a lost CAS ([`CommitOutcome::Conflict`]) the whole batch rolls back, so no
+ /// orphan record or obligation is written for a delete that did not remove the object. A
+ /// segmented generation found retired under the removal's own read answers `Conflict` too.
++///
++/// `bucket` is the bucket the object is removed from, as read (ADR-0046 §4): its exact record
++/// bytes are required in the same batch ([`BucketPin::require`]), counted with the rest of the
++/// batch's budget, so a removal whose bucket record is gone by the commit answers `Conflict` and
++/// removes nothing. `None` for a removal made in no bucket.
+ pub async fn unlink(
+     store: &impl MetadataStore,
++    bucket: Option<&BucketPin>,
+     parent: InodeId,
+     name: &str,
+     orphaned_at_millis: u64,
+@@ -165,7 +178,7 @@ pub async fn unlink(
+         .map(|bytes| decode::<InodeRecord>(bytes))
+         .transpose()?;
+ 
+-    let mut batch = WriteBatch::new()
++    let mut batch = in_bucket(bucket, WriteBatch::new())
+         .require(dirent_key.clone(), dirent_bytes)
+         .delete(dirent_key)
+         .delete(inode_key.clone());
+@@ -479,9 +492,16 @@ pub fn overwrite_modified(
+ /// [`UnstampedOverwrite`] and nothing is written. It is judged after the shape and before
+ /// the leases, for the same reason as the shape: it is a typed refusal no retry can fix, so
+ /// it must not be reported as the `Conflict` a lapsed lease answers with.
++///
++/// **The bucket.** `bucket` is the bucket the object is overwritten in, as read (ADR-0046 §4):
++/// its exact record bytes are required in the same batch ([`BucketPin::require`]), counted with
++/// the lease guards toward the batch budget, so an overwrite whose bucket record is gone by the
++/// commit answers `Conflict` and writes nothing — no new chunk map, no grace record, no
++/// obligation. `None` for an overwrite made in no bucket.
+ #[allow(clippy::too_many_arguments)]
+ pub async fn commit_chunk_map_superseding_leased(
+     store: &impl MetadataStore,
++    bucket: Option<&BucketPin>,
+     id: InodeId,
+     prior: &InodeRecord,
+     chunk_map: Vec<ChunkRef>,
+@@ -510,7 +530,7 @@ pub async fn commit_chunk_map_superseding_leased(
+         modified,
+     };
+     let key = inode_key(id);
+-    let mut batch = WriteBatch::new()
++    let mut batch = in_bucket(bucket, WriteBatch::new())
+         .require(key.clone(), encode(prior))
+         .put(key, encode(&next));
+     for (pk, pv) in guards {
+@@ -532,6 +552,15 @@ pub async fn commit_chunk_map_superseding_leased(
+     }
+ }
+ 
++/// `batch` with `bucket`'s existence precondition when the commit is made in a bucket
++/// ([`BucketPin::require`]), and as it is when it is not.
++fn in_bucket(bucket: Option<&BucketPin>, batch: WriteBatch) -> WriteBatch {
++    match bucket {
++        Some(bucket) => bucket.require(batch),
++        None => batch,
++    }
++}
++
+ /// Parse the inode id out of an `inode:<id>` key (the inverse of [`inode_key`]).
+ fn parse_inode_key(key: &[u8]) -> Option<InodeId> {
+     std::str::from_utf8(key)
+diff --git a/crates/core/src/metadata/overwrite_modified_rule.rs b/crates/core/src/metadata/overwrite_modified_rule.rs
+index 14197f2..811bc87 100644
+--- a/crates/core/src/metadata/overwrite_modified_rule.rs
++++ b/crates/core/src/metadata/overwrite_modified_rule.rs
+@@ -113,6 +113,7 @@ fn both_commits_refuse_an_unstamped_overwrite_with_a_typed_error_and_write_nothi
+     assert_eq!(
+         refusal(pollster::block_on(commit_chunk_map_superseding_leased(
+             &store,
++            None,
+             2,
+             &prior,
+             vec![],
+@@ -170,6 +171,7 @@ fn the_segmented_refusal_outranks_the_stamp_refusal() {
+     assert_eq!(
+         shape(pollster::block_on(commit_chunk_map_superseding_leased(
+             &store,
++            None,
+             2,
+             &prior,
+             vec![],
+@@ -195,6 +197,7 @@ fn the_leased_commit_judges_the_stamp_before_the_leases() {
+     assert_eq!(
+         refusal(pollster::block_on(commit_chunk_map_superseding_leased(
+             &store,
++            None,
+             2,
+             &prior,
+             vec![],
+@@ -220,6 +223,7 @@ fn the_leased_commit_judges_the_stamp_before_the_leases() {
+     assert_eq!(
+         pollster::block_on(commit_chunk_map_superseding_leased(
+             &store,
++            None,
+             2,
+             &prior,
+             vec![],
+diff --git a/crates/core/src/metadata/retirement/tests.rs b/crates/core/src/metadata/retirement/tests.rs
+index 50f13bf..8426387 100644
+--- a/crates/core/src/metadata/retirement/tests.rs
++++ b/crates/core/src/metadata/retirement/tests.rs
+@@ -592,7 +592,7 @@ fn remove(
+     };
+     match operation {
+         "unlink" => {
+-            let unlinked = pollster::block_on(unlink(store, ROOT, name, AT))?.expect("bound");
++            let unlinked = pollster::block_on(unlink(store, None, ROOT, name, AT))?.expect("bound");
+             assert_eq!(unlinked.inode.as_ref(), Some(prior));
+             Ok(unlinked.outcome)
+         }
+@@ -609,6 +609,7 @@ fn remove(
+             assert_eq!(leased.unwrap(), CommitOutcome::Committed);
+             pollster::block_on(commit_chunk_map_superseding_leased(
+                 store,
++                None,
+                 id,
+                 prior,
+                 next,
+@@ -687,7 +688,7 @@ fn with_no_valid_marker_a_removal_does_what_it_always_did() {
+         let segmented = segmented_object(&store, "seg", 12, two_segments());
+         arrange(&store);
+ 
+-        let unlinked = pollster::block_on(unlink(&store, ROOT, "big", AT))
++        let unlinked = pollster::block_on(unlink(&store, None, ROOT, "big", AT))
+             .unwrap()
+             .expect("bound");
+         assert_eq!(unlinked.outcome, CommitOutcome::Committed, "{state}");
+diff --git a/crates/core/src/metadata/segmented_shape_invariants.rs b/crates/core/src/metadata/segmented_shape_invariants.rs
+index 5178b6f..3816053 100644
+--- a/crates/core/src/metadata/segmented_shape_invariants.rs
++++ b/crates/core/src/metadata/segmented_shape_invariants.rs
+@@ -492,6 +492,7 @@ fn create_refuses_a_segmented_record_this_build_cannot_publish() {
+     assert_eq!(
+         chunk_map_error(pollster::block_on(create_leased(
+             &store,
++            None,
+             1,
+             "obj",
+             2,
+@@ -623,6 +624,7 @@ fn a_segmented_prior_outranks_the_lease_state_it_is_committed_under() {
+         assert_eq!(
+             chunk_map_error(pollster::block_on(commit_chunk_map_superseding_leased(
+                 &store,
++                None,
+                 2,
+                 &prior,
+                 next_map,
+@@ -673,7 +675,7 @@ fn unlink_refuses_a_segmented_inode_rather_than_unbind_fragments_it_cannot_orpha
+     .unwrap();
+ 
+     assert_eq!(
+-        chunk_map_error(pollster::block_on(unlink(&store, 1, "obj", 7))),
++        chunk_map_error(pollster::block_on(unlink(&store, None, 1, "obj", 7))),
+         ChunkMapError::SegmentedMapUnsupported {
+             operation: "unlink"
+         }
+@@ -704,7 +706,7 @@ fn unlink_refuses_a_segmented_inode_rather_than_unbind_fragments_it_cannot_orpha
+         pollster::block_on(create(&store, 1, "flat", 3, &flat)).unwrap(),
+         CommitOutcome::Committed
+     );
+-    let unlinked = pollster::block_on(unlink(&store, 1, "flat", 7))
++    let unlinked = pollster::block_on(unlink(&store, None, 1, "flat", 7))
+         .unwrap()
+         .expect("the bound name resolves to a record");
+     assert_eq!(unlinked.outcome, CommitOutcome::Committed);
+diff --git a/crates/core/src/multipart/complete.rs b/crates/core/src/multipart/complete.rs
+index 0c7d3c7..a962877 100644
+--- a/crates/core/src/multipart/complete.rs
++++ b/crates/core/src/multipart/complete.rs
+@@ -1920,10 +1920,10 @@ impl FlipPlan {
+         let session_key = mpu_key(&fence.upload_id);
+         let obligations: Vec<&RetireObligation> =
+             fence.retired.obligations().chain(&superseded).collect();
+-        let mut contribution = WriteBatch::new()
+-            .require(session_key.clone(), self.ready.clone())
+-            // ADR-0046 §4: the bucket is the one validated behind the fence, byte for byte.
+-            .require(bucket_key.to_vec(), fence.bucket_marker.clone());
++        let mut contribution = WriteBatch::new().require(session_key.clone(), self.ready.clone());
++        // ADR-0046 §4: the bucket is the one validated behind the fence, byte for byte, pinned
++        // through the one bucket precondition every commit made in a bucket shares.
++        contribution = metadata::require_bucket(contribution, bucket_key, &fence.bucket_marker);
+         for obligation in &obligations {
+             contribution = contribution.require_absent(obligation.key());
+         }
+diff --git a/crates/core/src/multipart/create.rs b/crates/core/src/multipart/create.rs
+index ca2751a..e64602b 100644
+--- a/crates/core/src/multipart/create.rs
++++ b/crates/core/src/multipart/create.rs
+@@ -684,7 +684,7 @@ fn admission_batch(
+         Some(prior) => WriteBatch::new().require(MPUCTL_KEY, prior.clone()),
+         None => WriteBatch::new().require_absent(MPUCTL_KEY),
+     };
+-    require_bucket(ledger, bucket_key, marker)
++    metadata::require_bucket(ledger, bucket_key, marker)
+         .require_absent(identity.session_key.clone())
+         .require_absent(identity.group_key.clone())
+         .put(identity.session_key.clone(), identity.session.clone())
+@@ -694,13 +694,3 @@ fn admission_batch(
+         )
+         .put(MPUCTL_KEY, metadata::encode(next))
+ }
+-
+-/// The bucket-existence precondition of ADR-0046 §4 (`require` on the exact marker bytes read,
+-/// `docs/design/adr/0046-bucket-model-real-namespace.md:93-95`), kept in this one place.
+-fn require_bucket(batch: WriteBatch, bucket_key: &[u8], marker: &Bytes) -> WriteBatch {
+-    // deferred: #511. ADR-0046 §4 also requires `require_absent` on the bucket's deletion fence
+-    // (decision 5, `0046:104-121`). No fence key exists yet: decision 5 only sketches one and
+-    // leaves the choice to #511, and nothing writes one, so nothing can put a bucket into the
+-    // deleting state today. #511 adds the fence's `require_absent` here.
+-    batch.require(bucket_key.to_vec(), marker.clone())
+-}
+diff --git a/crates/core/src/write.rs b/crates/core/src/write.rs
+index 0c5cc4c..13db8f2 100644
+--- a/crates/core/src/write.rs
++++ b/crates/core/src/write.rs
+@@ -27,7 +27,7 @@ use wyrd_traits::{
+ 
+ use crate::erasure;
+ use crate::metadata::{
+-    self, ChunkRef, EcScheme, InodeId, InodeRecord, InodeState, ObjectMeta, PendingEntry,
++    self, BucketPin, ChunkRef, EcScheme, InodeId, InodeRecord, InodeState, ObjectMeta, PendingEntry,
+ };
+ use crate::placement::{select_distinct_domains, SelectorError, Topology};
+ 
+@@ -268,8 +268,13 @@ pub async fn write_fragments(chunks: &impl PlacementChunkStore, plan: &WritePlan
+ /// or a lease a racing sweep reclaimed) fails closed with `Conflict` rather than publishing an
+ /// object over fragments the custodian GC is free to reclaim. `now_millis` is the commit's own
+ /// logical instant (the caller's clock at the commit point). See [`metadata::create_leased`].
++///
++/// `bucket` is the bucket the object is created in, as read: the create carries its existence
++/// precondition (ADR-0046 §4), so it lands only while the bucket's record holds those bytes.
++/// `None` for a write made in no bucket.
+ pub async fn commit_create(
+     meta: &impl MetadataStore,
++    bucket: Option<&BucketPin>,
+     parent: InodeId,
+     name: &str,
+     inode_id: InodeId,
+@@ -290,6 +295,7 @@ pub async fn commit_create(
+     };
+     metadata::create_leased(
+         meta,
++        bucket,
+         parent,
+         name,
+         inode_id,
+@@ -320,8 +326,13 @@ pub async fn commit_create(
+ /// The committed `modified` is ordered after the prior's ([`metadata::overwrite_modified`],
+ /// #768): a plan with no `object_meta.modified` over a prior that has one is refused with
+ /// [`metadata::UnstampedOverwrite`] and nothing is written.
++///
++/// `bucket` is the bucket the object is overwritten in, as read: the overwrite carries its
++/// existence precondition (ADR-0046 §4), so it lands only while the bucket's record holds those
++/// bytes. `None` for a write made in no bucket.
+ pub async fn commit_overwrite(
+     meta: &impl MetadataStore,
++    bucket: Option<&BucketPin>,
+     inode_id: InodeId,
+     prior: &InodeRecord,
+     plan: &WritePlan,
+@@ -329,6 +340,7 @@ pub async fn commit_overwrite(
+ ) -> Result<CommitOutcome> {
+     metadata::commit_chunk_map_superseding_leased(
+         meta,
++        bucket,
+         inode_id,
+         prior,
+         plan.chunk_refs(),
+@@ -375,7 +387,7 @@ pub async fn write_new_object(
+     let plan = plan_write(data, chunk_size, scheme, next_id)?;
+     intent(meta, &plan, now_fn() + lease_ttl_millis).await?;
+     write_fragments(chunks, &plan).await?;
+-    let outcome = commit_create(meta, parent, name, inode_id, &plan, now_fn()).await?;
++    let outcome = commit_create(meta, None, parent, name, inode_id, &plan, now_fn()).await?;
+     if outcome == CommitOutcome::Committed {
+         release(meta, &plan).await?;
+     }
+@@ -413,7 +425,7 @@ pub async fn write_new_object_placed(
+     plan.place(topology)?;
+     intent(meta, &plan, now_fn() + lease_ttl_millis).await?;
+     write_fragments(chunks, &plan).await?;
+-    let outcome = commit_create(meta, parent, name, inode_id, &plan, now_fn()).await?;
++    let outcome = commit_create(meta, None, parent, name, inode_id, &plan, now_fn()).await?;
+     if outcome == CommitOutcome::Committed {
+         release(meta, &plan).await?;
+     }
+diff --git a/crates/core/tests/multipart_complete.rs b/crates/core/tests/multipart_complete.rs
+index c642cc2..b523b02 100644
+--- a/crates/core/tests/multipart_complete.rs
++++ b/crates/core/tests/multipart_complete.rs
+@@ -3175,14 +3175,14 @@ impl Stager {
+         let (id, outcome) = match dirent {
+             None => (
+                 fresh,
+-                write::commit_create(store, ROOT, name, fresh, &plan, at)
++                write::commit_create(store, None, ROOT, name, fresh, &plan, at)
+                     .await
+                     .unwrap(),
+             ),
+             Some(dirent) => {
+                 let DirentRecord { inode: id } = metadata::decode(&dirent).unwrap();
+                 let prior = inode_at(store, id).await.expect("the bound inode");
+-                let outcome = write::commit_overwrite(store, id, &prior, &plan, at)
++                let outcome = write::commit_overwrite(store, None, id, &prior, &plan, at)
+                     .await
+                     .unwrap();
+                 (id, outcome)
+diff --git a/crates/core/tests/multipart_owned_staging.rs b/crates/core/tests/multipart_owned_staging.rs
+index 8738a96..7fc44dd 100644
+--- a/crates/core/tests/multipart_owned_staging.rs
++++ b/crates/core/tests/multipart_owned_staging.rs
+@@ -476,7 +476,7 @@ fn s4_a_leased_commit_refuses_over_a_misfiled_owned_entry() {
+         let record = InodeRecord::new_empty();
+ 
+         let refused =
+-            metadata::create_leased(&store, 0, "obj", 7, &record, &[CHUNK], LEASE - 1).await;
++            metadata::create_leased(&store, None, 0, "obj", 7, &record, &[CHUNK], LEASE - 1).await;
+         assert!(
+             refused.is_err(),
+             "a commit was guarded by a misfiled owned entry read as a live lease: {refused:?}"
+@@ -493,10 +493,18 @@ fn s4_a_leased_commit_refuses_over_a_misfiled_owned_entry() {
+         // Guarded by an ordinary live lease, the same commit lands.
+         let ordinary_chunk: ChunkId = CHUNK + 1;
+         put_raw_pending(&store, ordinary_chunk, &ordinary(LEASE)).await;
+-        let landed =
+-            metadata::create_leased(&store, 0, "obj", 7, &record, &[ordinary_chunk], LEASE - 1)
+-                .await
+-                .expect("an ordinary lease guards a commit");
++        let landed = metadata::create_leased(
++            &store,
++            None,
++            0,
++            "obj",
++            7,
++            &record,
++            &[ordinary_chunk],
++            LEASE - 1,
++        )
++        .await
++        .expect("an ordinary lease guards a commit");
+         assert_eq!(landed, CommitOutcome::Committed);
+     });
+ }
+diff --git a/crates/core/tests/mutation_regressions.rs b/crates/core/tests/mutation_regressions.rs
+index ea1c5a3..71c4513 100644
+--- a/crates/core/tests/mutation_regressions.rs
++++ b/crates/core/tests/mutation_regressions.rs
+@@ -590,6 +590,7 @@ async fn commit_chunk_map_superseding_leased_stamps_a_fresh_modified() {
+ 
+     let outcome = metadata::commit_chunk_map_superseding_leased(
+         &meta,
++        None,
+         id,
+         &prior,
+         vec![],
+diff --git a/crates/core/tests/segmented_map_resolution.rs b/crates/core/tests/segmented_map_resolution.rs
+index 38b902d..4520e54 100644
+--- a/crates/core/tests/segmented_map_resolution.rs
++++ b/crates/core/tests/segmented_map_resolution.rs
+@@ -107,7 +107,7 @@ async fn write_flat(
+ ) -> write::WritePlan {
+     let plan = fragments_for(chunks, data, id_base).await;
+     write::intent(meta, &plan, NOW + TTL).await.expect("intent");
+-    let outcome = write::commit_create(meta, ROOT, name, inode_id, &plan, NOW)
++    let outcome = write::commit_create(meta, None, ROOT, name, inode_id, &plan, NOW)
+         .await
+         .expect("commit");
+     assert_eq!(outcome, CommitOutcome::Committed);
+diff --git a/crates/core/tests/stream_lease_lapse.rs b/crates/core/tests/stream_lease_lapse.rs
+index bdee4d9..5c9560f 100644
+--- a/crates/core/tests/stream_lease_lapse.rs
++++ b/crates/core/tests/stream_lease_lapse.rs
+@@ -180,7 +180,7 @@ fn mid_upload_lapse_aborts_the_stream_and_publishes_nothing() {
+         // genuinely falsifiable: the base tree resurrects the lease, returns `Ok`, and this
+         // commit publishes the new version.
+         if let Ok(plan) = &result {
+-            let _ = write::commit_overwrite(&meta, inode_id, &prior, plan, 2 * TTL).await;
++            let _ = write::commit_overwrite(&meta, None, inode_id, &prior, plan, 2 * TTL).await;
+         }
+ 
+         // BINDING #1 — the upload must FAIL: the renewal cannot resurrect the swept lease.
+@@ -258,7 +258,7 @@ fn eof_window_lapse_refuses_at_commit_and_publishes_nothing() {
+         );
+ 
+         // The commit must REFUSE (Conflict, not Committed) — the leases are gone.
+-        let outcome = write::commit_overwrite(&meta, inode_id, &prior, &plan, 2 * TTL)
++        let outcome = write::commit_overwrite(&meta, None, inode_id, &prior, &plan, 2 * TTL)
+             .await
+             .unwrap();
+         assert_ne!(
+@@ -301,7 +301,7 @@ fn present_but_expired_leases_refuse_at_commit_and_publish_nothing() {
+         );
+ 
+         // Commit at an instant past every lease's expiry (TTL): expiry <= now → refuse.
+-        let outcome = write::commit_overwrite(&meta, inode_id, &prior, &plan, 2 * TTL)
++        let outcome = write::commit_overwrite(&meta, None, inode_id, &prior, &plan, 2 * TTL)
+             .await
+             .unwrap();
+         assert_ne!(
+@@ -352,7 +352,7 @@ fn commit_refuses_at_exact_lease_deadline() {
+ 
+         // Commit at EXACTLY the lease deadline (now == expiry == TTL). expiry <= now is true, so
+         // a lease is dead at its deadline — the reaper's own contract — and the commit refuses.
+-        let outcome = write::commit_overwrite(&meta, inode_id, &prior, &plan, TTL)
++        let outcome = write::commit_overwrite(&meta, None, inode_id, &prior, &plan, TTL)
+             .await
+             .unwrap();
+         assert_ne!(
+@@ -389,7 +389,7 @@ fn live_overwrite_still_commits_and_reads_back_the_new_version() {
+         .unwrap();
+ 
+         // Commit while the leases are live (now = TTL/2 < expiry = TTL): the guard must pass.
+-        let outcome = write::commit_overwrite(&meta, inode_id, &prior, &plan, TTL / 2)
++        let outcome = write::commit_overwrite(&meta, None, inode_id, &prior, &plan, TTL / 2)
+             .await
+             .unwrap();
+         assert_eq!(
+diff --git a/crates/core/tests/stream_lease_renewal.rs b/crates/core/tests/stream_lease_renewal.rs
+index 32bf008..16481ea 100644
+--- a/crates/core/tests/stream_lease_renewal.rs
++++ b/crates/core/tests/stream_lease_renewal.rs
+@@ -95,7 +95,7 @@ fn slow_streaming_put_renews_in_flight_leases_before_commit() {
+ 
+         // Publish the object (commit + release), then read it back over the fragments that
+         // survived the sweep.
+-        let outcome = write::commit_create(&meta, ROOT, "slow", 1, &plan, 2 * TTL)
++        let outcome = write::commit_create(&meta, None, ROOT, "slow", 1, &plan, 2 * TTL)
+             .await
+             .unwrap();
+         assert_eq!(outcome, CommitOutcome::Committed);
+@@ -202,7 +202,7 @@ fn create_commit_refuses_when_lease_swept() {
+             "the sweep must reclaim the streamed create's pending leases",
+         );
+ 
+-        let outcome = write::commit_create(&meta, ROOT, "created", 1, &plan, 2 * TTL)
++        let outcome = write::commit_create(&meta, None, ROOT, "created", 1, &plan, 2 * TTL)
+             .await
+             .unwrap();
+         assert_ne!(
+@@ -257,7 +257,7 @@ fn create_commit_refuses_at_exact_lease_deadline() {
+             "every streamed lease must be present — this pins the create seam's expiry boundary",
+         );
+ 
+-        let outcome = write::commit_create(&meta, ROOT, "created", 1, &plan, TTL)
++        let outcome = write::commit_create(&meta, None, ROOT, "created", 1, &plan, TTL)
+             .await
+             .unwrap();
+         assert_ne!(
+diff --git a/crates/custodian/src/orphan_identity/tests.rs b/crates/custodian/src/orphan_identity/tests.rs
+index bc20b29..fe12ff5 100644
+--- a/crates/custodian/src/orphan_identity/tests.rs
++++ b/crates/custodian/src/orphan_identity/tests.rs
+@@ -83,7 +83,7 @@ fn plan(id: ChunkId) -> WritePlan {
+ async fn create(meta: &RedbMetadataStore, name: &str, inode: InodeId, chunk: ChunkId) {
+     let plan = plan(chunk);
+     intent(meta, &plan, NOW + 60_000).await.unwrap();
+-    let landed = commit_create(meta, 0, name, inode, &plan, NOW)
++    let landed = commit_create(meta, None, 0, name, inode, &plan, NOW)
+         .await
+         .unwrap();
+     assert_eq!(landed, CommitOutcome::Committed, "{name}");
+@@ -103,7 +103,7 @@ async fn overwrite(meta: &RedbMetadataStore, inode: InodeId, chunk: ChunkId) {
+     .unwrap();
+     let plan = plan(chunk);
+     intent(meta, &plan, NOW + 60_000).await.unwrap();
+-    let landed = commit_overwrite(meta, inode, &prior, &plan, NOW)
++    let landed = commit_overwrite(meta, None, inode, &prior, &plan, NOW)
+         .await
+         .unwrap();
+     assert_eq!(landed, CommitOutcome::Committed);
+@@ -614,7 +614,7 @@ async fn passes_to_the_marker(objects: u64) -> usize {
+     let bound = (K3_LEDGER as usize).div_ceil(K3_WINDOW - K3_ADDED) + 1;
+     for passes in 1..=bound {
+         let n = passes as u64;
+-        let unlinked = metadata::unlink(&meta, 0, &format!("doomed-{n}"), NOW)
++        let unlinked = metadata::unlink(&meta, None, 0, &format!("doomed-{n}"), NOW)
+             .await
+             .unwrap()
+             .expect("the object existed");
+diff --git a/crates/custodian/tests/gc_delete_backstop.rs b/crates/custodian/tests/gc_delete_backstop.rs
+index a1f3888..7618d59 100644
+--- a/crates/custodian/tests/gc_delete_backstop.rs
++++ b/crates/custodian/tests/gc_delete_backstop.rs
+@@ -184,7 +184,7 @@ async fn delete_orphans_fragment_reclaimed_by_gc_from_the_placed_dserver() {
+     // Delete's metadata commit at t=0 unbinds the object and orphans its fragment. The delete
+     // path deliberately does NOT reclaim eagerly (a concurrent reader may still hold the chunk
+     // map), so the fragment is still on d1 immediately after — reader-safe, not leaked.
+-    let unlinked = metadata::unlink(&meta, ROOT, "obj", 0)
++    let unlinked = metadata::unlink(&meta, None, ROOT, "obj", 0)
+         .await
+         .unwrap()
+         .expect("the bound name is removed");
+diff --git a/crates/custodian/tests/orphan_identity_cleanup.rs b/crates/custodian/tests/orphan_identity_cleanup.rs
+index 76cc808..d4c5448 100644
+--- a/crates/custodian/tests/orphan_identity_cleanup.rs
++++ b/crates/custodian/tests/orphan_identity_cleanup.rs
+@@ -1161,9 +1161,17 @@ impl Rig {
+             .await
+             .unwrap();
+         write_fragments(&self.fleet, &plan).await.unwrap();
+-        let landed = commit_create(&*self.store.inner, ROOT, object, inode, &plan, self.now())
+-            .await
+-            .unwrap();
++        let landed = commit_create(
++            &*self.store.inner,
++            None,
++            ROOT,
++            object,
++            inode,
++            &plan,
++            self.now(),
++        )
++        .await
++        .unwrap();
+         assert_eq!(landed, CommitOutcome::Committed, "{object}");
+         release(&*self.store.inner, &plan).await.unwrap();
+         plan.chunk_refs()
+@@ -1171,7 +1179,7 @@ impl Rig {
+ 
+     /// The production inline unlink of `object`, its fragments marked at `at`.
+     async fn unlink(&self, object: &str, at: u64) {
+-        let unlinked = md::unlink(&*self.store.inner, ROOT, object, at)
++        let unlinked = md::unlink(&*self.store.inner, None, ROOT, object, at)
+             .await
+             .unwrap()
+             .expect("the object existed");
+@@ -1489,7 +1497,7 @@ async fn overwrite_on(
+     plan.object_meta.modified = Some(at);
+     intent(meta, &plan, at + GRACE).await.unwrap();
+     write_fragments(fleet, &plan).await.unwrap();
+-    let landed = commit_overwrite(meta, inode, &prior, &plan, at)
++    let landed = commit_overwrite(meta, None, inode, &prior, &plan, at)
+         .await
+         .unwrap();
+     assert_eq!(landed, CommitOutcome::Committed);
+@@ -4050,7 +4058,7 @@ async fn r1_an_unlink_before_the_drop_commits_wins() {
+         When::Drop,
+         Box::new(move || {
+             Box::pin(async move {
+-                let unlinked = md::unlink(&*meta, ROOT, "photos/r1", unlinked_at)
++                let unlinked = md::unlink(&*meta, None, ROOT, "photos/r1", unlinked_at)
+                     .await
+                     .unwrap()
+                     .expect("the object existed");
+diff --git a/crates/custodian/tests/retirement_routing.rs b/crates/custodian/tests/retirement_routing.rs
+index 95cd60c..2cc8346 100644
+--- a/crates/custodian/tests/retirement_routing.rs
++++ b/crates/custodian/tests/retirement_routing.rs
+@@ -897,9 +897,17 @@ impl Rig {
+         released: bool,
+     ) -> Vec<ChunkRef> {
+         let plan = self.plan(first, count, scheme, true).await;
+-        let landed = commit_create(&self.store.inner, ROOT, name, inode, &plan, self.now())
+-            .await
+-            .unwrap();
++        let landed = commit_create(
++            &self.store.inner,
++            None,
++            ROOT,
++            name,
++            inode,
++            &plan,
++            self.now(),
++        )
++        .await
++        .unwrap();
+         assert_eq!(landed, CommitOutcome::Committed, "{name}");
+         if released {
+             release(&self.store.inner, &plan).await.unwrap();
+@@ -920,7 +928,7 @@ impl Rig {
+ 
+     /// The production unlink of `name`, through the recording store.
+     async fn unlink(&self, name: &str) -> Result<Option<Unlinked>, BoxError> {
+-        md::unlink(&self.store, ROOT, name, self.now()).await
++        md::unlink(&self.store, None, ROOT, name, self.now()).await
+     }
+ 
+     /// The production unleased supersede of `inode`'s `prior` with `chunks`.
+@@ -947,7 +955,7 @@ impl Rig {
+         prior: &InodeRecord,
+         plan: &WritePlan,
+     ) -> Result<CommitOutcome, BoxError> {
+-        commit_overwrite(&self.store, inode, prior, plan, self.now()).await
++        commit_overwrite(&self.store, None, inode, prior, plan, self.now()).await
+     }
+ 
+     /// A session made by Create, numbered `n`, targeting `object`.
+diff --git a/crates/dst/tests/commit_ambiguity.rs b/crates/dst/tests/commit_ambiguity.rs
+index d23c9ac..17f3d4f 100644
+--- a/crates/dst/tests/commit_ambiguity.rs
++++ b/crates/dst/tests/commit_ambiguity.rs
+@@ -200,7 +200,7 @@ async fn ambiguous_cas_settles_over(meta: Arc<SimFdbMetadataStore>, observer: Ob
+     let v0 = write::plan_write(b"v0", CHUNK, RS, ids_from(1)).unwrap();
+     write::intent(&*meta, &v0, LEASE_EXPIRY).await.unwrap();
+     write::write_fragments(&*chunks, &v0).await.unwrap();
+-    write::commit_create(&*meta, 0, "obj", 1, &v0, 0)
++    write::commit_create(&*meta, None, 0, "obj", 1, &v0, 0)
+         .await
+         .unwrap();
+     write::release(&*meta, &v0).await.unwrap();
+@@ -234,7 +234,8 @@ async fn ambiguous_cas_settles_over(meta: Arc<SimFdbMetadataStore>, observer: Ob
+         let prior = prior.clone();
+         handles.push(madsim::task::spawn(async move {
+             // NOT unwrapped: this commit may legitimately be ambiguous.
+-            let outcome = write::commit_overwrite(&*meta, 1, &prior, &plan, ORPHANED_AT).await;
++            let outcome =
++                write::commit_overwrite(&*meta, None, 1, &prior, &plan, ORPHANED_AT).await;
+             (outcome, plan.chunk_refs())
+         }));
+     }
+@@ -625,7 +626,7 @@ async fn timed_out_commit_over(meta: Arc<SimFdbMetadataStore>, observer: Timeout
+     let v0 = write::plan_write(b"v0", CHUNK, RS, ids_from(1)).unwrap();
+     write::intent(&*meta, &v0, LEASE_EXPIRY).await.unwrap();
+     write::write_fragments(&*chunks, &v0).await.unwrap();
+-    write::commit_create(&*meta, 0, "obj", 1, &v0, 0)
++    write::commit_create(&*meta, None, 0, "obj", 1, &v0, 0)
+         .await
+         .unwrap();
+     write::release(&*meta, &v0).await.unwrap();
+@@ -637,7 +638,7 @@ async fn timed_out_commit_over(meta: Arc<SimFdbMetadataStore>, observer: Timeout
+     write::write_fragments(&*chunks, &plan).await.unwrap();
+     meta.arm_commit_ambiguity(SIM_TRANSACTION_TIMED_OUT, 1);
+ 
+-    let err = write::commit_overwrite(&*meta, 1, &prior, &plan, ORPHANED_AT)
++    let err = write::commit_overwrite(&*meta, None, 1, &prior, &plan, ORPHANED_AT)
+         .await
+         .expect_err("the nemesis must strike the CAS");
+     let ambiguous = expect_ambiguous(&err);
+@@ -757,7 +758,7 @@ async fn contended_cas_under_1031_over(
+     let v0 = write::plan_write(b"v0", CHUNK, RS, ids_from(1)).unwrap();
+     write::intent(&*meta, &v0, LEASE_EXPIRY).await.unwrap();
+     write::write_fragments(&*chunks, &v0).await.unwrap();
+-    write::commit_create(&*meta, 0, "obj", 1, &v0, 0)
++    write::commit_create(&*meta, None, 0, "obj", 1, &v0, 0)
+         .await
+         .unwrap();
+     write::release(&*meta, &v0).await.unwrap();
+@@ -783,7 +784,8 @@ async fn contended_cas_under_1031_over(
+         let meta = Arc::clone(&meta);
+         let prior = prior.clone();
+         handles.push(madsim::task::spawn(async move {
+-            let outcome = write::commit_overwrite(&*meta, 1, &prior, &plan, ORPHANED_AT).await;
++            let outcome =
++                write::commit_overwrite(&*meta, None, 1, &prior, &plan, ORPHANED_AT).await;
+             (outcome, plan.chunk_refs())
+         }));
+     }
+@@ -939,7 +941,7 @@ async fn deferred_1031_settles_against_current_truth(meta: Arc<SimFdbMetadataSto
+     let v0 = write::plan_write(b"v0", CHUNK, RS, ids_from(1)).unwrap();
+     write::intent(&*meta, &v0, LEASE_EXPIRY).await.unwrap();
+     write::write_fragments(&*chunks, &v0).await.unwrap();
+-    write::commit_create(&*meta, 0, "obj", 1, &v0, 0)
++    write::commit_create(&*meta, None, 0, "obj", 1, &v0, 0)
+         .await
+         .unwrap();
+     write::release(&*meta, &v0).await.unwrap();
+@@ -955,7 +957,7 @@ async fn deferred_1031_settles_against_current_truth(meta: Arc<SimFdbMetadataSto
+ 
+     // A's CAS is the only struck commit.
+     meta.arm_commit_ambiguity(SIM_TRANSACTION_TIMED_OUT, 1);
+-    let a_err = write::commit_overwrite(&*meta, 1, &prior, &a, ORPHANED_AT)
++    let a_err = write::commit_overwrite(&*meta, None, 1, &prior, &a, ORPHANED_AT)
+         .await
+         .expect_err("the 1031 nemesis must strike A's CAS");
+     assert_eq!(
+@@ -971,7 +973,7 @@ async fn deferred_1031_settles_against_current_truth(meta: Arc<SimFdbMetadataSto
+     // B commits determinately (the nemesis budget is spent) and must win cleanly over the
+     // prior for the case under test. If A was opportunistically settled during B's commit, B
+     // may conflict — that seed is not the one this scenario needs.
+-    let _ = write::commit_overwrite(&*meta, 1, &prior, &b, ORPHANED_AT).await;
++    let _ = write::commit_overwrite(&*meta, None, 1, &prior, &b, ORPHANED_AT).await;
+     let after_b = read::read_inode(&*meta, 1).await.unwrap().unwrap();
+     if after_b.chunk_map.as_flat().unwrap() != b.chunk_refs() {
+         return false;
+diff --git a/crates/dst/tests/concurrency.rs b/crates/dst/tests/concurrency.rs
+index 8d5ae3d..1863260 100644
+--- a/crates/dst/tests/concurrency.rs
++++ b/crates/dst/tests/concurrency.rs
+@@ -85,7 +85,7 @@ where
+     let v0 = write::plan_write(b"v0", CHUNK, RS, ids_from(1)).unwrap();
+     write::intent(&*meta, &v0, LEASE_EXPIRY).await.unwrap();
+     write::write_fragments(&*chunks, &v0).await.unwrap();
+-    write::commit_create(&*meta, 0, "obj", 1, &v0, 0)
++    write::commit_create(&*meta, None, 0, "obj", 1, &v0, 0)
+         .await
+         .unwrap();
+     write::release(&*meta, &v0).await.unwrap();
+@@ -103,7 +103,7 @@ where
+                 write::plan_write(b"contended", CHUNK, RS, ids_from(0x1000 * (i + 1))).unwrap();
+             write::intent(&*meta, &plan, LEASE_EXPIRY).await.unwrap();
+             write::write_fragments(&*chunks, &plan).await.unwrap();
+-            let outcome = write::commit_overwrite(&*meta, 1, &prior, &plan, 0)
++            let outcome = write::commit_overwrite(&*meta, None, 1, &prior, &plan, 0)
+                 .await
+                 .unwrap();
+             if outcome == CommitOutcome::Committed {
+diff --git a/crates/dst/tests/custodian.rs b/crates/dst/tests/custodian.rs
+index 855d789..0a88002 100644
+--- a/crates/dst/tests/custodian.rs
++++ b/crates/dst/tests/custodian.rs
+@@ -1590,7 +1590,7 @@ async fn seed_segmented(meta: &MemMeta, fleet: &Fleet<'_>, data: &[u8]) -> metad
+     write::intent(meta, &plan, 1_000).await.unwrap();
+     write::write_fragments(fleet, &plan).await.unwrap();
+     assert_eq!(
+-        write::commit_create(meta, ROOT, "obj", INODE, &plan, 0)
++        write::commit_create(meta, None, ROOT, "obj", INODE, &plan, 0)
+             .await
+             .unwrap(),
+         CommitOutcome::Committed
+@@ -2573,7 +2573,7 @@ async fn gc_walk_under_a_concurrent_unlink(
+             if delay_millis > 0 {
+                 madsim::time::sleep(Duration::from_millis(delay_millis)).await;
+             }
+-            let unlinked = metadata::unlink(&*meta, ROOT, "walk-victim", WALK_NOW)
++            let unlinked = metadata::unlink(&*meta, None, ROOT, "walk-victim", WALK_NOW)
+                 .await
+                 .unwrap()
+                 .expect("the victim's name is bound until this unlink");
+diff --git a/crates/dst/tests/network.rs b/crates/dst/tests/network.rs
+index 842d0bd..79fd5ef 100644
+--- a/crates/dst/tests/network.rs
++++ b/crates/dst/tests/network.rs
+@@ -293,7 +293,7 @@ async fn parallel_write_durability_over_network() {
+         let chunk_id = plan.chunks[0].id;
+         write::intent(&meta, &plan, LEASE_EXPIRY).await.unwrap();
+         write::write_fragments(&chunks, &plan).await.unwrap();
+-        write::commit_create(&meta, 0, "obj", 1, &plan, 0)
++        write::commit_create(&meta, None, 0, "obj", 1, &plan, 0)
+             .await
+             .unwrap();
+         write::release(&meta, &plan).await.unwrap();
+@@ -511,7 +511,7 @@ async fn exactly_one_concurrent_writer_wins_over_network() {
+         let v0 = write::plan_write(b"v0", 4, RS, ids_from(1)).unwrap();
+         write::intent(&*meta, &v0, LEASE_EXPIRY).await.unwrap();
+         write::write_fragments(&*chunks, &v0).await.unwrap();
+-        write::commit_create(&*meta, 0, "obj", 1, &v0, 0)
++        write::commit_create(&*meta, None, 0, "obj", 1, &v0, 0)
+             .await
+             .unwrap();
+         write::release(&*meta, &v0).await.unwrap();
+@@ -529,7 +529,7 @@ async fn exactly_one_concurrent_writer_wins_over_network() {
+                     write::plan_write(b"contended", 4, RS, ids_from(0x1000 * (i + 1))).unwrap();
+                 write::intent(&*meta, &plan, LEASE_EXPIRY).await.unwrap();
+                 write::write_fragments(&*chunks, &plan).await.unwrap();
+-                let outcome = write::commit_overwrite(&*meta, 1, &prior, &plan, 0)
++                let outcome = write::commit_overwrite(&*meta, None, 1, &prior, &plan, 0)
+                     .await
+                     .unwrap();
+                 if outcome == wyrd_traits::CommitOutcome::Committed {
+diff --git a/crates/dst/tests/tikv_await_commit_interleaving.rs b/crates/dst/tests/tikv_await_commit_interleaving.rs
+index bd0d011..6442727 100644
+--- a/crates/dst/tests/tikv_await_commit_interleaving.rs
++++ b/crates/dst/tests/tikv_await_commit_interleaving.rs
+@@ -114,7 +114,7 @@ async fn redb_overwrite_cas_classifies_the_stale_writer_as_conflict() {
+     let v0 = write::plan_write(b"v0", CHUNK, RS, ids_from(1)).unwrap();
+     write::intent(&*meta, &v0, LEASE_EXPIRY).await.unwrap();
+     write::write_fragments(&*chunks, &v0).await.unwrap();
+-    write::commit_create(&*meta, 0, "obj", 1, &v0, 0)
++    write::commit_create(&*meta, None, 0, "obj", 1, &v0, 0)
+         .await
+         .unwrap();
+     write::release(&*meta, &v0).await.unwrap();
+@@ -137,7 +137,7 @@ async fn redb_overwrite_cas_classifies_the_stale_writer_as_conflict() {
+             // The terminal commit-point CAS against the (possibly now-stale) `prior`.
+             // `orphaned_at_millis = 0`: this race exercises the commit point, not the
+             // overwrite-reclaim grace stamp (#364), so any value is fine here.
+-            let outcome = write::commit_overwrite(&*meta, 1, &prior, &plan, 0)
++            let outcome = write::commit_overwrite(&*meta, None, 1, &prior, &plan, 0)
+                 .await
+                 .unwrap();
+             if outcome == CommitOutcome::Committed {
+diff --git a/crates/gateway-core/src/lib.rs b/crates/gateway-core/src/lib.rs
+index dd693eb..5ad5b13 100644
+--- a/crates/gateway-core/src/lib.rs
++++ b/crates/gateway-core/src/lib.rs
+@@ -272,6 +272,11 @@ pub enum GatewayError {
+     Conflict,
+     /// A directory entry pointed at an object record the store does not hold.
+     DanglingDirent,
++    /// The container the object key names has no record (ADR-0046 decision 4): it was never
++    /// created, or its record was removed before this verb's commit. Nothing was read, written
++    /// or removed. A wire layer answers it as its protocol's missing container (S3:
++    /// `404 NoSuchBucket`), never as a missing object.
++    NoSuchContainer,
+     /// A streaming PUT's delivered bytes did not hash to the [`ContentHash::Expected`]
+     /// value — rejected before the write was published.
+     PayloadMismatch,
+@@ -312,6 +317,9 @@ impl std::fmt::Display for GatewayError {
+         match self {
+             GatewayError::Conflict => write!(f, "put rejected: a concurrent writer won the commit"),
+             GatewayError::DanglingDirent => write!(f, "dangling directory entry: object missing"),
++            GatewayError::NoSuchContainer => {
++                write!(f, "the container the object key names does not exist")
++            }
+             GatewayError::PayloadMismatch => {
+                 write!(f, "payload does not match the expected content hash")
+             }
+@@ -346,6 +354,16 @@ impl std::error::Error for GatewayError {}
+ /// Every method streams — a PUT source and a GET response are byte streams, never a
+ /// buffered whole object — so the "stream, don't buffer" invariant (0015:789 OOM cliff)
+ /// holds at the seam, not merely inside one implementation.
++///
++/// **Containers.** A key is `{container}/{name}`: the container an object is stored in is the
++/// key's segment before its first `/` (the flat encoding of ADR-0046 decision 3, the one
++/// [`ContainerGateway::list_container`] lists by). An implementer that keeps containers answers
++/// every method on a key whose container has no record with [`GatewayError::NoSuchContainer`]
++/// — never a missing object, and never a write or a removal — and commits a write or a removal
++/// only under a precondition on that record in the same commit (ADR-0046 decision 4), so no
++/// object is published into, or removed from, a container that is gone. No method takes a
++/// container of its own: the container travels in the key, and the trait stays object-only
++/// (ADR-0046 decision 6).
+ pub trait ObjectGateway: Send + Sync + 'static {
+     /// Store the object whose bytes arrive over `source` under `key`, creating it or
+     /// overwriting an existing one, without ever holding the whole object in memory.
+diff --git a/crates/gateway-s3/src/bulk_delete.rs b/crates/gateway-s3/src/bulk_delete.rs
+index 816306c..8ad22c8 100644
+--- a/crates/gateway-s3/src/bulk_delete.rs
++++ b/crates/gateway-s3/src/bulk_delete.rs
+@@ -7,7 +7,9 @@ use wyrd_traits::{BoxError, ErrorClass};
+ 
+ use crate::access_log::{worst_class, PartialFailure};
+ use crate::crypto;
+-use crate::error::{classify, error_response, record_gateway_error, xml_escape};
++use crate::error::{
++    classify, error_response, gateway_error_response, record_gateway_error, xml_escape,
++};
+ use crate::listing::list_response;
+ use crate::request_id::RequestId;
+ use crate::sigv4;
+@@ -148,7 +150,8 @@ pub(crate) fn malformed_xml(request_id: RequestId) -> Response {
+ /// Bulk **DeleteObjects** (issue #509): `POST /bucket?delete` with an XML `<Delete>` body of
+ /// keys. Deletes each named key over the existing idempotent single-object seam and answers a
+ /// `200` S3 `<DeleteResult>` — a per-key `<Deleted>` (removed AND absent keys, S3 delete being
+-/// idempotent) or `<Error>` — honouring `<Quiet>`.
++/// idempotent) or `<Error>` — honouring `<Quiet>`. In a bucket with no record it deletes nothing
++/// and answers `404 NoSuchBucket` (ADR-0046 decision 4, #1223).
+ ///
+ /// **The one destructive-path invariant** (the re-plan's whole point): any body that is not a
+ /// well-formed `<Delete>` document is `400 MalformedXML` and touches NO key. Well-formedness is
+@@ -241,6 +244,24 @@ where
+         }
+     };
+ 
++    // The bucket must exist (ADR-0046 decision 4, #1223): a bulk delete in a bucket with no
++    // record is S3's whole-request `404 NoSuchBucket`, not a `200` of per-key rows. A plain read,
++    // as HeadBucket makes; each per-key delete below still commits under the bucket record's
++    // exact bytes, so a bucket removed during the fan-out removes nothing more, and those keys
++    // answer per-key `NoSuchBucket` rows.
++    match state.gateway.head_container(bucket).await {
++        Ok(true) => {}
++        Ok(false) => {
++            return error_response(
++                request_id,
++                StatusCode::NOT_FOUND,
++                "NoSuchBucket",
++                "the specified bucket does not exist",
++            )
++        }
++        Err(err) => return gateway_error_response(request_id, &err),
++    }
++
+     // Fan out over the existing idempotent single-object delete seam (the object DELETE arm,
+     // :1755): `delete_object` returns `Ok(_)` for both a removed and an already-absent key (S3
+     // delete is idempotent — both are `<Deleted>`), and a per-key gateway error becomes a per-key
+diff --git a/crates/gateway-s3/src/error.rs b/crates/gateway-s3/src/error.rs
+index 10a6635..449da87 100644
+--- a/crates/gateway-s3/src/error.rs
++++ b/crates/gateway-s3/src/error.rs
+@@ -294,6 +294,14 @@ pub(crate) fn classify(err: &BoxError) -> (StatusCode, &'static str, String) {
+             "OperationAborted",
+             "a concurrent writer won the commit".to_string(),
+         ),
++        // An object verb on a key whose bucket has no record (ADR-0046 decision 4, #1223): S3's
++        // own answer for a missing bucket, never `NoSuchKey`. Nothing was read, written or
++        // removed.
++        Some(GatewayError::NoSuchContainer) => (
++            StatusCode::NOT_FOUND,
++            "NoSuchBucket",
++            "the specified bucket does not exist".to_string(),
++        ),
+         Some(GatewayError::PayloadMismatch) => (
+             StatusCode::BAD_REQUEST,
+             "XAmzContentSHA256Mismatch",
+diff --git a/crates/gateway-s3/src/tests/routing.rs b/crates/gateway-s3/src/tests/routing.rs
+index 38a7be3..c5f4490 100644
+--- a/crates/gateway-s3/src/tests/routing.rs
++++ b/crates/gateway-s3/src/tests/routing.rs
+@@ -54,7 +54,13 @@ struct RecordingGateway {
+     deletes: std::sync::Mutex<Vec<String>>,
+ }
+ 
+-impl ContainerGateway for RecordingGateway {}
++/// Every bucket exists for this double, so a bulk delete passes its bucket check (#1223) and
++/// reaches the per-key deletes it records.
++impl ContainerGateway for RecordingGateway {
++    async fn head_container(&self, _container: &str) -> wyrd_traits::Result<bool> {
++        Ok(true)
++    }
++}
+ 
+ impl MultipartGateway for RecordingGateway {}
+ 
+diff --git a/crates/server/src/lib.rs b/crates/server/src/lib.rs
+index c0ee9e2..859fd1d 100644
+--- a/crates/server/src/lib.rs
++++ b/crates/server/src/lib.rs
+@@ -304,7 +304,9 @@ where
+             content_type: None,
+             modified: Some(now_millis()),
+         };
+-        self.commit_written(key, &plan).await
++        // No container: the buffered PUT serves the CLI demo and in-process callers, not the S3
++        // front door, and writes its key as it is named.
++        self.commit_written(key, &plan, None).await
+     }
+ 
+     /// The largest object one PUT can publish at this gateway's chunk size: one flat map of
+@@ -339,13 +341,27 @@ where
+     /// record, a malformed placement), or whose obligation would not fit one batch beside the
+     /// overwrite's own lease guards, is refused with [`metadata::UnretirableGeneration`] and
+     /// nothing is written.
+-    async fn commit_written(&self, key: &str, plan: &write::WritePlan) -> Result<()> {
++    ///
++    /// `bucket` is the container the write is made in, as read before its data phase: the create
++    /// or the overwrite requires the container record's exact bytes in its own commit (ADR-0046
++    /// decision 4, [`metadata::require_bucket`]), so a container removed while the body streamed
++    /// makes the commit lose and publish nothing. That loss answers
++    /// [`GatewayError::NoSuchContainer`] when the container has no record by then, and
++    /// [`GatewayError::Conflict`] otherwise. `None` for the buffered PUT, which is made in no
++    /// container.
++    async fn commit_written(
++        &self,
++        key: &str,
++        plan: &write::WritePlan,
++        bucket: Option<&metadata::BucketPin>,
++    ) -> Result<()> {
+         let outcome = match read::resolve(&*self.meta, ROOT, key).await? {
+             Some(inode_id) => {
+                 let prior = read::read_inode(&*self.meta, inode_id)
+                     .await?
+                     .ok_or(GatewayError::DanglingDirent)?;
+-                write::commit_overwrite(&*self.meta, inode_id, &prior, plan, now_millis()).await?
++                write::commit_overwrite(&*self.meta, bucket, inode_id, &prior, plan, now_millis())
++                    .await?
+             }
+             None => {
+                 // Allocate the inode from the SHARED store's `meta:next_inode` CAS allocator,
+@@ -354,7 +370,8 @@ where
+                 // so two active-active gateways seeded from the same baseline mint DISTINCT
+                 // inodes and the create CAS resolves any dirent race cleanly (issue #477).
+                 let inode_id = crate::cli::alloc_inode(&*self.meta).await?;
+-                write::commit_create(&*self.meta, ROOT, key, inode_id, plan, now_millis()).await?
++                write::commit_create(&*self.meta, bucket, ROOT, key, inode_id, plan, now_millis())
++                    .await?
+             }
+         };
+         match outcome {
+@@ -362,10 +379,37 @@ where
+                 write::release(&*self.meta, plan).await?;
+                 Ok(())
+             }
++            // The commit lost its container precondition if the record is gone: the container
++            // was removed under the write, which names it missing rather than a racing writer.
++            CommitOutcome::Conflict if bucket.is_some() && self.container(key).await?.is_none() => {
++                Err(GatewayError::NoSuchContainer.into())
++            }
+             CommitOutcome::Conflict => Err(GatewayError::Conflict.into()),
+         }
+     }
+ 
++    /// The record of the container `key` is stored in, as the pin a write or removal in it
++    /// commits under (ADR-0046 decision 4), or `None` when that container has no record. The
++    /// container is the key's segment before its first `/`: the flat `{container}/{key}`
++    /// encoding every object is stored under (ADR-0046 decision 3), the encoding
++    /// [`list_container`](ContainerGateway::list_container) scans by. A key with no `/` is in no
++    /// container.
++    async fn container(&self, key: &str) -> Result<Option<metadata::BucketPin>> {
++        match key.split_once('/') {
++            Some((container, _)) => metadata::BucketPin::read(&*self.meta, container).await,
++            None => Ok(None),
++        }
++    }
++
++    /// [`container`](Self::container), refusing a key whose container has no record with
++    /// [`GatewayError::NoSuchContainer`]: the one existence read every object verb on the seam
++    /// makes before it reads, writes or removes anything.
++    async fn container_pin(&self, key: &str) -> Result<metadata::BucketPin> {
++        self.container(key)
++            .await?
++            .ok_or_else(|| GatewayError::NoSuchContainer.into())
++    }
++
+     /// S3 GET: read the object stored under `key`, or `None` if there is none.
+     /// Fragment checksums are verified on the way out (never returns bad data).
+     pub async fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>> {
+@@ -481,6 +525,11 @@ where
+         S: futures_util::Stream<Item = Result<Bytes>> + Send + Unpin + 'static,
+     {
+         self.admit_single_put(declared_len)?;
++        // ADR-0046 decision 4: the container must exist. Read before the body is polled, so a
++        // PUT into an absent container is refused with nothing read and nothing written — no
++        // chunk, no write lease; the commit then requires these exact bytes, so a container
++        // removed while the body streams publishes nothing either.
++        let bucket = self.container_pin(key).await?;
+         let mut hashing = HashingSource::new(DeclaredLengthSource::new(source, declared_len));
+         let mut plan = write::stream_write_data(
+             &*self.meta,
+@@ -517,7 +566,7 @@ where
+             content_type,
+             modified: Some(now_millis()),
+         };
+-        self.commit_written(key, &plan).await?;
++        self.commit_written(key, &plan, Some(&bucket)).await?;
+         Ok(digest)
+     }
+ 
+@@ -529,6 +578,9 @@ where
+     /// [`ObjectRead`](wyrd_gateway_core::ObjectRead) stream so the seam names no runtime
+     /// detail, and the committed object size rides alongside it for response framing.
+     async fn get_object_streaming(self: Arc<Self>, key: &str) -> Result<Option<ObjectRead>> {
++        // ADR-0046 decision 4: a plain read of the container record first, so an absent
++        // container answers `NoSuchContainer`, never a missing object.
++        self.container_pin(key).await?;
+         let Some((inode_id, inode)) = read::committed_inode(&*self.meta, ROOT, key).await? else {
+             return Ok(None);
+         };
+@@ -623,6 +675,8 @@ where
+         key: &str,
+         range: ByteRange,
+     ) -> Result<Option<RangeRead>> {
++        // ADR-0046 decision 4, as for the whole-object GET: the container record first.
++        self.container_pin(key).await?;
+         let Some((inode_id, inode)) = read::committed_inode(&*self.meta, ROOT, key).await? else {
+             return Ok(None);
+         };
+@@ -732,7 +786,9 @@ where
+     /// metadata round-trip, not a chunk read.
+     async fn head_object(&self, key: &str) -> Result<Option<ObjectMeta>> {
+         // The inode id is not needed here: HEAD never resolves the chunk map (a segmented
+-        // root's own fields answer it), which is what keeps it one metadata round-trip.
++        // root's own fields answer it), which is what keeps it one metadata round-trip beside the
++        // container record, read first (ADR-0046 decision 4).
++        self.container_pin(key).await?;
+         let Some((_inode_id, inode)) = read::committed_inode(&*self.meta, ROOT, key).await? else {
+             return Ok(None);
+         };
+@@ -746,7 +802,8 @@ where
+ 
+     /// DELETE: remove the object stored under `key`. Returns `true` if an object was removed
+     /// and `false` if `key` was already absent — DELETE is **idempotent** (S3's 204), so
+-    /// deleting a missing key is a success, not an error.
++    /// deleting a missing key is a success, not an error. A key whose container has no record
++    /// is [`GatewayError::NoSuchContainer`] instead (ADR-0046 decision 4).
+     ///
+     /// The dirent and its inode are removed under a compare-and-set on both records
+     /// ([`metadata::unlink`]). If a concurrent writer wins that CAS, we re-resolve:
+@@ -775,7 +832,12 @@ where
+         // genuine concurrent-delete race resolves on the first re-check.
+         const MAX_DELETE_RETRIES: usize = 8;
+         for _ in 0..MAX_DELETE_RETRIES {
+-            match metadata::unlink(&*self.meta, ROOT, key, now_millis()).await? {
++            // ADR-0046 decision 4: every attempt reads the container record and the removal
++            // requires its exact bytes in the same commit, so a DELETE in an absent container
++            // answers `NoSuchContainer`, and one whose container is removed before its commit
++            // loses, removes nothing, and answers it on the next attempt's read.
++            let bucket = self.container_pin(key).await?;
++            match metadata::unlink(&*self.meta, Some(&bucket), ROOT, key, now_millis()).await? {
+                 None => return Ok(false),
+                 Some(metadata::Unlinked {
+                     outcome: CommitOutcome::Committed,
+@@ -795,7 +857,8 @@ where
+                         // A racing DELETE removed it first: idempotent success.
+                         return Ok(false);
+                     }
+-                    // A racing overwrite replaced the inode: retry against the new one.
++                    // A racing overwrite replaced the inode, or the container record went:
++                    // retry, and the next attempt's container read tells the two apart.
+                 }
+             }
+         }
+diff --git a/crates/server/tests/consistency_observable.rs b/crates/server/tests/consistency_observable.rs
+index 685ee50..61fa9af 100644
+--- a/crates/server/tests/consistency_observable.rs
++++ b/crates/server/tests/consistency_observable.rs
+@@ -20,6 +20,7 @@ use std::sync::Arc;
+ use tokio::net::TcpListener;
+ use wyrd_chunkstore_fs::FsChunkStore;
+ use wyrd_coordination_mem::MemCoordination;
++use wyrd_gateway_core::{ContainerCreateAnswer, ContainerGateway};
+ use wyrd_gateway_s3::sigv4::Credentials;
+ use wyrd_gateway_s3::{S3Config, S3Gateway};
+ use wyrd_metadata_redb::RedbMetadataStore;
+@@ -57,6 +58,15 @@ async fn start_gateway_with_handle() -> (SocketAddr, tempfile::TempDir, tokio::t
+         FsChunkStore::open(dir.path()).expect("fs store"),
+         MemCoordination::new(),
+     ));
++    // The object verbs need their bucket's record (ADR-0046 decision 4, #1223): create it through
++    // the gateway's CreateBucket (#1221) before serving.
++    assert_eq!(
++        gateway
++            .create_container(BUCKET)
++            .await
++            .expect("create the bucket"),
++        ContainerCreateAnswer::Created
++    );
+     let config = S3Config::new(vec![Credentials {
+         access_key_id: ACCESS_KEY.to_string(),
+         secret_access_key: SECRET_KEY.to_string(),
+diff --git a/crates/server/tests/consistency_run_fdb.rs b/crates/server/tests/consistency_run_fdb.rs
+index eb99606..dd66c5c 100644
+--- a/crates/server/tests/consistency_run_fdb.rs
++++ b/crates/server/tests/consistency_run_fdb.rs
+@@ -113,6 +113,7 @@ fn run(cluster_file: String) {
+ 
+     use wyrd_chunkstore_fs::FsChunkStore;
+     use wyrd_coordination_mem::MemCoordination;
++    use wyrd_gateway_core::{ContainerCreateAnswer, ContainerGateway};
+     use wyrd_gateway_s3::sigv4::Credentials;
+     use wyrd_gateway_s3::{S3Config, S3Gateway};
+     use wyrd_metadata_fault_conformance::nemesis::{ClockSkewLeg, PartitionLeg, ProcessPauseLeg};
+@@ -164,6 +165,21 @@ fn run(cluster_file: String) {
+             FsChunkStore::open(dir.path()).expect("fs store"),
+             MemCoordination::new(),
+         ));
++        // The object verbs need their bucket's record (ADR-0046 decision 4, #1223): create the
++        // bucket every pool below drives (`BUCKET`) through the gateway's CreateBucket (#1221)
++        // before serving. The cluster is live and persistent, so a record a run before this one
++        // left under the same prefix serves as well as a fresh one.
++        let created = gateway
++            .create_container("wyrd-consistency-run")
++            .await
++            .expect("create the bucket");
++        assert!(
++            matches!(
++                created,
++                ContainerCreateAnswer::Created | ContainerCreateAnswer::AlreadyExists
++            ),
++            "CreateBucket wyrd-consistency-run: {created:?}"
++        );
+         let config = S3Config::new(vec![Credentials {
+             access_key_id: ACCESS_KEY.to_string(),
+             secret_access_key: SECRET_KEY.to_string(),
+diff --git a/crates/server/tests/consistency_workload.rs b/crates/server/tests/consistency_workload.rs
+index 7573314..6fa2577 100644
+--- a/crates/server/tests/consistency_workload.rs
++++ b/crates/server/tests/consistency_workload.rs
+@@ -39,6 +39,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
+ use tokio::net::TcpListener;
+ use wyrd_chunkstore_fs::FsChunkStore;
+ use wyrd_coordination_mem::MemCoordination;
++use wyrd_gateway_core::{ContainerCreateAnswer, ContainerGateway};
+ use wyrd_gateway_s3::sigv4::Credentials;
+ use wyrd_gateway_s3::{S3Config, S3Gateway};
+ use wyrd_metadata_redb::RedbMetadataStore;
+@@ -836,6 +837,15 @@ async fn start_gateway() -> (SocketAddr, tempfile::TempDir) {
+         FsChunkStore::open(dir.path()).expect("fs store"),
+         MemCoordination::new(),
+     ));
++    // The object verbs need their bucket's record (ADR-0046 decision 4, #1223): create it through
++    // the gateway's CreateBucket (#1221) before serving.
++    assert_eq!(
++        gateway
++            .create_container(BUCKET)
++            .await
++            .expect("create the bucket"),
++        ContainerCreateAnswer::Created
++    );
+     let config = S3Config::new(vec![Credentials {
+         access_key_id: ACCESS_KEY.to_string(),
+         secret_access_key: SECRET_KEY.to_string(),
+diff --git a/crates/server/tests/custodian_gc.rs b/crates/server/tests/custodian_gc.rs
+index 052f651..647559d 100644
+--- a/crates/server/tests/custodian_gc.rs
++++ b/crates/server/tests/custodian_gc.rs
+@@ -578,7 +578,7 @@ async fn deployed_role_reclaims_orphaned_bytes_after_grace_elapses() {
+     // DELETE the doomed object through the production write path: `unlink` removes its metadata
+     // and, in the SAME atomic commit, writes an orphan grace record (keyed by the placed
+     // D-server) for every fragment it placed — the marks GC reads (metadata.rs:369-415).
+-    let unlinked = metadata::unlink(&meta, ROOT, "doomed", ORPHANED_AT)
++    let unlinked = metadata::unlink(&meta, None, ROOT, "doomed", ORPHANED_AT)
+         .await
+         .unwrap()
+         .expect("the doomed object existed and was unlinked");
+@@ -646,7 +646,7 @@ async fn deployed_role_keeps_orphaned_bytes_within_the_grace_window() {
+         write_rs_2_1_as(&meta, &fleet, DOOMED_INODE, "doomed", DOOMED_CHUNK).await;
+     }
+ 
+-    let unlinked = metadata::unlink(&meta, ROOT, "doomed", ORPHANED_AT)
++    let unlinked = metadata::unlink(&meta, None, ROOT, "doomed", ORPHANED_AT)
+         .await
+         .unwrap()
+         .expect("the doomed object existed and was unlinked");
+@@ -856,7 +856,7 @@ async fn deployed_role_defers_gc_and_preserves_a_skipped_servers_evidence() {
+         };
+         write_rs_2_1_as(&meta, &fleet, DOOMED_INODE, "doomed", DOOMED_CHUNK).await;
+     }
+-    let unlinked = metadata::unlink(&meta, ROOT, "doomed", ORPHANED_AT)
++    let unlinked = metadata::unlink(&meta, None, ROOT, "doomed", ORPHANED_AT)
+         .await
+         .unwrap()
+         .expect("the doomed object existed and was unlinked");
+@@ -930,7 +930,7 @@ async fn deployed_role_reclaims_at_the_exact_grace_boundary() {
+         };
+         write_rs_2_1_as(&meta, &fleet, DOOMED_INODE, "doomed", DOOMED_CHUNK).await;
+     }
+-    let unlinked = metadata::unlink(&meta, ROOT, "doomed", ORPHANED_AT)
++    let unlinked = metadata::unlink(&meta, None, ROOT, "doomed", ORPHANED_AT)
+         .await
+         .unwrap()
+         .expect("the doomed object existed and was unlinked");
+diff --git a/crates/server/tests/dst_commit.rs b/crates/server/tests/dst_commit.rs
+index 03a2b5b..794236e 100644
+--- a/crates/server/tests/dst_commit.rs
++++ b/crates/server/tests/dst_commit.rs
+@@ -60,7 +60,7 @@ async fn put_new(
+     write::intent(meta, &plan, NOW + TTL).await.unwrap();
+     write::write_fragments(chunks, &plan).await.unwrap();
+     assert_eq!(
+-        write::commit_create(meta, 0, name, id, &plan, NOW)
++        write::commit_create(meta, None, 0, name, id, &plan, NOW)
+             .await
+             .unwrap(),
+         CommitOutcome::Committed
+@@ -95,10 +95,10 @@ fn exactly_one_wins(scheme: EcScheme, seed: u64) {
+             write::intent(&meta, plan, NOW + TTL).await.unwrap();
+             write::write_fragments(&chunks, plan).await.unwrap();
+         }
+-        let out_a = write::commit_overwrite(&meta, 1, &prior, &plan_a, 0)
++        let out_a = write::commit_overwrite(&meta, None, 1, &prior, &plan_a, 0)
+             .await
+             .unwrap();
+-        let out_b = write::commit_overwrite(&meta, 1, &prior, &plan_b, 0)
++        let out_b = write::commit_overwrite(&meta, None, 1, &prior, &plan_b, 0)
+             .await
+             .unwrap();
+         assert_eq!(out_a, CommitOutcome::Committed, "seed {seed}");
+@@ -132,7 +132,7 @@ fn never_a_hybrid(scheme: EcScheme, seed: u64) {
+         let plan = write::plan_write(&v2, CHUNK, scheme, ids_from(0x9_0000)).unwrap();
+         write::intent(&meta, &plan, NOW + TTL).await.unwrap();
+         write::write_fragments(&chunks, &plan).await.unwrap();
+-        write::commit_overwrite(&meta, 1, &snapshot, &plan, 0)
++        write::commit_overwrite(&meta, None, 1, &snapshot, &plan, 0)
+             .await
+             .unwrap();
+ 
+@@ -165,7 +165,7 @@ fn crash_is_atomic(scheme: EcScheme, seed: u64) {
+         let plan = write::plan_write(&data, CHUNK, scheme, ids_from(0x10)).unwrap();
+         write::intent(&meta, &plan, NOW + TTL).await.unwrap();
+         write::write_fragments(&chunks, &plan).await.unwrap();
+-        write::commit_create(&meta, 0, "obj", 1, &plan, NOW)
++        write::commit_create(&meta, None, 0, "obj", 1, &plan, NOW)
+             .await
+             .unwrap();
+         // --- crash: no release ---
+diff --git a/crates/server/tests/e2e.rs b/crates/server/tests/e2e.rs
+index 40c8334..7d8a2a2 100644
+--- a/crates/server/tests/e2e.rs
++++ b/crates/server/tests/e2e.rs
+@@ -82,18 +82,25 @@ fn gateway_composes_the_coordination_backend() {
+ async fn buffered_put_stamps_publication_metadata() {
+     use sha2::{Digest, Sha256};
+     use std::sync::Arc;
+-    use wyrd_gateway_core::ObjectGateway;
++    use wyrd_gateway_core::{ContainerCreateAnswer, ContainerGateway, ObjectGateway};
+ 
+     fn hex(bytes: &[u8]) -> String {
+         bytes.iter().map(|b| format!("{b:02x}")).collect()
+     }
+ 
+     let (gw, _dir) = gateway();
+-    gw.put_object("obj", b"buffered bytes").await.unwrap();
++    // The streaming GET answers `NoSuchContainer` in a bucket with no record (ADR-0046
++    // decision 4, #1223): the object is read in bucket `b`, created through the gateway's
++    // CreateBucket (#1221).
++    assert_eq!(
++        gw.create_container("b").await.unwrap(),
++        ContainerCreateAnswer::Created
++    );
++    gw.put_object("b/obj", b"buffered bytes").await.unwrap();
+ 
+     let gw = Arc::new(gw);
+     let read = Arc::clone(&gw)
+-        .get_object_streaming("obj")
++        .get_object_streaming("b/obj")
+         .await
+         .unwrap()
+         .expect("the object just written reads back");
+@@ -112,9 +119,9 @@ async fn buffered_put_stamps_publication_metadata() {
+     );
+ 
+     // A buffered overwrite is a FRESH publication: the digest tracks the new bytes.
+-    gw.put_object("obj", b"replaced bytes").await.unwrap();
++    gw.put_object("b/obj", b"replaced bytes").await.unwrap();
+     let read = Arc::clone(&gw)
+-        .get_object_streaming("obj")
++        .get_object_streaming("b/obj")
+         .await
+         .unwrap()
+         .expect("the overwritten object reads back");
+diff --git a/crates/server/tests/erasure_path.rs b/crates/server/tests/erasure_path.rs
+index 81e7880..6013d17 100644
+--- a/crates/server/tests/erasure_path.rs
++++ b/crates/server/tests/erasure_path.rs
+@@ -162,10 +162,10 @@ fn exactly_one_overwrite_wins_under_rs() {
+             write::intent(&meta, &plan_b, NOW + TTL).await.unwrap();
+             write::write_fragments(&chunks, &plan_b).await.unwrap();
+ 
+-            let a = write::commit_overwrite(&meta, 1, &prior, &plan_a, 0)
++            let a = write::commit_overwrite(&meta, None, 1, &prior, &plan_a, 0)
+                 .await
+                 .unwrap();
+-            let b = write::commit_overwrite(&meta, 1, &prior, &plan_b, 0)
++            let b = write::commit_overwrite(&meta, None, 1, &prior, &plan_b, 0)
+                 .await
+                 .unwrap();
+             assert_eq!(a, CommitOutcome::Committed, "seed {seed}: first wins");
+diff --git a/crates/server/tests/last_modified_monotonic.rs b/crates/server/tests/last_modified_monotonic.rs
+index d5eeaf4..2597854 100644
+--- a/crates/server/tests/last_modified_monotonic.rs
++++ b/crates/server/tests/last_modified_monotonic.rs
+@@ -86,7 +86,7 @@ use wyrd_chunkstore_fs::FsChunkStore;
+ use wyrd_coordination_mem::MemCoordination;
+ use wyrd_core::metadata::{self, encode, inode_key, EcScheme, InodeRecord, InodeState, ObjectMeta};
+ use wyrd_core::write;
+-use wyrd_gateway_core::{ContentHash, ObjectGateway};
++use wyrd_gateway_core::{ContainerCreateAnswer, ContainerGateway, ContentHash, ObjectGateway};
+ use wyrd_gateway_s3::sigv4::{format_amz_date, sign, Credentials as GatewayCredentials};
+ use wyrd_gateway_s3::{S3Config, S3Gateway};
+ use wyrd_metadata_redb::RedbMetadataStore;
+@@ -104,8 +104,10 @@ const MINUTE: u64 = 60 * SECOND;
+ const HOUR: u64 = 60 * MINUTE;
+ const DAY: u64 = 24 * HOUR;
+ 
+-/// The key legs (1)–(6) address through `ObjectGateway`.
+-const KEY: &str = "doc";
++/// The key legs (1)–(6) address through `ObjectGateway`: `doc` in [`BUCKET`], which
++/// [`gateway_over`] creates, since an object verb answers `NoSuchContainer` in a bucket with no
++/// record (ADR-0046 decision 4, #1223).
++const KEY: &str = "stamps/doc";
+ /// Same-size bodies: a same-size overwrite is the case a size-and-mtime sync tool misses.
+ const OLD: &[u8] = b"old-bytes-of-file";
+ const NEW: &[u8] = b"NEW-BYTES-OF-FILE";
+@@ -194,7 +196,7 @@ async fn seed_file(
+             .await
+             .expect("fan out");
+         assert_eq!(
+-            write::commit_create(meta, ROOT, name, inode, &plan, NOW)
++            write::commit_create(meta, None, ROOT, name, inode, &plan, NOW)
+                 .await
+                 .expect("commit"),
+             CommitOutcome::Committed
+@@ -210,13 +212,21 @@ fn gateway(meta: RedbMetadataStore, chunks: FsChunkStore) -> TestGateway {
+     Gateway::new(meta, chunks, MemCoordination::new()).with_chunk_size(CHUNK)
+ }
+ 
+-/// A gateway over a store holding `KEY` stamped `modified` (or nothing, for a create).
++/// A gateway over a store holding `KEY` stamped `modified` (or nothing, for a create), with
++/// [`BUCKET`] created through the gateway's CreateBucket (#1221).
+ async fn gateway_over(prior: Option<u64>) -> (TestGateway, tempfile::TempDir) {
+     let (meta, chunks, dir) = backends();
+     if let Some(modified) = prior {
+         seed_file(&meta, &chunks, 1_001, KEY, OLD, modified).await;
+     }
+-    (gateway(meta, chunks), dir)
++    let gw = gateway(meta, chunks);
++    assert_eq!(
++        bounded("creating the bucket", gw.create_container(BUCKET))
++            .await
++            .expect("create the bucket"),
++        ContainerCreateAnswer::Created
++    );
++    (gw, dir)
+ }
+ 
+ /// PUT `data` under `KEY` through one of the two gateway PUT paths; returns the new ETag.
+@@ -418,6 +428,7 @@ async fn overwrite(
+             Api::SupersedingLeased => {
+                 metadata::commit_chunk_map_superseding_leased(
+                     store,
++                    None,
+                     ID,
+                     &prior,
+                     vec![],
+diff --git a/crates/server/tests/read_path.rs b/crates/server/tests/read_path.rs
+index 3d8206b..941141e 100644
+--- a/crates/server/tests/read_path.rs
++++ b/crates/server/tests/read_path.rs
+@@ -103,7 +103,7 @@ fn reader_sees_old_or_new_version_never_a_hybrid() {
+         write::intent(&meta, &plan2, NOW + TTL).await.unwrap();
+         write::write_fragments(&chunks, &plan2).await.unwrap();
+         assert_eq!(
+-            write::commit_overwrite(&meta, 1, &v1, &plan2, 0)
++            write::commit_overwrite(&meta, None, 1, &v1, &plan2, 0)
+                 .await
+                 .unwrap(),
+             CommitOutcome::Committed
+diff --git a/crates/server/tests/request_capacity_planes.rs b/crates/server/tests/request_capacity_planes.rs
+index c7c91a7..04ccb83 100644
+--- a/crates/server/tests/request_capacity_planes.rs
++++ b/crates/server/tests/request_capacity_planes.rs
+@@ -75,7 +75,8 @@ use wyrd_chunkstore_fs::FsChunkStore;
+ use wyrd_chunkstore_grpc::GrpcChunkStore;
+ use wyrd_coordination_mem::MemCoordination;
+ use wyrd_gateway_core::{
+-    ContainerGateway, ContentHash, MultipartGateway, ObjectGateway, ObjectMeta, ObjectRead,
++    ContainerCreateAnswer, ContainerGateway, ContentHash, MultipartGateway, ObjectGateway,
++    ObjectMeta, ObjectRead,
+ };
+ use wyrd_gateway_s3::sigv4::{format_amz_date, sign, Credentials};
+ use wyrd_gateway_s3::{S3Config, S3Gateway};
+@@ -190,7 +191,13 @@ type Backend = Gateway<RedbMetadataStore, FsChunkStore, MemCoordination>;
+ /// production: the test injects the fault, it does not assert the classification.
+ struct FaultyGateway;
+ 
+-impl ContainerGateway for FaultyGateway {}
++/// Every bucket exists for this gateway, so a bulk delete passes its bucket check (#1223) and
++/// reaches the per-key deletes whose faults it counts.
++impl ContainerGateway for FaultyGateway {
++    async fn head_container(&self, _container: &str) -> Result<bool> {
++        Ok(true)
++    }
++}
+ 
+ impl MultipartGateway for FaultyGateway {}
+ 
+@@ -522,7 +529,20 @@ async fn the_request_plane_records_per_op_latency_for_a_put_and_a_get() {
+     enable_metric_callsites();
+     let telemetry = prometheus_telemetry();
+     let dir = tempfile::tempdir().expect("temp dir");
+-    let addr = start_s3(build_gateway(dir.path()), &telemetry).await;
++    let gateway = build_gateway(dir.path());
++    // The object's bucket exists before the role serves (an object verb in a bucket never
++    // created answers `404 NoSuchBucket`, #1223). Created in-process, not by a wire
++    // CreateBucket: that request is a `PUT` on the request plane, and this test counts EXACTLY
++    // one `op="put"` sample.
++    assert_eq!(
++        gateway
++            .create_container("bucket")
++            .await
++            .expect("create bucket"),
++        ContainerCreateAnswer::Created,
++        "the bucket is created"
++    );
++    let addr = start_s3(gateway, &telemetry).await;
+ 
+     let object = b"observe this object's request plane, every byte of it".to_vec();
+     assert_eq!(
+diff --git a/crates/server/tests/s3_aws_chunked_body_end.rs b/crates/server/tests/s3_aws_chunked_body_end.rs
+index 15f2049..3d21ecd 100644
+--- a/crates/server/tests/s3_aws_chunked_body_end.rs
++++ b/crates/server/tests/s3_aws_chunked_body_end.rs
+@@ -89,6 +89,26 @@ async fn start_gateway() -> (SocketAddr, tempfile::TempDir) {
+     tokio::spawn(async move {
+         server.serve(listener).await.expect("serve");
+     });
++    // The object verbs need their bucket's record (ADR-0046 decision 4, #1223): create it over
++    // S3, as a client does (CreateBucket, #1221).
++    let signed = sign(
++        "PUT",
++        "/wyrd-bucket",
++        "",
++        &addr.to_string(),
++        &format_amz_date(SystemTime::now()),
++        b"",
++        &creds(),
++        REGION,
++        "s3",
++    );
++    let headers = vec![
++        ("authorization".to_string(), signed.authorization),
++        ("x-amz-date".to_string(), signed.amz_date),
++        ("x-amz-content-sha256".to_string(), signed.content_sha256),
++    ];
++    let created = exchange(addr, &head("PUT", "/wyrd-bucket", addr, &headers, 0), b"").await;
++    assert_eq!(created.status, 200, "CreateBucket wyrd-bucket: {created:?}");
+     (addr, dir)
+ }
+ 
+diff --git a/crates/server/tests/s3_chunk_size_flag.rs b/crates/server/tests/s3_chunk_size_flag.rs
+index 996cae4..6b6c5e0 100644
+--- a/crates/server/tests/s3_chunk_size_flag.rs
++++ b/crates/server/tests/s3_chunk_size_flag.rs
+@@ -207,11 +207,17 @@ fn s3_args<'a>(data_dir: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+     args
+ }
+ 
+-/// Start a role that MUST come up serving; panic (killing the child) otherwise.
++/// Start a role that MUST come up serving, with `wyrd-bucket` created over the wire (an object
++/// verb in a bucket never created answers `404 NoSuchBucket`, #1223); panic (killing the
++/// child) otherwise.
+ fn serve(data_dir: &Path, extra: &[&str]) -> (WyrdProcess, SocketAddr) {
+     let data_dir = data_dir.to_str().expect("utf-8 path");
+     match WyrdProcess::spawn(&s3_args(data_dir, extra)).launch() {
+-        Launch::Serving { role, addr } => (role, addr),
++        Launch::Serving { role, addr } => {
++            let created = signed_request(addr, "PUT", "/wyrd-bucket", b"");
++            assert_eq!(created.status, 200, "CreateBucket wyrd-bucket");
++            (role, addr)
++        }
+         Launch::Exited { status, stderr } => {
+             panic!("`wyrd s3 {extra:?}` must start serving, but exited {status}:\n{stderr}")
+         }
+diff --git a/crates/server/tests/s3_copy_object_guard.rs b/crates/server/tests/s3_copy_object_guard.rs
+index 988ead7..6ca85d9 100644
+--- a/crates/server/tests/s3_copy_object_guard.rs
++++ b/crates/server/tests/s3_copy_object_guard.rs
+@@ -72,6 +72,17 @@ async fn start_gateway() -> (SocketAddr, tempfile::TempDir) {
+     tokio::spawn(async move {
+         server.serve(listener).await.expect("serve");
+     });
++    // The object verbs need their bucket's record (ADR-0046 decision 4, #1223): create it over
++    // S3, as a client does (CreateBucket, #1221).
++    let created = send(
++        addr,
++        "PUT",
++        "/wyrd-bucket",
++        &signed_headers("PUT", "/wyrd-bucket", &addr.to_string(), b""),
++        b"",
++    )
++    .await;
++    assert_eq!(created.0, 200, "CreateBucket wyrd-bucket");
+     (addr, dir)
+ }
+ 
+diff --git a/crates/server/tests/s3_delete_objects.rs b/crates/server/tests/s3_delete_objects.rs
+index bb1c8f8..a5f4682 100644
+--- a/crates/server/tests/s3_delete_objects.rs
++++ b/crates/server/tests/s3_delete_objects.rs
+@@ -96,6 +96,32 @@ async fn start_gateway() -> (SocketAddr, tempfile::TempDir) {
+     tokio::spawn(async move {
+         server.serve(listener).await.expect("serve");
+     });
++    // The object verbs need their bucket's record (ADR-0046 decision 4, #1223): create it over
++    // S3, as a client does (CreateBucket, #1221).
++    let creds = Credentials {
++        access_key_id: ACCESS_KEY.to_string(),
++        secret_access_key: SECRET_KEY.to_string(),
++    };
++    let path = format!("/{BUCKET}");
++    let amz_date = format_amz_date(SystemTime::now());
++    let signed = sign(
++        "PUT",
++        &path,
++        "",
++        &addr.to_string(),
++        &amz_date,
++        b"",
++        &creds,
++        REGION,
++        "s3",
++    );
++    let headers = vec![
++        ("authorization".to_string(), signed.authorization),
++        ("x-amz-date".to_string(), signed.amz_date),
++        ("x-amz-content-sha256".to_string(), signed.content_sha256),
++    ];
++    let (status, _, _) = send(addr, "PUT", &path, &headers, b"").await;
++    assert_eq!(status, 200, "CreateBucket {BUCKET}");
+     (addr, dir)
+ }
+ 
+diff --git a/crates/server/tests/s3_gateway_cluster.rs b/crates/server/tests/s3_gateway_cluster.rs
+index fe2a150..3333bb6 100644
+--- a/crates/server/tests/s3_gateway_cluster.rs
++++ b/crates/server/tests/s3_gateway_cluster.rs
+@@ -174,6 +174,15 @@ async fn s3_gateway_composed_over_cluster_backends_lands_fragments_on_dservers()
+     let key = "cluster/round-trip-object";
+     let object: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+ 
++    // The bucket first: an object verb in a bucket never created answers `404 NoSuchBucket`
++    // (#1223).
++    client
++        .create_bucket()
++        .bucket(bucket)
++        .send()
++        .await
++        .expect("an S3 CreateBucket through the cluster-composed gateway must be accepted");
++
+     client
+         .put_object()
+         .bucket(bucket)
+diff --git a/crates/server/tests/s3_head_object.rs b/crates/server/tests/s3_head_object.rs
+index 4ee6e87..d52b97a 100644
+--- a/crates/server/tests/s3_head_object.rs
++++ b/crates/server/tests/s3_head_object.rs
+@@ -63,6 +63,17 @@ async fn start_gateway() -> (SocketAddr, tempfile::TempDir) {
+     tokio::spawn(async move {
+         server.serve(listener).await.expect("serve");
+     });
++    // The object verbs need their bucket's record (ADR-0046 decision 4, #1223): create it over
++    // S3, as a client does (CreateBucket, #1221).
++    let created = send(
++        addr,
++        "PUT",
++        "/wyrd-bucket",
++        &signed_headers("PUT", "/wyrd-bucket", &addr.to_string(), b""),
++        b"",
++    )
++    .await;
++    assert_eq!(created.status, 200, "CreateBucket wyrd-bucket");
+     (addr, dir)
+ }
+ 
+diff --git a/crates/server/tests/s3_http_wire.rs b/crates/server/tests/s3_http_wire.rs
+index 025daf2..8ebb9fe 100644
+--- a/crates/server/tests/s3_http_wire.rs
++++ b/crates/server/tests/s3_http_wire.rs
+@@ -41,7 +41,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
+ use tokio::net::{TcpListener, TcpStream};
+ use wyrd_chunkstore_fs::FsChunkStore;
+ use wyrd_coordination_mem::MemCoordination;
+-use wyrd_gateway_core::ObjectGateway;
++use wyrd_gateway_core::{ContainerCreateAnswer, ContainerGateway, ObjectGateway};
+ use wyrd_gateway_s3::sigv4::{format_amz_date, sign, Credentials};
+ use wyrd_gateway_s3::{S3Config, S3Gateway};
+ use wyrd_metadata_redb::RedbMetadataStore;
+@@ -88,6 +88,17 @@ async fn start_gateway_with_handle() -> (SocketAddr, tempfile::TempDir, Arc<Back
+     tokio::spawn(async move {
+         server.serve(listener).await.expect("serve");
+     });
++    // The object verbs need their bucket's record (ADR-0046 decision 4, #1223): create it over
++    // S3, as a client does (CreateBucket, #1221).
++    let created = send(
++        addr,
++        "PUT",
++        "/wyrd-bucket",
++        &signed_headers("PUT", "/wyrd-bucket", &addr.to_string(), b""),
++        b"",
++    )
++    .await;
++    assert_eq!(created.0, 200, "CreateBucket wyrd-bucket");
+     (addr, dir, gateway)
+ }
+ 
+@@ -340,6 +351,15 @@ async fn wrong_signature_is_refused_and_stores_nothing() {
+ async fn concurrent_delete_is_idempotent() {
+     let dir = tempfile::tempdir().expect("temp dir");
+     let gateway = build_gateway(dir.path());
++    // The object verbs need their bucket's record (ADR-0046 decision 4, #1223): create it
++    // through the gateway's CreateBucket (#1221), as the wire route does.
++    assert_eq!(
++        gateway
++            .create_container("wyrd-bucket")
++            .await
++            .expect("create"),
++        ContainerCreateAnswer::Created
++    );
+ 
+     for round in 0..64 {
+         let key = format!("wyrd-bucket/raced-delete-{round}");
+@@ -393,6 +413,15 @@ async fn get_streaming_resolved_before_delete_is_not_truncated() {
+ 
+     let dir = tempfile::tempdir().expect("temp dir");
+     let gateway = build_gateway(dir.path()); // 8-byte chunks → a genuinely multi-chunk object
++                                             // The object verbs need their bucket's record (ADR-0046 decision 4, #1223): create it
++                                             // through the gateway's CreateBucket (#1221), as the wire route does.
++    assert_eq!(
++        gateway
++            .create_container("wyrd-bucket")
++            .await
++            .expect("create"),
++        ContainerCreateAnswer::Created
++    );
+     let key = "wyrd-bucket/read-during-delete";
+     let object = b"a multi-chunk object being read while it is concurrently deleted".to_vec();
+     gateway.put_object(key, &object).await.expect("put");
+@@ -785,6 +814,12 @@ async fn restart_recovers_id_allocators_over_orphan_ledger_no_reclaim_loss() {
+             FsChunkStore::open(&frags).expect("fs store"),
+             MemCoordination::new(),
+         );
++        // The DELETE needs its bucket's record (ADR-0046 decision 4, #1223): create it through
++        // the gateway's CreateBucket (#1221).
++        assert_eq!(
++            g1.create_container("bucket").await.expect("create"),
++            ContainerCreateAnswer::Created
++        );
+         g1.put_object("bucket/a", b"the deleted object's bytes")
+             .await
+             .expect("PUT A");
+@@ -930,6 +965,15 @@ mod streaming_behaviour {
+             )
+             .with_chunk_size(CHUNK),
+         );
++        // The PUT needs its bucket's record (ADR-0046 decision 4, #1223): create it through
++        // the gateway's CreateBucket (#1221).
++        assert_eq!(
++            gateway
++                .create_container("wyrd-bucket")
++                .await
++                .expect("create"),
++            ContainerCreateAnswer::Created
++        );
+ 
+         // A lazy body source: each pull bumps `pieces_pulled`, so the chunk store can see
+         // how far the source has been drained when it writes.
+@@ -1354,8 +1398,9 @@ async fn every_response_carries_a_request_id_header() {
+     let (addr, _dir) = start_gateway().await;
+     let body = b"trace me";
+ 
+-    let headers = signed_headers("PUT", "/b/traced", &addr.to_string(), body);
+-    let (status, head, _) = send_with_headers(addr, "PUT", "/b/traced", &headers, body).await;
++    let headers = signed_headers("PUT", "/wyrd-bucket/traced", &addr.to_string(), body);
++    let (status, head, _) =
++        send_with_headers(addr, "PUT", "/wyrd-bucket/traced", &headers, body).await;
+     assert_eq!(status, 200, "the PUT succeeds");
+     let put_id = header_value(&head, "x-amz-request-id")
+         .expect("a 200 PUT must carry x-amz-request-id; pre-fix no response carries one");
+@@ -1365,8 +1410,9 @@ async fn every_response_carries_a_request_id_header() {
+         "the canonical 32-char hex rendering: {put_id}"
+     );
+ 
+-    let headers = signed_headers("GET", "/b/traced", &addr.to_string(), b"");
+-    let (status, head, _) = send_with_headers(addr, "GET", "/b/traced", &headers, b"").await;
++    let headers = signed_headers("GET", "/wyrd-bucket/traced", &addr.to_string(), b"");
++    let (status, head, _) =
++        send_with_headers(addr, "GET", "/wyrd-bucket/traced", &headers, b"").await;
+     assert_eq!(status, 200);
+     let get_id = header_value(&head, "x-amz-request-id").expect("a 200 GET must carry one too");
+ 
+diff --git a/crates/server/tests/s3_last_modified_agreement.rs b/crates/server/tests/s3_last_modified_agreement.rs
+index 727f87a..be15f09 100644
+--- a/crates/server/tests/s3_last_modified_agreement.rs
++++ b/crates/server/tests/s3_last_modified_agreement.rs
+@@ -129,7 +129,7 @@ async fn write_flat(
+         .await
+         .expect("fan out");
+     assert_eq!(
+-        write::commit_create(meta, ROOT, name, inode_id, &plan, NOW)
++        write::commit_create(meta, None, ROOT, name, inode_id, &plan, NOW)
+             .await
+             .expect("commit"),
+         CommitOutcome::Committed
+diff --git a/crates/server/tests/s3_list_objects.rs b/crates/server/tests/s3_list_objects.rs
+index 00f2817..98c0f32 100644
+--- a/crates/server/tests/s3_list_objects.rs
++++ b/crates/server/tests/s3_list_objects.rs
+@@ -36,13 +36,11 @@
+ //! always carries a query, so the canonical (sorted, encoded) query is signed — an EMPTY-query
+ //! signature (the peer object-metadata harness's default) would 403.
+ //!
+-//! The `bucket:{name}` existence marker (ADR-0046) is seeded **directly** on the
+-//! `MetadataStore` — the record CreateBucket (#511) will write, which this issue only reads
+-//! — committed BEFORE the store is moved into `Gateway::new` (`Gateway` owns it privately).
+-//! The marker is written as **raw** key/value bytes, so this test imports **no new production
+-//! symbol**: on the wave base the bucket-only GET is rejected with `400 InvalidRequest`
+-//! before any listing logic (`split_bucket_key` returns `None`), so every assertion here
+-//! fails by **assertion**, not a compile error (C4-verify red leg).
++//! Each bucket's `bucket:{name}` record (ADR-0046) is created over the wire by S3
++//! CreateBucket (#1221) once the gateway serves, so this test imports **no production symbol**
++//! beyond the gateway it serves: on the wave base the bucket-only GET is rejected with
++//! `400 InvalidRequest` before any listing logic (`split_bucket_key` returns `None`), so every
++//! assertion here fails by **assertion**, not a compile error (C4-verify red leg).
+ 
+ #![forbid(unsafe_code)]
+ // wall-clock exempt (test crate): SigV4 request dates / lease stamps against a
+@@ -69,35 +67,18 @@ use wyrd_gateway_s3::sigv4::{format_amz_date, sign, Credentials as GatewayCreden
+ use wyrd_gateway_s3::{S3Config, S3Gateway};
+ use wyrd_metadata_redb::RedbMetadataStore;
+ use wyrd_server::Gateway;
+-use wyrd_traits::{MetadataStore, WriteBatch};
+ 
+ const ACCESS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
+ const SECRET_KEY: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+ const REGION: &str = "us-east-1";
+ 
+-/// Seed a `bucket:{name}` existence marker directly on the store (ADR-0046 decision 1). Raw
+-/// key/value bytes on purpose — listing only reads the marker for **presence** — so this test
+-/// imports no new production symbol and the C4-verify red leg fails by assertion. Committed
+-/// as a blind put BEFORE the store is moved into `Gateway::new`.
+-async fn seed_bucket(meta: &RedbMetadataStore, name: &str) {
+-    let key = format!("bucket:{name}").into_bytes();
+-    let value = format!("{{\"name\":\"{name}\",\"created_millis\":0}}").into_bytes();
+-    meta.commit(WriteBatch::new().put(key, value))
+-        .await
+-        .expect("commit bucket marker");
+-}
+-
+-/// Start the S3 gateway on an ephemeral loopback port with each named bucket's marker
+-/// pre-seeded. The `TempDir` is returned so the caller keeps the chunk store alive.
++/// Start the S3 gateway on an ephemeral loopback port with each named bucket created over the
++/// wire (S3 CreateBucket). The `TempDir` is returned so the caller keeps the chunk store alive.
+ async fn start_gateway(buckets: &[&str]) -> (SocketAddr, tempfile::TempDir) {
+     let dir = tempfile::tempdir().expect("temp dir");
+-    let meta = RedbMetadataStore::in_memory().expect("redb");
+-    for b in buckets {
+-        seed_bucket(&meta, b).await;
+-    }
+     let gateway = Arc::new(
+         Gateway::new(
+-            meta,
++            RedbMetadataStore::in_memory().expect("redb"),
+             FsChunkStore::open(dir.path()).expect("fs store"),
+             MemCoordination::new(),
+         )
+@@ -113,6 +94,15 @@ async fn start_gateway(buckets: &[&str]) -> (SocketAddr, tempfile::TempDir) {
+     tokio::spawn(async move {
+         server.serve(listener).await.expect("serve");
+     });
++    let client = sdk_client(addr);
++    for b in buckets {
++        client
++            .create_bucket()
++            .bucket(*b)
++            .send()
++            .await
++            .unwrap_or_else(|e| panic!("CreateBucket {b}: {e:?}"));
++    }
+     (addr, dir)
+ }
+ 
+diff --git a/crates/server/tests/s3_object_metadata.rs b/crates/server/tests/s3_object_metadata.rs
+index 24b9cee..078668a 100644
+--- a/crates/server/tests/s3_object_metadata.rs
++++ b/crates/server/tests/s3_object_metadata.rs
+@@ -74,6 +74,17 @@ async fn start_gateway() -> (SocketAddr, tempfile::TempDir) {
+     tokio::spawn(async move {
+         server.serve(listener).await.expect("serve");
+     });
++    // The object verbs need their bucket's record (ADR-0046 decision 4, #1223): create it over
++    // S3, as a client does (CreateBucket, #1221).
++    let created = send(
++        addr,
++        "PUT",
++        "/wyrd-bucket",
++        &signed_headers("PUT", "/wyrd-bucket", &addr.to_string(), b""),
++        b"",
++    )
++    .await;
++    assert_eq!(created.0, 200, "CreateBucket wyrd-bucket");
+     (addr, dir)
+ }
+ 
+diff --git a/crates/server/tests/s3_put_object_ceiling.rs b/crates/server/tests/s3_put_object_ceiling.rs
+index aadce57..2db89cb 100644
+--- a/crates/server/tests/s3_put_object_ceiling.rs
++++ b/crates/server/tests/s3_put_object_ceiling.rs
+@@ -102,6 +102,12 @@ impl Fixture {
+         tokio::spawn(async move {
+             server.serve(listener).await.expect("serve");
+         });
++        // The object verbs need their bucket's record (ADR-0046 decision 4, #1223): create it
++        // over S3, as a client does (CreateBucket, #1221).
++        let host = addr.to_string();
++        let headers = sign_request("PUT", "/wyrd-bucket", &host, EMPTY_SHA256, &[]).0;
++        let (status, _) = send(addr, "PUT", "/wyrd-bucket", &headers, b"").await;
++        assert_eq!(status, 200, "CreateBucket wyrd-bucket");
+         Self {
+             addr,
+             gateway,
+diff --git a/crates/server/tests/s3_range_conditional.rs b/crates/server/tests/s3_range_conditional.rs
+index 0105007..5c8a171 100644
+--- a/crates/server/tests/s3_range_conditional.rs
++++ b/crates/server/tests/s3_range_conditional.rs
+@@ -176,6 +176,17 @@ async fn start_gateway() -> (SocketAddr, tempfile::TempDir, FragmentCounter) {
+     tokio::spawn(async move {
+         server.serve(listener).await.expect("serve");
+     });
++    // The object verbs need their bucket's record (ADR-0046 decision 4, #1223): create it over
++    // S3, as a client does (CreateBucket, #1221).
++    let created = send(
++        addr,
++        "PUT",
++        "/wyrd-bucket",
++        &signed_headers("PUT", "/wyrd-bucket", &addr.to_string(), b""),
++        b"",
++    )
++    .await;
++    assert_eq!(created.0, 200, "CreateBucket wyrd-bucket");
+     (addr, dir, counter)
+ }
+ 
+diff --git a/crates/server/tests/s3_server_version_header.rs b/crates/server/tests/s3_server_version_header.rs
+index 2b1325a..dc5199d 100644
+--- a/crates/server/tests/s3_server_version_header.rs
++++ b/crates/server/tests/s3_server_version_header.rs
+@@ -288,6 +288,22 @@ fn every_response_category_names_the_logged_build_identity() {
+     let key = "/wyrd-bucket/server-version-object";
+     let body = b"the build that wrote this names itself";
+ 
++    // The object's bucket, created over the wire first: an object verb in a bucket never
++    // created answers `404 NoSuchBucket` (#1223).
++    let created = send(
++        addr,
++        "PUT",
++        "/wyrd-bucket",
++        "",
++        &signed_headers("PUT", "/wyrd-bucket", "", &host, b""),
++        b"",
++    );
++    assert_eq!(
++        created.status, 200,
++        "CreateBucket wyrd-bucket; head:\n{}",
++        created.head
++    );
++
+     // Leg 1 — success: a signed PUT.
+     let put = send(
+         addr,
+diff --git a/crates/server/tests/s3_streaming_trailer.rs b/crates/server/tests/s3_streaming_trailer.rs
+index c82e318..beccea9 100644
+--- a/crates/server/tests/s3_streaming_trailer.rs
++++ b/crates/server/tests/s3_streaming_trailer.rs
+@@ -116,6 +116,17 @@ async fn start_gateway() -> (SocketAddr, tempfile::TempDir) {
+     tokio::spawn(async move {
+         server.serve(listener).await.expect("serve");
+     });
++    // The object verbs need their bucket's record (ADR-0046 decision 4, #1223): create it over
++    // S3, as a client does (CreateBucket, #1221).
++    let created = send(
++        addr,
++        "PUT",
++        "/wyrd-bucket",
++        &signed_headers("PUT", "/wyrd-bucket", &addr.to_string(), b""),
++        b"",
++    )
++    .await;
++    assert_eq!(created.0, 200, "CreateBucket wyrd-bucket");
+     (addr, dir)
+ }
+ 
+diff --git a/crates/server/tests/segmented_object_read.rs b/crates/server/tests/segmented_object_read.rs
+index b845c34..4a6e1d8 100644
+--- a/crates/server/tests/segmented_object_read.rs
++++ b/crates/server/tests/segmented_object_read.rs
+@@ -28,7 +28,9 @@ use wyrd_core::metadata::{
+     SegmentRecord, SegmentRef, SegmentedMap,
+ };
+ use wyrd_core::write;
+-use wyrd_gateway_core::{ByteRange, ObjectGateway, ObjectStream, RangeOutcome};
++use wyrd_gateway_core::{
++    ByteRange, ContainerCreateAnswer, ContainerGateway, ObjectGateway, ObjectStream, RangeOutcome,
++};
+ use wyrd_metadata_redb::RedbMetadataStore;
+ use wyrd_server::Gateway;
+ use wyrd_traits::{CommitOutcome, MetadataStore, WriteBatch};
+@@ -44,6 +46,10 @@ const OTHER_NONCE: &str = "fedcba9876543210fedcba9876543210";
+ const ETAG: &str = "etag-of-the-segmented-generation";
+ const CONTENT_TYPE: &str = "text/segmented";
+ const MODIFIED: u64 = 111;
++/// The bucket every object here is read in: an object verb answers `NoSuchContainer` in a bucket
++/// with no record (ADR-0046 decision 4, #1223), so each test creates it through the gateway's
++/// CreateBucket (#1221) with [`created`].
++const BUCKET: &str = "b";
+ 
+ fn backends() -> (RedbMetadataStore, FsChunkStore, tempfile::TempDir) {
+     let meta = RedbMetadataStore::in_memory().expect("in-memory redb");
+@@ -73,7 +79,7 @@ async fn write_flat(
+         .await
+         .expect("fan out");
+     assert_eq!(
+-        write::commit_create(meta, ROOT, name, inode_id, &plan, NOW)
++        write::commit_create(meta, None, ROOT, name, inode_id, &plan, NOW)
+             .await
+             .expect("commit"),
+         CommitOutcome::Committed
+@@ -137,6 +143,23 @@ async fn drain(mut stream: ObjectStream) -> Vec<u8> {
+     out
+ }
+ 
++/// A gateway over `meta` and `chunks`, with [`BUCKET`] created through its CreateBucket (#1221).
++async fn created(
++    meta: RedbMetadataStore,
++    chunks: FsChunkStore,
++) -> Arc<Gateway<RedbMetadataStore, FsChunkStore, MemCoordination>> {
++    let gateway =
++        Arc::new(Gateway::new(meta, chunks, MemCoordination::new()).with_chunk_size(CHUNK));
++    assert_eq!(
++        gateway
++            .create_container(BUCKET)
++            .await
++            .expect("create the bucket"),
++        ContainerCreateAnswer::Created
++    );
++    gateway
++}
++
+ /// **Both criterion-(1) gateway entries on one segmented fixture.** The whole-object
+ /// stream, and a range that **straddles a segment boundary** — the case a consumer
+ /// reading only the root's table, or only the first segment's record, cannot serve. Two
+@@ -147,16 +170,15 @@ async fn drain(mut stream: ObjectStream) -> Vec<u8> {
+ async fn a_segmented_object_reads_byte_identical_whole_and_across_a_segment_boundary() {
+     let (meta, chunks, _dir) = backends();
+     let data: Vec<u8> = (0..48u32).map(|i| (i % 251) as u8).collect();
+-    let plan = write_flat(&meta, &chunks, 1, "segmented", &data, 0x100).await;
++    let plan = write_flat(&meta, &chunks, 1, "b/segmented", &data, 0x100).await;
+     let group = SegmentGroup::new(NONCE, 1).unwrap();
+     reshape_into_segments(&meta, 1, &plan, &group, 2, 2).await;
+     // The flat control, published the ordinary way and left alone.
+-    write_flat(&meta, &chunks, 2, "flat", &data, 0x200).await;
+-    let gateway =
+-        Arc::new(Gateway::new(meta, chunks, MemCoordination::new()).with_chunk_size(CHUNK));
++    write_flat(&meta, &chunks, 2, "b/flat", &data, 0x200).await;
++    let gateway = created(meta, chunks).await;
+ 
+     let segmented = Arc::clone(&gateway)
+-        .get_object_streaming("segmented")
++        .get_object_streaming("b/segmented")
+         .await
+         .unwrap()
+         .expect("the segmented object is committed");
+@@ -169,7 +191,7 @@ async fn a_segmented_object_reads_byte_identical_whole_and_across_a_segment_boun
+     assert_eq!(segmented_bytes, data, "the source data");
+ 
+     let flat = Arc::clone(&gateway)
+-        .get_object_streaming("flat")
++        .get_object_streaming("b/flat")
+         .await
+         .unwrap()
+         .expect("the flat control is committed");
+@@ -179,7 +201,7 @@ async fn a_segmented_object_reads_byte_identical_whole_and_across_a_segment_boun
+         "segmented and flat stream the same bytes"
+     );
+ 
+-    for (case, key) in [("segmented", "segmented"), ("flat", "flat")] {
++    for (case, key) in [("segmented", "b/segmented"), ("flat", "b/flat")] {
+         let range_read = Arc::clone(&gateway)
+             .get_object_range(key, ByteRange::FromTo(20, 29))
+             .await
+@@ -212,19 +234,18 @@ async fn an_unresolvable_object_fails_closed_without_ending_another_objects_read
+     let (meta, chunks, _dir) = backends();
+     let data: Vec<u8> = (0..32u32).map(|i| (i % 251) as u8).collect();
+ 
+-    let broken_plan = write_flat(&meta, &chunks, 1, "broken", &data, 0x300).await;
++    let broken_plan = write_flat(&meta, &chunks, 1, "b/broken", &data, 0x300).await;
+     let broken_group = SegmentGroup::new(NONCE, 1).unwrap();
+     // Two segments named, one written.
+     reshape_into_segments(&meta, 1, &broken_plan, &broken_group, 2, 1).await;
+ 
+-    let whole_plan = write_flat(&meta, &chunks, 2, "whole", &data, 0x400).await;
++    let whole_plan = write_flat(&meta, &chunks, 2, "b/whole", &data, 0x400).await;
+     let whole_group = SegmentGroup::new(OTHER_NONCE, 1).unwrap();
+     reshape_into_segments(&meta, 2, &whole_plan, &whole_group, 2, 2).await;
+-    let gateway =
+-        Arc::new(Gateway::new(meta, chunks, MemCoordination::new()).with_chunk_size(CHUNK));
++    let gateway = created(meta, chunks).await;
+ 
+     let err = Arc::clone(&gateway)
+-        .get_object_streaming("broken")
++        .get_object_streaming("b/broken")
+         .await
+         .err()
+         .expect("a map that cannot be resolved is an error, never an empty body");
+@@ -234,14 +255,14 @@ async fn an_unresolvable_object_fails_closed_without_ending_another_objects_read
+     );
+     assert!(
+         Arc::clone(&gateway)
+-            .get_object_range("broken", ByteRange::FromTo(0, 7))
++            .get_object_range("b/broken", ByteRange::FromTo(0, 7))
+             .await
+             .is_err(),
+         "the ranged entry fails closed on the same object"
+     );
+ 
+     let whole = Arc::clone(&gateway)
+-        .get_object_streaming("whole")
++        .get_object_streaming("b/whole")
+         .await
+         .unwrap()
+         .expect("the well-formed object is still committed");
+diff --git a/crates/server/tests/write_path.rs b/crates/server/tests/write_path.rs
+index f044b9e..be24e14 100644
+--- a/crates/server/tests/write_path.rs
++++ b/crates/server/tests/write_path.rs
+@@ -176,7 +176,7 @@ fn crash_between_commit_and_release_leaves_entries_the_sweep_reclaims() {
+ 
+         write::intent(&meta, &plan, NOW + TTL).await.unwrap();
+         write::write_fragments(&chunks, &plan).await.unwrap();
+-        let outcome = write::commit_create(&meta, ROOT, "file", 1, &plan, NOW)
++        let outcome = write::commit_create(&meta, None, ROOT, "file", 1, &plan, NOW)
+             .await
+             .unwrap();
+         assert_eq!(outcome, CommitOutcome::Committed);
+@@ -238,10 +238,10 @@ fn exactly_one_overwrite_wins_under_a_concurrent_writer() {
+             write::write_fragments(&chunks, &plan_b).await.unwrap();
+ 
+             // They race to commit on the same prior; exactly one wins.
+-            let a = write::commit_overwrite(&meta, 1, &prior, &plan_a, 0)
++            let a = write::commit_overwrite(&meta, None, 1, &prior, &plan_a, 0)
+                 .await
+                 .unwrap();
+-            let b = write::commit_overwrite(&meta, 1, &prior, &plan_b, 0)
++            let b = write::commit_overwrite(&meta, None, 1, &prior, &plan_b, 0)
+                 .await
+                 .unwrap();
+             assert_eq!(a, CommitOutcome::Committed, "seed {seed}");
+@@ -280,10 +280,10 @@ fn concurrent_create_of_the_same_name_has_one_winner() {
+         write::intent(&meta, &plan_b, NOW + TTL).await.unwrap();
+         write::write_fragments(&chunks, &plan_b).await.unwrap();
+ 
+-        let a = write::commit_create(&meta, ROOT, "same", 10, &plan_a, NOW)
++        let a = write::commit_create(&meta, None, ROOT, "same", 10, &plan_a, NOW)
+             .await
+             .unwrap();
+-        let b = write::commit_create(&meta, ROOT, "same", 11, &plan_b, NOW)
++        let b = write::commit_create(&meta, None, ROOT, "same", 11, &plan_b, NOW)
+             .await
+             .unwrap();
+         assert_eq!(a, CommitOutcome::Committed);
+diff --git a/crates/validate/tests/s3_client_roundtrip.rs b/crates/validate/tests/s3_client_roundtrip.rs
+index 4ec7c90..8aa1ac4 100644
+--- a/crates/validate/tests/s3_client_roundtrip.rs
++++ b/crates/validate/tests/s3_client_roundtrip.rs
+@@ -92,7 +92,7 @@ use tokio::time::timeout;
+ use wyrd_chunkstore_fs::FsChunkStore;
+ use wyrd_coordination_mem::MemCoordination;
+ use wyrd_core::multipart::{max_single_put_bytes, MAX_MAP_CHUNKS};
+-use wyrd_gateway_s3::sigv4::Credentials as GatewayCredentials;
++use wyrd_gateway_s3::sigv4::{format_amz_date, sign, Credentials as GatewayCredentials};
+ use wyrd_gateway_s3::{S3Config, S3Gateway};
+ use wyrd_metadata_redb::RedbMetadataStore;
+ use wyrd_server::Gateway;
+@@ -341,6 +341,7 @@ async fn start_gateway_with_chunk(chunk: usize) -> GatewayFixture {
+     tasks.spawn(async move {
+         server.serve(listener).await.expect("serve");
+     });
++    create_bucket(addr).await;
+     GatewayFixture {
+         _tasks: tasks,
+         addr,
+@@ -348,6 +349,51 @@ async fn start_gateway_with_chunk(chunk: usize) -> GatewayFixture {
+     }
+ }
+ 
++/// Create [`BUCKET`] over the wire with a signed `PUT /{BUCKET}` (S3 CreateBucket): an object
++/// verb in a bucket never created answers `404 NoSuchBucket` (ADR-0046 §4, #1223).
++async fn create_bucket(addr: SocketAddr) {
++    let host = addr.to_string();
++    let path = format!("/{BUCKET}");
++    // wall-clock exempt (test crate): a SigV4 request date must be the real clock the gateway
++    // checks a signature's freshness against; no lifecycle under test reads it.
++    #[allow(clippy::disallowed_methods)]
++    let now = std::time::SystemTime::now();
++    let signed = sign(
++        "PUT",
++        &path,
++        "",
++        &host,
++        &format_amz_date(now),
++        b"",
++        &GatewayCredentials {
++            access_key_id: ACCESS_KEY.to_string(),
++            secret_access_key: SECRET_KEY.to_string(),
++        },
++        REGION,
++        "s3",
++    );
++    let request = format!(
++        "PUT {path} HTTP/1.1\r\nhost: {host}\r\nauthorization: {}\r\nx-amz-date: {}\r\n\
++         x-amz-content-sha256: {}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
++        signed.authorization, signed.amz_date, signed.content_sha256
++    );
++    let mut stream = TcpStream::connect(addr).await.expect("connect");
++    stream
++        .write_all(request.as_bytes())
++        .await
++        .expect("send CreateBucket");
++    let mut raw = Vec::new();
++    timeout(STALL, stream.read_to_end(&mut raw))
++        .await
++        .expect("CreateBucket answered in time")
++        .expect("read CreateBucket answer");
++    let answer = String::from_utf8_lossy(&raw);
++    assert!(
++        answer.starts_with("HTTP/1.1 200 "),
++        "CreateBucket {BUCKET}: {answer}"
++    );
++}
++
+ // --- the client, built the way the binary builds it ----------------------------------------
+ 
+ /// A resolved configuration for `endpoint`, through the production argument parser and
+diff --git a/crates/validate/tests/s3_client_smoke_verbs.rs b/crates/validate/tests/s3_client_smoke_verbs.rs
+index c3a3e91..ca7f219 100644
+--- a/crates/validate/tests/s3_client_smoke_verbs.rs
++++ b/crates/validate/tests/s3_client_smoke_verbs.rs
+@@ -244,8 +244,9 @@ struct GatewayFixture {
+     _dir: tempfile::TempDir,
+ }
+ 
+-/// Seed a `bucket:{name}` existence marker directly on the store, as
+-/// `crates/server/tests/s3_list_objects.rs` does: a listing reads the marker for presence only.
++/// Seed a `bucket:{name}` existence marker directly on the store, for a test that writes the
++/// store before the gateway over it exists; every other test creates [`BUCKET`] over the wire
++/// ([`start_gateway`]).
+ async fn seed_bucket(meta: &RedbMetadataStore, name: &str) {
+     let key = format!("bucket:{name}").into_bytes();
+     let value = format!("{{\"name\":\"{name}\",\"created_millis\":0}}").into_bytes();
+@@ -254,20 +255,28 @@ async fn seed_bucket(meta: &RedbMetadataStore, name: &str) {
+         .expect("commit bucket marker");
+ }
+ 
+-/// As `s3_client_roundtrip.rs`'s `start_gateway_with_chunk`, with [`BUCKET`]'s marker seeded
+-/// before the store goes into the gateway.
++/// As `s3_client_roundtrip.rs`'s `start_gateway_with_chunk`, with [`BUCKET`] created over the
++/// wire (S3 CreateBucket): an object verb in a bucket never created answers `404 NoSuchBucket`.
+ async fn start_gateway() -> GatewayFixture {
+-    start_gateway_seeding(&[BUCKET]).await
++    let gateway = start_gateway_without_bucket().await;
++    let created = bounded(
++        "CreateBucket",
++        client(gateway.addr, deadlines()).probe(&Probe::CreateBucket {
++            bucket: BUCKET.to_string(),
++        }),
++    )
++    .await
++    .unwrap_or_else(|e| panic!("CreateBucket {BUCKET}: {e:?}"));
++    assert_eq!(
++        created.head.status, 200,
++        "CreateBucket {BUCKET}: {created:?}"
++    );
++    gateway
+ }
+ 
+-/// As [`start_gateway`], with the markers of `buckets` seeded: none at all, for a gateway on
+-/// which [`BUCKET`] has no record.
+-async fn start_gateway_seeding(buckets: &[&str]) -> GatewayFixture {
+-    let meta = RedbMetadataStore::in_memory().expect("redb");
+-    for bucket in buckets {
+-        seed_bucket(&meta, bucket).await;
+-    }
+-    start_gateway_on(meta).await
++/// As [`start_gateway`], on a gateway on which [`BUCKET`] has no record.
++async fn start_gateway_without_bucket() -> GatewayFixture {
++    start_gateway_on(RedbMetadataStore::in_memory().expect("redb")).await
+ }
+ 
+ /// As [`start_gateway`], on a store the test has already written to.
+@@ -5068,7 +5077,7 @@ async fn an_s3_error_through_every_new_read_verb_keeps_its_status_headers_code_a
+ 
+     // The real gateway: a bucket with no record (`crates/gateway-s3/src/lib.rs:935-944`), and a
+     // key that does not exist (`:2834-2841`).
+-    let no_bucket = start_gateway_seeding(&[]).await;
++    let no_bucket = start_gateway_without_bucket().await;
+     let with_bucket = start_gateway().await;
+     for verb in READ_VERBS {
+         let (gateway, code, message) = match verb {
+diff --git a/crates/validate/tests/smoke_loopback.rs b/crates/validate/tests/smoke_loopback.rs
+index 05db3d4..9f28dc4 100644
+--- a/crates/validate/tests/smoke_loopback.rs
++++ b/crates/validate/tests/smoke_loopback.rs
+@@ -3,8 +3,8 @@
+ //!
+ //! Every leg runs the **real binary** (`CARGO_BIN_EXE_wyrd-validate`) against a real Wyrd S3
+ //! gateway served in-process on loopback (redb + `MemCoordination` + a local `FsChunkStore`,
+-//! the composition `s3_client_roundtrip.rs` uses, with the buckets' markers seeded as
+-//! `crates/server/tests/s3_list_objects.rs` seeds them), through a **recording relay**: a
++//! the composition `s3_client_roundtrip.rs` uses, with the buckets created over the wire by
++//! S3 CreateBucket), through a **recording relay**: a
+ //! loopback forwarder that reads each whole request (the client opens one connection per
+ //! request), records it, and then forwards it and records the gateway's answer, edits that
+ //! answer on its way back (one byte of a body, one header, its framing), or answers the request
+@@ -129,9 +129,8 @@ use wyrd_gateway_s3::sigv4::Credentials as GatewayCredentials;
+ use wyrd_gateway_s3::{S3Config, S3Gateway};
+ use wyrd_metadata_redb::RedbMetadataStore;
+ use wyrd_server::Gateway;
+-use wyrd_traits::{MetadataStore, WriteBatch};
+ use wyrd_validate::matrix::{DeclaredCode, Expected, Operation, PRE_0_1};
+-use wyrd_validate::s3::{ListingError, NoResult, MAX_LISTING_PAGES};
++use wyrd_validate::s3::{ListingError, NoResult, Probe, MAX_LISTING_PAGES};
+ use wyrd_validate::{resolve_config, Deadlines, PutSource, S3Client};
+ 
+ const ACCESS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
+@@ -181,22 +180,11 @@ struct GatewayFixture {
+     _dir: tempfile::TempDir,
+ }
+ 
+-/// Seed a `bucket:{name}` marker on the store, as `crates/server/tests/s3_list_objects.rs` does.
+-async fn seed_bucket(meta: &RedbMetadataStore, name: &str) {
+-    let key = format!("bucket:{name}").into_bytes();
+-    let value = format!("{{\"name\":\"{name}\",\"created_millis\":0}}").into_bytes();
+-    meta.commit(WriteBatch::new().put(key, value))
+-        .await
+-        .expect("commit bucket marker");
+-}
+-
+ /// As `s3_client_roundtrip.rs`'s `start_gateway_with_chunk`, advertising `Server: wyrd/<version>`,
+-/// with [`BUCKET`] and [`OTHER_BUCKET`] seeded and `run_id`'s [`planted`] objects written.
++/// with [`BUCKET`] and [`OTHER_BUCKET`] created over the wire (S3 CreateBucket) and `run_id`'s
++/// [`planted`] objects written.
+ async fn start_gateway(version: &str, run_id: &str) -> GatewayFixture {
+     let meta = RedbMetadataStore::in_memory().expect("redb");
+-    for bucket in [BUCKET, OTHER_BUCKET] {
+-        seed_bucket(&meta, bucket).await;
+-    }
+     let dir = tempfile::tempdir().expect("temp dir");
+     let gateway = Arc::new(
+         Gateway::new(
+@@ -223,6 +211,18 @@ async fn start_gateway(version: &str, run_id: &str) -> GatewayFixture {
+         addr,
+         _dir: dir,
+     };
++    for bucket in [BUCKET, OTHER_BUCKET] {
++        let created = direct(&fixture, bucket)
++            .probe(&Probe::CreateBucket {
++                bucket: bucket.to_string(),
++            })
++            .await
++            .unwrap_or_else(|e| panic!("CreateBucket {bucket}: {e:?}"));
++        assert_eq!(
++            created.head.status, 200,
++            "CreateBucket {bucket}: {created:?}"
++        );
++    }
+     for (bucket, key, bytes) in planted(run_id) {
+         put(&direct(&fixture, bucket), &key, &bytes).await;
+     }
+diff --git a/docs/design/architecture/05-building-block-view.md b/docs/design/architecture/05-building-block-view.md
+index b5a32e1..81a3450 100644
+--- a/docs/design/architecture/05-building-block-view.md
++++ b/docs/design/architecture/05-building-block-view.md
+@@ -134,7 +134,7 @@ Stateless protocol translators. They hold no durable state, scale horizontally,
+ | WebDAV / Drive | Rust | The consumer Drive surface: sync, sharing links, web UI |
+ | Native SDK | gRPC + prost | The real interface; streaming reads, atomic commit, append, CAS |
+ 
+-The S3 gateway names no concrete backend. `gateway-s3` is generic over the gateway seam in `gateway-core`, and `wyrd-server`'s `Gateway` implements that seam at the composition root (ADR-0010). The seam is `ObjectGateway` (streaming object PUT, GET and ranged GET, HEAD, DELETE) plus narrow companion traits for what that trait deliberately leaves out (ADR-0046 decision 6): `ContainerGateway` creates, heads and lists a container, and lists the containers (#1221: create commits the container's `bucket:{name}` record under `require_absent` and answers `Created` or `AlreadyExists`, head answers whether the record exists; #1222: `list_containers` answers every container by name and creation time, sorted by name, from one `SCAN_CAP`-bounded scan of the `bucket:` prefix, complete or an error; a gateway with no container concept answers create `Unsupported`, head `false` and the container list empty by the trait's defaults), and `MultipartGateway` carries the six multipart-upload verbs (create, upload part, complete, abort, list parts, list uploads) in container/object vocabulary. Every multipart answer is a typed value, success or a refusal such as `NoSuchUpload`, and none names an HTTP status; the S3 crate maps them onto the wire. `Gateway` serves all six: create and abort over core's Create and Abort (#668), list uploads over the session records, keeping those core's answer table lists (#1193), upload part over core's `commit::upload_part`, which reserves a slot, stages the body into chunks and commits the part, list parts over the upload's part summaries (#1194), and complete over core's `complete::complete_upload`, which fences the upload, checks the list and publishes the object, after which the gateway starts the drain of what the publication left owed with the custodian's own steps, `retirement::drain_publication` (#670; section 6.7). `Gateway` holds its metadata store, its chunk store and its chunk-id sequence in shared ownership so that each multipart call that commits, create, abort, upload part and complete, runs on a task of its own, which a dropped request detaches and never cancels: a commit once sent is always settled or reported. Beside the seam the S3 crate asks one question of the store, through a port of its own, `MultipartRestoreGate`: whether a post-restore pass has begun and not completed. `wyrd-server` answers it from the store's restore-fence record alone (section 6.5). The two listings only read, so each runs on the request's own task. An upload part whose upload was stamped under another clock than the gateway's wall clock writes nothing and answers `GatewayError::ForeignClock` (`503 ServiceUnavailable`), proposal 0016's one-clock rule. A PUT carries its **declared object length** across the seam: the S3 crate reads it from the headers (`Content-Length`, or `x-amz-decoded-content-length` for `aws-chunked`; a PUT that declares none is refused `411 MissingContentLength`), and the implementer refuses a length past the single-PUT ceiling, `MAX_MAP_CHUNKS × chunk size` from `wyrd_core::multipart::max_single_put_bytes`, with `GatewayError::EntityTooLarge` (`400 EntityTooLarge`) before it reads the body, then holds the body to the declared length (`GatewayError::LengthMismatch`). The buffered `Gateway::put_object` applies the same ceiling (#671).
++The S3 gateway names no concrete backend. `gateway-s3` is generic over the gateway seam in `gateway-core`, and `wyrd-server`'s `Gateway` implements that seam at the composition root (ADR-0010). The seam is `ObjectGateway` (streaming object PUT, GET and ranged GET, HEAD, DELETE) plus narrow companion traits for what that trait deliberately leaves out (ADR-0046 decision 6): `ContainerGateway` creates, heads and lists a container, and lists the containers (#1221: create commits the container's `bucket:{name}` record under `require_absent` and answers `Created` or `AlreadyExists`, head answers whether the record exists; #1222: `list_containers` answers every container by name and creation time, sorted by name, from one `SCAN_CAP`-bounded scan of the `bucket:` prefix, complete or an error; a gateway with no container concept answers create `Unsupported`, head `false` and the container list empty by the trait's defaults), and `MultipartGateway` carries the six multipart-upload verbs (create, upload part, complete, abort, list parts, list uploads) in container/object vocabulary. Every multipart answer is a typed value, success or a refusal such as `NoSuchUpload`, and none names an HTTP status; the S3 crate maps them onto the wire. `Gateway` serves all six: create and abort over core's Create and Abort (#668), list uploads over the session records, keeping those core's answer table lists (#1193), upload part over core's `commit::upload_part`, which reserves a slot, stages the body into chunks and commits the part, list parts over the upload's part summaries (#1194), and complete over core's `complete::complete_upload`, which fences the upload, checks the list and publishes the object, after which the gateway starts the drain of what the publication left owed with the custodian's own steps, `retirement::drain_publication` (#670; section 6.7). `Gateway` holds its metadata store, its chunk store and its chunk-id sequence in shared ownership so that each multipart call that commits, create, abort, upload part and complete, runs on a task of its own, which a dropped request detaches and never cancels: a commit once sent is always settled or reported. Beside the seam the S3 crate asks one question of the store, through a port of its own, `MultipartRestoreGate`: whether a post-restore pass has begun and not completed. `wyrd-server` answers it from the store's restore-fence record alone (section 6.5). The two listings only read, so each runs on the request's own task. An upload part whose upload was stamped under another clock than the gateway's wall clock writes nothing and answers `GatewayError::ForeignClock` (`503 ServiceUnavailable`), proposal 0016's one-clock rule. A PUT carries its **declared object length** across the seam: the S3 crate reads it from the headers (`Content-Length`, or `x-amz-decoded-content-length` for `aws-chunked`; a PUT that declares none is refused `411 MissingContentLength`), and the implementer refuses a length past the single-PUT ceiling, `MAX_MAP_CHUNKS × chunk size` from `wyrd_core::multipart::max_single_put_bytes`, with `GatewayError::EntityTooLarge` (`400 EntityTooLarge`) before it reads the body, then holds the body to the declared length (`GatewayError::LengthMismatch`). The buffered `Gateway::put_object` applies the same ceiling (#671). An object key carries its container as its segment before the first `/`, the flat encoding of ADR-0046 decision 3, so `ObjectGateway` names no container of its own; `Gateway` answers every object verb on a key whose container has no `bucket:{name}` record with `GatewayError::NoSuchContainer` (`404 NoSuchBucket`), never a missing object (#1223, ADR-0046 decision 4). GET, ranged GET and HEAD read the record first; PUT reads it before the body and DELETE before each attempt, and each commits under `require` on the record's exact bytes in the same batch, through `wyrd_core::metadata::require_bucket`, the one bucket precondition that multipart Create's admission and Complete's flip commit under too. The buffered `Gateway::put_object` is made in no container and carries none.
+ 
+ **S3 multipart routing (#667).** The S3 crate decodes the query once, as SigV4 does, and every route chooses by those decoded keys, so no spelling of `uploads`, `uploadId` or `partNumber` reaches a plain object verb or a listing. ListObjects' own parameters (`prefix`, `list-type`, `max-keys` and the rest) are still matched on the raw key, so an encoded one such as `list%2Dtype=3` is ignored, not honoured; ListMultipartUploads and ListParts read their parameters from the decoded query (#1193, #1194). A well-formed CreateMultipartUpload or AbortMultipartUpload (#668), ListMultipartUploads (#1193), UploadPart or ListParts (#1194), or CompleteMultipartUpload (#670) is served once it passes two gates, at the one point every multipart verb passes: unless the deployment declares its multipart reaper (`WYRD_S3_MULTIPART_REAPER_DEPLOYED=true`, section 6.7), it is refused `503 ServiceUnavailable` naming the variable, before the gateway is asked anything; and while the store's restore-fence record names a post-restore pass that has begun and not completed, it is refused `503 ServiceUnavailable` naming that, after that one read (section 6.5). An UploadPart that carries `x-amz-copy-source` (UploadPartCopy, refused before the gate and before its body is read) answers `501 NotImplemented`, and so does the part-ranged `GET` or `HEAD /b/k?partNumber=N`, which is a form of GetObject this gateway does not implement. An ill-formed shape answers `400 InvalidArgument`: a key missing or repeated, a `partNumber` that is not canonical decimal digits, or a method and path no multipart operation takes (`GET /b?uploadId=U`). A multipart request whose decoded bucket contains `/` answers `400 InvalidBucketName`. A denylisted subresource wins over any multipart key beside it and is refused `501` in any spelling, on the object route as on the bucket route. `location` left the denylist for the same classifier (#1222): with no other operation's key it is GetBucketLocation on `GET /{bucket}` and `501` on any other method or path; beside a denylisted key that key's `501` wins, beside a multipart key or ListObjectsV2's `list-type`, in any spelling, it is `400 InvalidArgument`, and beside any other key but `x-id`, one no list names (S3 adds bucket configurations such as `?abac` over time), it is `501` naming that key, as CreateBucket refuses a key outside its own allowlist. The service path `/` classifies its query the same way before `GET /` is ListBuckets. The bulk-delete marker is matched on the same decoded keys, so `POST /b?d%65lete` is a DeleteObjects like `POST /b?delete`, and it refuses a multipart or denylisted key beside it with `501`.
+ 
+diff --git a/docs/design/architecture/06-runtime-view.md b/docs/design/architecture/06-runtime-view.md
+index e383351..027d83a 100644
+--- a/docs/design/architecture/06-runtime-view.md
++++ b/docs/design/architecture/06-runtime-view.md
+@@ -97,7 +97,7 @@ Delete is a commit-point operation too, and its cost is paid lazily, off the cri
+ 
+    How long a staged record holds the marker depends on whose it is. **A published upload's leftover part records** hold it only until the records-only obligations above retire them — the usual case is the unlink or overwrite of a just-completed object, which writes a fresh grace record beneath them — and those obligations drain in every repair-loop pass that has a fleet, whatever the reaper answered. When the reaper refuses its budget profile, the pass walks the records-only range of the obligation ledger alone, within the same per-pass bounds and from a position of its own (`custodian:retire-records-cursor`, under no prefix GC or any reference scan reads): it never moves the whole walk's position, a run of obligations it cannot work on delays the rest by at most a lap, it works on no obligation that owes bytes, writes no grace record, changes no upload's own record, and never reports that nothing is left. **An ended upload's leftover part records** — an aborted upload's, or the parts a completion left unnamed — hold no lap, under a refusal or not. The obligation that owes such a record writes a fresh grace record on each of its positions before it deletes the record, so the cleanup takes the record for that obligation's rather than for a staged one: a stale record beneath it, or one another event wrote — a repair's — is deleted under a condition on the exact bytes of the grace record, the part record and the obligation. A *reclaiming* record there still holds the marker, and so does a part record whose placement cannot be trusted. **A still-open upload's records** are owed by no obligation, so a grace record beneath one holds the marker while the upload is open. No writer leaves one there: a staged repair that rebuilds a lost fragment on the server its part record already names writes no grace record on that position, however the repair ends, and one it writes on a new position is not named by the part record until the commit that records the move. Only a restored image or an older custodian leaves one, and the cleanup names the record to the operator.
+ 
+-   A bucket is created and looked up through the S3 front door (#1221, ADR-0046 decisions 1, 2 and 4). **CreateBucket** (`PUT /{bucket}`) writes the bucket's record, `bucket:{name}` holding its name and creation time and nothing else, in one commit gated on that record being absent, and the record never changes after: of any number of concurrent creates of one name exactly one answers `200`, with the bucket's `Location`, and every other `409 BucketAlreadyOwnedByYou`, the answer a create of an existing bucket gets too (Alpha has one owner). A commit whose outcome the store cannot report (`CommitUnknownResult`) is `500 InternalError`, whether or not the record landed: never `200`, which it may not have, and never `409`, since no other create won; a HeadBucket then answers what the record says. Every refusal comes before that commit, so a refused create writes nothing: a query key other than the `x-id` an SDK may add names some other bucket operation, never a create, and is `501 NotImplemented` (the subresources the bucket route already refuses, such as `?acl`, are `501` there, and one it does not list, such as `?metadataJournalTable`, is `501` here); a namespace other than the global one every bucket here is in (`x-amz-bucket-namespace: account-regional`) is `501 NotImplemented`, and a value S3 does not define `400 InvalidArgument`; a name S3's bucket-naming rules forbid is `400 InvalidBucketName`, including one that ends in a suffix S3 reserves for buckets that are not general-purpose ones (such as `-an`, an account-regional namespace's); Object Lock asked for (`x-amz-bucket-object-lock-enabled: true`) is `501 NotImplemented`; and the body, read whole up to 4,096 bytes and held to its signature as the multipart session verbs hold theirs, must be empty (XML whitespace only: space, tab, CR and LF) or a `CreateBucketConfiguration`, and the region the create asks for must be the gateway's configured region. That region is the `LocationConstraint`'s (S3's legacy `EU` naming `eu-west-1`, and an empty one `us-east-1`), or `us-east-1` where the create names none, as S3 reads an empty body or a configuration with no constraint, so a gateway configured for another region never creates a bucket the client did not place there. A constraint naming the configured region creates, `us-east-1` included: S3 refuses an explicit `us-east-1` constraint (`400 InvalidLocationConstraint`), and this gateway deliberately serves it, since the client gets exactly the region it named. Another region is `400 IllegalLocationConstraintException`, a directory-bucket option or `<Tags>` `501 NotImplemented`, and anything else `400 MalformedXML`, a body of whitespace that is Unicode's but not XML's (such as U+00A0) included. Like the multipart session verbs' body, this read has no deadline of its own; a request-body deadline is #1191's. ACL, grant and object-ownership headers (`x-amz-acl`, `x-amz-grant-*`, `x-amz-object-ownership`) are not read, as no S3 verb here reads them: ACLs are outside the 0.1 Alpha S3 surface (#513), and since a bucket is open to the gateway's signed callers and no one else, ignoring one never opens it wider. **HeadBucket** (`HEAD /{bucket}`) reads the record: `200` with `x-amz-bucket-region` naming the configured region when it exists, `404` when it does not, each declaring `Content-Length: 0`; like every verb here it does not read `x-amz-expected-bucket-owner`, since Alpha has one owner and no account id to compare it with (#513). The naming rules apply only where a bucket is created, so a record written before them answers HeadBucket and listing as it is. The record is the one ListObjectsV2 and CreateMultipartUpload read, so a bucket created over S3 lists as empty and takes uploads.
++   A bucket is created and looked up through the S3 front door (#1221, ADR-0046 decisions 1, 2 and 4). **CreateBucket** (`PUT /{bucket}`) writes the bucket's record, `bucket:{name}` holding its name and creation time and nothing else, in one commit gated on that record being absent, and the record never changes after: of any number of concurrent creates of one name exactly one answers `200`, with the bucket's `Location`, and every other `409 BucketAlreadyOwnedByYou`, the answer a create of an existing bucket gets too (Alpha has one owner). A commit whose outcome the store cannot report (`CommitUnknownResult`) is `500 InternalError`, whether or not the record landed: never `200`, which it may not have, and never `409`, since no other create won; a HeadBucket then answers what the record says. Every refusal comes before that commit, so a refused create writes nothing: a query key other than the `x-id` an SDK may add names some other bucket operation, never a create, and is `501 NotImplemented` (the subresources the bucket route already refuses, such as `?acl`, are `501` there, and one it does not list, such as `?metadataJournalTable`, is `501` here); a namespace other than the global one every bucket here is in (`x-amz-bucket-namespace: account-regional`) is `501 NotImplemented`, and a value S3 does not define `400 InvalidArgument`; a name S3's bucket-naming rules forbid is `400 InvalidBucketName`, including one that ends in a suffix S3 reserves for buckets that are not general-purpose ones (such as `-an`, an account-regional namespace's); Object Lock asked for (`x-amz-bucket-object-lock-enabled: true`) is `501 NotImplemented`; and the body, read whole up to 4,096 bytes and held to its signature as the multipart session verbs hold theirs, must be empty (XML whitespace only: space, tab, CR and LF) or a `CreateBucketConfiguration`, and the region the create asks for must be the gateway's configured region. That region is the `LocationConstraint`'s (S3's legacy `EU` naming `eu-west-1`, and an empty one `us-east-1`), or `us-east-1` where the create names none, as S3 reads an empty body or a configuration with no constraint, so a gateway configured for another region never creates a bucket the client did not place there. A constraint naming the configured region creates, `us-east-1` included: S3 refuses an explicit `us-east-1` constraint (`400 InvalidLocationConstraint`), and this gateway deliberately serves it, since the client gets exactly the region it named. Another region is `400 IllegalLocationConstraintException`, a directory-bucket option or `<Tags>` `501 NotImplemented`, and anything else `400 MalformedXML`, a body of whitespace that is Unicode's but not XML's (such as U+00A0) included. Like the multipart session verbs' body, this read has no deadline of its own; a request-body deadline is #1191's. ACL, grant and object-ownership headers (`x-amz-acl`, `x-amz-grant-*`, `x-amz-object-ownership`) are not read, as no S3 verb here reads them: ACLs are outside the 0.1 Alpha S3 surface (#513), and since a bucket is open to the gateway's signed callers and no one else, ignoring one never opens it wider. **HeadBucket** (`HEAD /{bucket}`) reads the record: `200` with `x-amz-bucket-region` naming the configured region when it exists, `404` when it does not, each declaring `Content-Length: 0`; like every verb here it does not read `x-amz-expected-bucket-owner`, since Alpha has one owner and no account id to compare it with (#513). The naming rules apply only where a bucket is created, so a record written before them answers HeadBucket and listing as it is. The record is the one ListObjectsV2 and CreateMultipartUpload read, so a bucket created over S3 lists as empty and takes uploads. The object verbs read it too (#1223, ADR-0046 decision 4): a PUT, a GET (whole or ranged), a HEAD or a DELETE of an object, and a bulk DeleteObjects, in a bucket with no record answers `404 NoSuchBucket` (a HEAD `404` with no body), never `NoSuchKey` or a success, and writes nothing; a PUT is refused before its body is read. A PUT and a DELETE also commit under a precondition on the record's exact bytes, so a bucket whose record is gone by the commit has nothing published into it or removed from it, and the request answers `NoSuchBucket`; a PUT whose bucket was created again under it, as a new record, answers `409 OperationAborted`, and a retry writes into the new bucket. An object written under a bucket's name before that bucket had a record is not served until the bucket is created (ADR-0046: development clusters backfill or reset).
+ 
+    **ListBuckets** (`GET /`, #1222) names exactly the buckets whose records exist: one scan of the `bucket:` prefix, which no object, multipart session or other record shares, sorted by name, each bucket with the `CreationDate` its record holds (cut to whole seconds, and left out past year 9999) and the configured region as its `BucketRegion`, under one fixed `Owner` (Alpha has one owner and no account id). A scan past `SCAN_CAP`, a record that does not decode, or a record whose name is not the one its key carries is `500 InternalError`, never a partial list. `max-buckets` (1 to 10,000) sizes a page, and a truncated page carries a `ContinuationToken`, opaque base64 of its last bucket's name, that the next request resumes strictly after, so paging repeats no bucket and skips none that exists throughout, even across a create or a delete between pages (a bucket created between pages before the resume point is not listed, as in S3). A request that resumes from a token without a `max-buckets` gets S3's default page of 10,000; one with neither gets the whole list, within `SCAN_CAP` (S3 itself caps that answer at 10,000 buckets). A page that would name a bucket whose name it cannot carry, the empty name or one holding a character XML 1.0 cannot carry, is `500 InternalError`, the bucket named in the log, never sent malformed or with the bucket left out: CreateBucket creates no such name, but the container seam does not refuse one, and a restore or a hand edit can leave one, and a page ending on the empty name would carry an empty token, which a client reads as the last page. A token must fit the next request's query string, so it carries a name of at most 1,024 bytes, the longest name S3 itself takes in a query string (an object key as `start-after`): a truncated page that ends at a longer name, which only a restore, a hand edit or the container seam can leave, is `500 InternalError`, never a `200` whose token a client cannot send back, while a page that name does not end, and a request that does not page, still list it. A malformed `max-buckets`, a token this gateway cannot have issued (one naming a name past 1,024 bytes included), or either sent twice is `400 InvalidArgument`; the `prefix` and `bucket-region` filters are not implemented and are `501 NotImplemented`. **GetBucketLocation** (`GET /{bucket}?location`) reads the record: `200` with a `LocationConstraint` naming the configured region, empty for `us-east-1` as S3 renders its default region, `404 NoSuchBucket` when the record is absent, and `500 InternalError`, never `404`, when the store cannot read it. It takes no query parameter but `location` and `x-id`. Both only read.
+ 
+diff --git a/crates/server/tests/s3_bucket_existence.rs b/crates/server/tests/s3_bucket_existence.rs
+new file mode 100644
+index 0000000..a92d232
+--- /dev/null
++++ b/crates/server/tests/s3_bucket_existence.rs
+@@ -0,0 +1,840 @@
++//! The S3 object verbs honour the bucket record (#1223, ADR-0046 decisions 2 and 4), served
++//! in-process through `wyrd_server::cli::serve_s3` over a real `Gateway` on a redb store in
++//! memory, with signed raw HTTP requests, buckets created over S3 by CreateBucket (#1221), and a
++//! handle on the store the test reads records through.
++//!
++//! The legs, each on a fresh store:
++//!
++//! * (A) in a bucket that was never created (`no-bucket`): a PUT is `404 NoSuchBucket` and writes
++//!   nothing — no dirent, no inode, no write lease; a GET, a ranged GET, a DELETE and a bulk
++//!   delete naming keys are `404 NoSuchBucket`; a HEAD is `404` with an empty body (hyper drops a
++//!   HEAD body, so no S3 code is on the wire to check);
++//! * (B) in a bucket that exists (`photos`) the object verbs answer as before: a PUT `200`, a GET
++//!   of an absent key `404 NoSuchKey`, a HEAD of one `404` with an empty body, a DELETE of one
++//!   `204`, and a PUT, GET, DELETE round trip;
++//! * (C) the precondition is on each commit, not only on a read before it: a store wrapper
++//!   removes `bucket:photos` through the store handle just before one chosen commit, and the
++//!   request answers `404 NoSuchBucket` with the store as it was —
++//!   (C1) the commit of a PUT that creates: no dirent and no inode for the new key;
++//!   (C2) the commit of a PUT that overwrites: the dirent, the inode and the bytes a GET serves
++//!   are the old object's, and no grace record or retirement obligation was written;
++//!   (C3) the commit of a DELETE: the dirent and the inode are unchanged, and no grace record or
++//!   retirement obligation was written.
++//!   An implementation that reads the record first and commits without a precondition on its
++//!   bytes in the same batch publishes (or removes) the object here and fails the leg.
++//!
++//! Every response is parsed strictly: its framing must prove the body whole (a `content-length`
++//! equal to the bytes received, or a chunked body ending exactly at its final CRLF), so a torn
++//! answer cannot pass for the expected one.
++//!
++//! The test uses only symbols the base already has: CreateBucket over the wire, and core's key
++//! helpers to read the store. On a base without the precondition a PUT into an absent bucket
++//! answers `200`, a GET `NoSuchKey` and a DELETE `204`, so (A) and (C1)–(C3) fail by assertion;
++//! (B) is green there too.
++
++#![forbid(unsafe_code)]
++
++use std::net::SocketAddr;
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::{Arc, Mutex, MutexGuard};
++use std::time::{Duration, SystemTime};
++
++use async_trait::async_trait;
++use bytes::Bytes;
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
++use tokio::net::{TcpListener, TcpStream};
++use tokio::task::JoinHandle;
++use wyrd_chunkstore_fs::FsChunkStore;
++use wyrd_coordination_mem::MemCoordination;
++use wyrd_core::metadata::{dirent_key, inode_key, ORPHAN_PREFIX};
++use wyrd_gateway_s3::sigv4::{format_amz_date, sign, Credentials, SignedHeaders};
++use wyrd_metadata_redb::RedbMetadataStore;
++use wyrd_server::cli::serve_s3;
++use wyrd_server::Gateway;
++use wyrd_traits::{CommitOutcome, MetadataStore, Result, ScanPage, WriteBatch};
++
++const ACCESS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
++const SECRET_KEY: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
++const REGION: &str = "us-east-1";
++
++/// The bucket the test creates over S3.
++const BUCKET: &str = "photos";
++/// A bucket name S3 allows that no leg ever creates.
++const NO_BUCKET: &str = "no-bucket";
++/// The prefix every retirement obligation is keyed under (`retire:bytes:…`, `retire:records:…`).
++const RETIRE_PREFIX: &[u8] = b"retire:";
++/// The prefix of every write lease (`pending:<chunk>`).
++const PENDING_PREFIX: &[u8] = b"pending:";
++/// Every object key sits under the root inode (the flat `{bucket}/{key}` encoding).
++const ROOT: u64 = 0;
++
++/// How long one request/response exchange may take before the test fails instead of hanging.
++const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
++
++// ---- the store the test keeps a handle on ---------------------------------------------------
++
++/// Picks the one commit the store removes the bucket record before.
++type Pick = Box<dyn Fn(&WriteBatch) -> bool + Send + Sync>;
++
++/// The gateway's metadata store: the redb store in memory, which this wrapper forwards every call
++/// to and which the test reads directly. Armed with a [`Pick`], it removes `bucket:photos`
++/// through the inner store just before the first commit the pick chooses, then sends that commit
++/// on unchanged. It answers nothing itself.
++#[derive(Clone)]
++struct Hooked {
++    inner: Arc<RedbMetadataStore>,
++    pick: Arc<Mutex<Option<Pick>>>,
++    /// How many times the hook removed the record.
++    fired: Arc<AtomicUsize>,
++}
++
++fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
++    mutex
++        .lock()
++        .unwrap_or_else(|poisoned| poisoned.into_inner())
++}
++
++fn bucket_record_key(name: &str) -> Vec<u8> {
++    format!("bucket:{name}").into_bytes()
++}
++
++impl Hooked {
++    fn new() -> Self {
++        Self {
++            inner: Arc::new(RedbMetadataStore::in_memory().expect("redb")),
++            pick: Arc::new(Mutex::new(None)),
++            fired: Arc::new(AtomicUsize::new(0)),
++        }
++    }
++
++    /// Remove `bucket:photos` just before the next commit `pick` chooses, once.
++    fn remove_bucket_before(&self, pick: impl Fn(&WriteBatch) -> bool + Send + Sync + 'static) {
++        *lock(&self.pick) = Some(Box::new(pick));
++    }
++
++    fn fired(&self) -> usize {
++        self.fired.load(Ordering::SeqCst)
++    }
++
++    async fn read(&self, key: &[u8]) -> Option<Bytes> {
++        self.inner.get(key).await.expect("read a record")
++    }
++
++    /// The keys of every record under `prefix`, read straight from redb.
++    async fn keys(&self, prefix: &[u8]) -> Vec<String> {
++        let mut keys: Vec<String> = self
++            .inner
++            .scan(prefix)
++            .await
++            .expect("scan records")
++            .into_iter()
++            .map(|(key, _)| String::from_utf8_lossy(&key).into_owned())
++            .collect();
++        keys.sort();
++        keys
++    }
++
++    /// The inode id the dirent of `name` names, read straight from redb.
++    async fn inode_of(&self, name: &str) -> u64 {
++        let dirent = self
++            .read(&dirent_key(ROOT, name))
++            .await
++            .unwrap_or_else(|| panic!("no dirent for {name}"));
++        let text = std::str::from_utf8(&dirent).expect("a dirent is JSON text");
++        text.strip_prefix("{\"inode\":")
++            .and_then(|rest| rest.strip_suffix('}'))
++            .and_then(|id| id.parse().ok())
++            .unwrap_or_else(|| panic!("not a dirent record: {text}"))
++    }
++}
++
++#[async_trait]
++impl MetadataStore for Hooked {
++    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
++        self.inner.get(key).await
++    }
++
++    async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
++        self.inner.scan(prefix).await
++    }
++
++    async fn scan_page(
++        &self,
++        prefix: &[u8],
++        after: Option<&[u8]>,
++        limit: usize,
++    ) -> Result<ScanPage> {
++        self.inner.scan_page(prefix, after, limit).await
++    }
++
++    async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
++        let fire = {
++            let mut pick = lock(&self.pick);
++            let chosen = pick.as_ref().is_some_and(|pick| pick(&batch));
++            if chosen {
++                *pick = None;
++            }
++            chosen
++        };
++        if fire {
++            let removal = WriteBatch::new().delete(bucket_record_key(BUCKET));
++            let removed = self.inner.commit(removal).await?;
++            assert_eq!(
++                removed,
++                CommitOutcome::Committed,
++                "remove the bucket record"
++            );
++            self.fired.fetch_add(1, Ordering::SeqCst);
++        }
++        self.inner.commit(batch).await
++    }
++}
++
++// ---- the served gateway -----------------------------------------------------------------------
++
++fn credentials() -> Credentials {
++    Credentials {
++        access_key_id: ACCESS_KEY.to_string(),
++        secret_access_key: SECRET_KEY.to_string(),
++    }
++}
++
++/// A gateway serving on loopback over a fresh store, and the test's handle on that store.
++struct Served {
++    addr: SocketAddr,
++    store: Hooked,
++    server: JoinHandle<()>,
++    /// The chunk store's directory, which must outlive the gateway.
++    _dir: tempfile::TempDir,
++}
++
++impl Drop for Served {
++    fn drop(&mut self) {
++        self.server.abort();
++    }
++}
++
++/// Serve a fresh gateway through `serve_s3`, and wait until it answers.
++async fn start() -> Served {
++    let store = Hooked::new();
++    let dir = tempfile::tempdir().expect("temp dir");
++    let gateway = Arc::new(Gateway::new(
++        store.clone(),
++        FsChunkStore::open(dir.path()).expect("fs store"),
++        MemCoordination::new(),
++    ));
++    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
++    let addr = listener.local_addr().expect("addr");
++    let server = tokio::spawn(async move {
++        serve_s3(
++            gateway,
++            vec![credentials()],
++            REGION.to_string(),
++            listener,
++            None,
++        )
++        .await
++        .expect("serve_s3");
++    });
++    let served = Served {
++        addr,
++        store,
++        server,
++        _dir: dir,
++    };
++    // `serve_s3` recovers the store before it serves: once a HeadBucket is answered, the
++    // start-up is done. HeadBucket of an absent bucket is `404` on the base and after the fix.
++    let probe = served.send("HEAD", "/probe", "", b"", &[]).await;
++    assert_eq!(probe.status, 404, "the start-up probe: {}", probe.text());
++    served
++}
++
++/// A fresh gateway with `photos` created over S3.
++async fn start_with_bucket() -> Served {
++    let served = start().await;
++    served
++        .send("PUT", &format!("/{BUCKET}"), "", b"", &[])
++        .await
++        .expect(200, None, "CreateBucket photos");
++    assert!(
++        served
++            .store
++            .read(&bucket_record_key(BUCKET))
++            .await
++            .is_some(),
++        "CreateBucket wrote the photos record"
++    );
++    served
++}
++
++impl Served {
++    async fn put(&self, bucket: &str, key: &str, body: &[u8]) -> Reply {
++        self.send("PUT", &format!("/{bucket}/{key}"), "", body, &[])
++            .await
++    }
++
++    async fn get(&self, bucket: &str, key: &str) -> Reply {
++        self.send("GET", &format!("/{bucket}/{key}"), "", b"", &[])
++            .await
++    }
++
++    async fn head(&self, bucket: &str, key: &str) -> Reply {
++        self.send("HEAD", &format!("/{bucket}/{key}"), "", b"", &[])
++            .await
++    }
++
++    async fn delete(&self, bucket: &str, key: &str) -> Reply {
++        self.send("DELETE", &format!("/{bucket}/{key}"), "", b"", &[])
++            .await
++    }
++
++    /// Bulk DeleteObjects naming `keys`: `POST /{bucket}?delete`, its body digest signed.
++    async fn delete_objects(&self, bucket: &str, keys: &[&str]) -> Reply {
++        let mut body = String::from("<Delete>");
++        for key in keys {
++            body.push_str(&format!("<Object><Key>{key}</Key></Object>"));
++        }
++        body.push_str("</Delete>");
++        self.send(
++            "POST",
++            &format!("/{bucket}"),
++            "delete",
++            body.as_bytes(),
++            &[],
++        )
++        .await
++    }
++
++    /// Send one SigV4-signed `method` on `path` with `query`, `body` and the unsigned headers
++    /// `extra`, and read and strictly parse the whole response.
++    async fn send(
++        &self,
++        method: &str,
++        path: &str,
++        query: &str,
++        body: &[u8],
++        extra: &[(&str, &str)],
++    ) -> Reply {
++        let signed = sign(
++            method,
++            path,
++            query,
++            &self.addr.to_string(),
++            &amz_date(),
++            body,
++            &credentials(),
++            REGION,
++            "s3",
++        );
++        let length = body.len().to_string();
++        let mut headers = vec![("content-length", length.as_str())];
++        headers.extend_from_slice(extra);
++        let head = request_head(self.addr, method, path, query, &signed, &headers);
++        let raw = exchange(self.addr, &head, body).await;
++        parse_response(&raw, method == "HEAD").unwrap_or_else(|e| {
++            panic!(
++                "{method} {path}?{query}: {e}\nraw response: {}",
++                String::from_utf8_lossy(&raw)
++            )
++        })
++    }
++
++    /// Fail unless nothing was written for `name`: no dirent, no inode at all, and no write
++    /// lease at all (the fresh store held none before the request).
++    async fn assert_nothing_written(&self, name: &str, context: &str) {
++        assert_eq!(
++            self.store.read(&dirent_key(ROOT, name)).await,
++            None,
++            "{context}: a dirent for {name} was written"
++        );
++        assert_eq!(
++            self.store.keys(b"inode:").await,
++            Vec::<String>::new(),
++            "{context}: an inode was written"
++        );
++        assert_eq!(
++            self.store.keys(PENDING_PREFIX).await,
++            Vec::<String>::new(),
++            "{context}: a write lease was taken"
++        );
++    }
++
++    /// Fail if any grace record or retirement obligation exists.
++    async fn assert_nothing_retired(&self, context: &str) {
++        assert_eq!(
++            self.store.keys(ORPHAN_PREFIX).await,
++            Vec::<String>::new(),
++            "{context}: a grace record was written"
++        );
++        assert_eq!(
++            self.store.keys(RETIRE_PREFIX).await,
++            Vec::<String>::new(),
++            "{context}: a retirement obligation was written"
++        );
++    }
++}
++
++// ---- the wire -----------------------------------------------------------------------------------
++
++/// One HTTP response: its status and its de-framed body.
++struct Reply {
++    status: u16,
++    body: Vec<u8>,
++}
++
++impl Reply {
++    fn text(&self) -> String {
++        String::from_utf8_lossy(&self.body).into_owned()
++    }
++
++    /// The text of the body's first `<name>` element, if any.
++    fn element(&self, name: &str) -> Option<String> {
++        let text = self.text();
++        let open = format!("<{name}>");
++        let close = format!("</{name}>");
++        let start = text.find(&open)? + open.len();
++        let end = start + text[start..].find(&close)?;
++        Some(text[start..end].to_string())
++    }
++
++    /// Fail unless this is exactly `status` with S3 error code `code` (`None`: no error code).
++    fn expect(&self, status: u16, code: Option<&str>, context: &str) {
++        assert_eq!(
++            (self.status, self.element("Code").as_deref()),
++            (status, code),
++            "{context}: {}",
++            self.text()
++        );
++    }
++
++    /// Fail unless this is a `404` HEAD answer: the status, and no body at all.
++    fn expect_head_not_found(&self, context: &str) {
++        assert_eq!(self.status, 404, "{context}: {}", self.text());
++        assert!(
++            self.body.is_empty(),
++            "{context}: a HEAD answered a body: {}",
++            self.text()
++        );
++    }
++}
++
++fn amz_date() -> String {
++    // wall-clock exempt (test crate): a SigV4 request date must be the real clock the gateway
++    // checks a signature's freshness against; no lifecycle under test reads it.
++    #[allow(clippy::disallowed_methods)]
++    let now = SystemTime::now();
++    format_amz_date(now)
++}
++
++/// The head of a request signed as `signed`, with the headers `headers` beside the signed ones,
++/// ending in its blank line.
++fn request_head(
++    addr: SocketAddr,
++    method: &str,
++    path: &str,
++    query: &str,
++    signed: &SignedHeaders,
++    headers: &[(&str, &str)],
++) -> String {
++    let target = if query.is_empty() {
++        path.to_string()
++    } else {
++        format!("{path}?{query}")
++    };
++    let mut head = format!(
++        "{method} {target} HTTP/1.1\r\nhost: {addr}\r\nauthorization: {}\r\nx-amz-date: {}\r\n\
++         x-amz-content-sha256: {}\r\nconnection: close\r\n",
++        signed.authorization, signed.amz_date, signed.content_sha256,
++    );
++    for (name, value) in headers {
++        head.push_str(&format!("{name}: {value}\r\n"));
++    }
++    head.push_str("\r\n");
++    head
++}
++
++/// Write `head` and `body` to a fresh connection and read every byte the server sends before it
++/// closes. Bounded: a server that never closes fails the test instead of hanging it.
++async fn exchange(addr: SocketAddr, head: &str, body: &[u8]) -> Vec<u8> {
++    let talk = async {
++        let mut stream = TcpStream::connect(addr).await.expect("connect");
++        stream.write_all(head.as_bytes()).await.expect("write head");
++        stream.write_all(body).await.expect("write body");
++        let mut raw = Vec::new();
++        let _ = stream.read_to_end(&mut raw).await;
++        raw
++    };
++    tokio::time::timeout(HTTP_TIMEOUT, talk)
++        .await
++        .unwrap_or_else(|_| panic!("no end of the response within {HTTP_TIMEOUT:?}: {head}"))
++}
++
++fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
++    haystack.windows(needle.len()).position(|w| w == needle)
++}
++
++/// Parse one HTTP/1.1 response whose framing must prove the body whole: a `content-length`
++/// equal to the bytes received, or a chunked body that ends exactly at its final CRLF. A HEAD,
++/// `204` or `304` has no body at all. The rules of `s3_bucket_create_head.rs`'s parser; a test
++/// crate has no shared module to put it in.
++fn parse_response(raw: &[u8], head_only: bool) -> std::result::Result<Reply, String> {
++    let head_end = find(raw, b"\r\n\r\n").ok_or("no end of the header section")?;
++    let head = std::str::from_utf8(&raw[..head_end]).map_err(|e| format!("head: {e}"))?;
++    let mut lines = head.split("\r\n");
++    let status_line = lines.next().ok_or("empty response")?;
++    let mut parts = status_line.splitn(3, ' ');
++    if !matches!(parts.next(), Some("HTTP/1.1" | "HTTP/1.0")) {
++        return Err(format!("status line `{status_line}`: bad version"));
++    }
++    let status = parts
++        .next()
++        .filter(|code| code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()))
++        .and_then(|code| code.parse::<u16>().ok())
++        .ok_or_else(|| format!("status line `{status_line}`: bad status code"))?;
++    let mut content_length = None;
++    let mut chunked = false;
++    for line in lines {
++        let (name, value) = line
++            .split_once(':')
++            .ok_or_else(|| format!("header line `{line}` has no colon"))?;
++        let value = value.trim();
++        if name.eq_ignore_ascii_case("content-length") {
++            if content_length.is_some()
++                || value.is_empty()
++                || !value.bytes().all(|b| b.is_ascii_digit())
++            {
++                return Err(format!("bad or repeated content-length `{value}`"));
++            }
++            content_length = Some(
++                value
++                    .parse::<usize>()
++                    .map_err(|e| format!("content-length `{value}`: {e}"))?,
++            );
++        } else if name.eq_ignore_ascii_case("transfer-encoding") {
++            if chunked || !value.eq_ignore_ascii_case("chunked") {
++                return Err(format!(
++                    "unsupported or repeated transfer-encoding `{value}`"
++                ));
++            }
++            chunked = true;
++        }
++    }
++    let rest = &raw[head_end + 4..];
++    let bodyless = head_only || status == 204 || status == 304;
++    let body = if bodyless {
++        if !rest.is_empty() {
++            return Err(format!("{} bytes after a bodyless response", rest.len()));
++        }
++        Vec::new()
++    } else {
++        match (chunked, content_length) {
++            (true, Some(_)) => return Err("both chunked and content-length".to_string()),
++            (true, None) => decode_chunked(rest)?,
++            (false, Some(declared)) => {
++                if rest.len() != declared {
++                    return Err(format!(
++                        "content-length declared {declared} bytes, received {}",
++                        rest.len()
++                    ));
++                }
++                rest.to_vec()
++            }
++            (false, None) => {
++                return Err("neither content-length nor chunked: body length unprovable".into())
++            }
++        }
++    };
++    Ok(Reply { status, body })
++}
++
++/// Decode a chunked body that must end exactly at the final CRLF.
++fn decode_chunked(mut rest: &[u8]) -> std::result::Result<Vec<u8>, String> {
++    let mut body = Vec::new();
++    loop {
++        let line_end = find(rest, b"\r\n").ok_or("chunk-size line without CRLF (truncated)")?;
++        let line =
++            std::str::from_utf8(&rest[..line_end]).map_err(|e| format!("chunk size: {e}"))?;
++        let size_hex = line.split(';').next().unwrap_or_default();
++        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
++            return Err(format!("bad chunk-size line `{line}`"));
++        }
++        let size = usize::from_str_radix(size_hex, 16)
++            .map_err(|e| format!("chunk-size line `{line}`: {e}"))?;
++        rest = &rest[line_end + 2..];
++        if size == 0 {
++            break;
++        }
++        let framed = size
++            .checked_add(2)
++            .filter(|&framed| rest.len() >= framed)
++            .ok_or_else(|| format!("chunk of {size} bytes truncated"))?;
++        if &rest[size..framed] != b"\r\n" {
++            return Err("chunk data not followed by CRLF".to_string());
++        }
++        body.extend_from_slice(&rest[..size]);
++        rest = &rest[framed..];
++    }
++    loop {
++        let line_end =
++            find(rest, b"\r\n").ok_or("chunked body lacks its final CRLF (truncated)")?;
++        if line_end == 0 {
++            rest = &rest[2..];
++            break;
++        }
++        rest = &rest[line_end + 2..];
++    }
++    if !rest.is_empty() {
++        return Err(format!("{} bytes after the chunked body", rest.len()));
++    }
++    Ok(body)
++}
++
++// ---- (A) a bucket that was never created ----------------------------------------------------------
++
++/// (A) A PUT into a bucket that was never created is `404 NoSuchBucket`, and nothing is written:
++/// no dirent, no inode, no write lease.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_put_into_a_bucket_never_created_is_no_such_bucket_and_writes_nothing() {
++    let served = start().await;
++    served
++        .put(NO_BUCKET, "k", b"bytes for a bucket that does not exist")
++        .await
++        .expect(404, Some("NoSuchBucket"), "PUT /no-bucket/k");
++    served
++        .assert_nothing_written(&format!("{NO_BUCKET}/k"), "PUT /no-bucket/k")
++        .await;
++    // A bucket of that name was never written either: the PUT created no bucket.
++    assert_eq!(
++        served.store.read(&bucket_record_key(NO_BUCKET)).await,
++        None,
++        "PUT /no-bucket/k wrote a bucket record"
++    );
++}
++
++/// (A) Every read and delete in a bucket that was never created names the bucket as missing:
++/// GET, a ranged GET, DELETE and a bulk delete naming keys are `404 NoSuchBucket`; HEAD is `404`
++/// with an empty body.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_reads_and_deletes_in_a_bucket_never_created_are_no_such_bucket() {
++    let served = start().await;
++    served
++        .get(NO_BUCKET, "k")
++        .await
++        .expect(404, Some("NoSuchBucket"), "GET /no-bucket/k");
++    served
++        .send(
++            "GET",
++            &format!("/{NO_BUCKET}/k"),
++            "",
++            b"",
++            &[("range", "bytes=0-3")],
++        )
++        .await
++        .expect(404, Some("NoSuchBucket"), "ranged GET /no-bucket/k");
++    served
++        .head(NO_BUCKET, "k")
++        .await
++        .expect_head_not_found("HEAD /no-bucket/k");
++    served
++        .delete(NO_BUCKET, "k")
++        .await
++        .expect(404, Some("NoSuchBucket"), "DELETE /no-bucket/k");
++    served
++        .delete_objects(NO_BUCKET, &["k", "other"])
++        .await
++        .expect(404, Some("NoSuchBucket"), "POST /no-bucket?delete");
++}
++
++// ---- (B) a bucket that exists ---------------------------------------------------------------------
++
++/// (B) In a bucket that exists the object verbs answer as they did: an absent key is
++/// `NoSuchKey` (HEAD: `404`, no body), deleting it `204`, and a PUT, GET, DELETE round trip
++/// stores, serves and removes the object.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn b_an_existing_bucket_serves_its_objects_as_before() {
++    let served = start_with_bucket().await;
++    served
++        .get(BUCKET, "absent")
++        .await
++        .expect(404, Some("NoSuchKey"), "GET /photos/absent");
++    served
++        .head(BUCKET, "absent")
++        .await
++        .expect_head_not_found("HEAD /photos/absent");
++    served
++        .delete(BUCKET, "absent")
++        .await
++        .expect(204, None, "DELETE /photos/absent");
++
++    let bytes = b"a photo, stored in a bucket that exists";
++    served
++        .put(BUCKET, "k", bytes)
++        .await
++        .expect(200, None, "PUT /photos/k");
++    let got = served.get(BUCKET, "k").await;
++    got.expect(200, None, "GET /photos/k");
++    assert_eq!(got.body, bytes, "GET /photos/k serves the bytes PUT stored");
++    let head = served.head(BUCKET, "k").await;
++    assert_eq!(head.status, 200, "HEAD /photos/k");
++    served
++        .delete(BUCKET, "k")
++        .await
++        .expect(204, None, "DELETE /photos/k");
++    served
++        .get(BUCKET, "k")
++        .await
++        .expect(404, Some("NoSuchKey"), "GET /photos/k after its DELETE");
++    // A bulk delete in the bucket answers its `200` result, as it did.
++    served
++        .delete_objects(BUCKET, &["k"])
++        .await
++        .expect(200, None, "POST /photos?delete");
++}
++
++// ---- (C) the bucket goes between the read and the commit ----------------------------------------
++
++/// (C1) A PUT that creates: the bucket record is removed just before the commit that would write
++/// the new key's dirent. The PUT is `404 NoSuchBucket`, and no dirent and no inode exist for it.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn c1_a_creating_put_whose_bucket_goes_before_its_commit_writes_nothing() {
++    let served = start_with_bucket().await;
++    let name = format!("{BUCKET}/new");
++    let dirent = dirent_key(ROOT, &name);
++    let chosen = dirent.clone();
++    served
++        .store
++        .remove_bucket_before(move |batch| batch.puts.iter().any(|(key, _)| *key == chosen));
++
++    served
++        .put(
++            BUCKET,
++            "new",
++            b"bytes whose bucket goes before they are published",
++        )
++        .await
++        .expect(404, Some("NoSuchBucket"), "PUT /photos/new");
++    assert_eq!(
++        served.store.fired(),
++        1,
++        "the PUT never reached the commit that creates photos/new, so the leg tested nothing"
++    );
++    assert_eq!(
++        served.store.read(&dirent).await,
++        None,
++        "PUT /photos/new published a dirent in a bucket that was gone"
++    );
++    assert_eq!(
++        served.store.keys(b"inode:").await,
++        Vec::<String>::new(),
++        "PUT /photos/new published an inode in a bucket that was gone"
++    );
++}
++
++/// (C2) A PUT that overwrites: with `photos/k` written, the bucket record is removed just before
++/// the commit that would swap `k`'s inode. The PUT is `404 NoSuchBucket`; the dirent, the inode
++/// and the bytes GET serves are the old object's, and no grace record or retirement obligation
++/// for the old generation was written.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn c2_an_overwrite_whose_bucket_goes_before_its_commit_keeps_the_old_object() {
++    let served = start_with_bucket().await;
++    let old = b"the old photo";
++    served
++        .put(BUCKET, "k", old)
++        .await
++        .expect(200, None, "PUT /photos/k (the old object)");
++    let name = format!("{BUCKET}/k");
++    let dirent = dirent_key(ROOT, &name);
++    let inode = inode_key(served.store.inode_of(&name).await);
++    let dirent_before = served.store.read(&dirent).await;
++    let inode_before = served.store.read(&inode).await;
++    assert!(inode_before.is_some(), "the old object's inode");
++    served.assert_nothing_retired("before the overwrite").await;
++
++    let chosen = inode.clone();
++    served
++        .store
++        .remove_bucket_before(move |batch| batch.puts.iter().any(|(key, _)| *key == chosen));
++    served
++        .put(BUCKET, "k", b"new bytes that must never be published")
++        .await
++        .expect(404, Some("NoSuchBucket"), "PUT /photos/k (the overwrite)");
++    assert_eq!(
++        served.store.fired(),
++        1,
++        "the PUT never reached the commit that overwrites photos/k, so the leg tested nothing"
++    );
++    assert_eq!(
++        served.store.read(&dirent).await,
++        dirent_before,
++        "the overwrite changed the dirent"
++    );
++    assert_eq!(
++        served.store.read(&inode).await,
++        inode_before,
++        "the overwrite changed the inode"
++    );
++    served.assert_nothing_retired("the refused overwrite").await;
++
++    // With the bucket gone a GET names it missing; created again, the bucket serves the old
++    // object's bytes, never the refused overwrite's.
++    served.get(BUCKET, "k").await.expect(
++        404,
++        Some("NoSuchBucket"),
++        "GET /photos/k with the bucket gone",
++    );
++    served
++        .send("PUT", &format!("/{BUCKET}"), "", b"", &[])
++        .await
++        .expect(200, None, "CreateBucket photos again");
++    let got = served.get(BUCKET, "k").await;
++    got.expect(200, None, "GET /photos/k");
++    assert_eq!(got.body, old, "GET /photos/k serves the old object's bytes");
++}
++
++/// (C3) A DELETE: with `photos/k` written, the bucket record is removed just before the commit
++/// that would unbind `k`. The DELETE is `404 NoSuchBucket`; the dirent and the inode are
++/// unchanged, and no grace record or retirement obligation for the object was written.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn c3_a_delete_whose_bucket_goes_before_its_commit_removes_nothing() {
++    let served = start_with_bucket().await;
++    served
++        .put(
++            BUCKET,
++            "k",
++            b"a photo nobody may delete once its bucket is gone",
++        )
++        .await
++        .expect(200, None, "PUT /photos/k");
++    let name = format!("{BUCKET}/k");
++    let dirent = dirent_key(ROOT, &name);
++    let inode = inode_key(served.store.inode_of(&name).await);
++    let dirent_before = served.store.read(&dirent).await;
++    let inode_before = served.store.read(&inode).await;
++    assert!(inode_before.is_some(), "the object's inode");
++    served.assert_nothing_retired("before the delete").await;
++
++    let chosen = dirent.clone();
++    served
++        .store
++        .remove_bucket_before(move |batch| batch.deletes.contains(&chosen));
++    served
++        .delete(BUCKET, "k")
++        .await
++        .expect(404, Some("NoSuchBucket"), "DELETE /photos/k");
++    assert_eq!(
++        served.store.fired(),
++        1,
++        "the DELETE never reached the commit that unbinds photos/k, so the leg tested nothing"
++    );
++    assert_eq!(
++        served.store.read(&dirent).await,
++        dirent_before,
++        "the DELETE changed the dirent"
++    );
++    assert_eq!(
++        served.store.read(&inode).await,
++        inode_before,
++        "the DELETE changed the inode"
++    );
++    served.assert_nothing_retired("the refused delete").await;
++}
