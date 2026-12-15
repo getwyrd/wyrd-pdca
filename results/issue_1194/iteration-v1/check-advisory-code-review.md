@@ -1,0 +1,9 @@
+- NEEDS-HUMAN [impl] — `crates/gateway-s3/src/multipart_body.rs:114`: Ready empty pieces bypass the idle deadline. This arm returns them without arming or polling `stall`; only `Poll::Pending` checks the timer. A source that stays ready with empty pieces therefore never produces the promised 30-second `RequestTimeout`, even if a previously armed deadline has expired. Core's fallback body deadline is now the much longer session-residency ceiling (`crates/server/src/multipart.rs:232`). Check the idle deadline on empty results too, preserving the rule that only nonempty bytes reset it. Extend the paused-time test at `crates/gateway-s3/src/multipart_body.rs:195` to cover ready empty results past the deadline; its current delayed source reaches `Pending` and misses this case.
+
+- NEEDS-HUMAN [impl] — `crates/server/tests/s3_multipart_parts.rs:829`: The new SDK client disables stalled-stream protection and configures no read or operation timeout. Its `.send().await` calls and paginator waits (for example `crates/server/tests/s3_multipart_parts.rs:840` and `crates/server/tests/s3_multipart_parts.rs:2153`) have no enclosing deadline, so a gateway regression that stops responding can hang this suite instead of producing a bounded failure. Configure an SDK operation timeout or bound these awaits with the existing `HTTP_TIMEOUT`; the raw TCP helpers already apply that bound.
+
+No additional reuse, simplification, or efficiency findings. The topology limitation at `crates/server/src/multipart.rs:612` is explicitly deferred to #1189 in the brief and is not re-raised.
+
+Reviewed statically against the target source and frozen gate evidence; no tests were rerun. The frozen CI and 21-test red-to-green checks passed; diff coverage was not measured because the patch did not apply on origin/main.
+
+<!-- pdca:leaf-complete -->

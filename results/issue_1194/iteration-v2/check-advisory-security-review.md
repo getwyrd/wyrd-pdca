@@ -1,0 +1,7 @@
+Assets: chunk data, multipart metadata/commit state, leases and audit events; boundaries: Internet → L1 gateway, gateway → metadata/D servers, and bucket/key isolation.
+
+- NEEDS-HUMAN [impl] — An expired UploadPart idle deadline can be discarded. At `crates/gateway-s3/src/multipart_body.rs:142`, a ready nonempty piece clears the armed timer without checking its deadline; `crates/gateway-s3/src/multipart_body.rs:150` likewise accepts EOF. If polling resumes after the deadline and transport progress is now ready, the request continues or completes instead of failing `RequestTimeout`. This makes the new quiet-client resource bound fail open under scheduling delays: the slot/lease protection described at `crates/gateway-s3/src/multipart_body.rs:39` is not consistently enforced (§14.4 Gateway / Denial of service; §14.5 Write-path DoS / resource exhaustion). Preserve the expired-deadline check when resuming an armed read. Add a controlled-clock regression that first arms the timer on `Pending`, advances beyond the idle budget without polling the body, then resumes with ready data or EOF; both cases should return `PartBodyError::Stalled`. Existing empty-piece and continuously pending tests do not cover these branches.
+
+No other in-scope security findings. The explicitly deferred slot-release, placement, wide-scheme capacity and ListParts body-deadline issues are not reopened. Review was read-only; no builds or tests were run. Frozen C4 evidence reports all 21 multipart integration tests passing.
+
+<!-- pdca:leaf-complete -->

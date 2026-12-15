@@ -1,0 +1,10 @@
+Assets: chunk integrity, multipart metadata and commit point, lease/GC state, audit events; boundaries: Internet → L1 gateway, gateway → zonal metadata/storage, namespace isolation.
+
+No security findings. The diff exposes UploadPart and ListParts without an identified weakening of the target threat model's defences.
+
+- Payload validation precedes part publication (`crates/server/src/multipart.rs:952`); transport stalls fail closed (`crates/gateway-s3/src/multipart_body.rs:171`). The tests assert tampered or truncated bodies leave existing parts unchanged (`crates/server/tests/s3_multipart_parts.rs:1763`, `crates/server/tests/s3_multipart_parts.rs:1899`). Relevant rubric: §14.4 Gateway tampering; §14.5 Torn write / half-commit observable and Write-path DoS / resource exhaustion; §14.6 abuse cases.
+- Target, state and clock checks precede reservation (`crates/server/src/multipart.rs:374`), and ListParts rechecks the session after scanning (`crates/server/src/multipart.rs:487`). Wrong-target and foreign-clock tests assert no writes (`crates/server/tests/s3_multipart_parts.rs:2395`, `crates/server/tests/s3_multipart_parts.rs:2473`). Relevant rubric: §14.5 Cross-tenant read / traversal and Clock skew extends a lease or breaks GC timing; §14.7 isolation/clock tests.
+- The reaper gate remains before either new operation (`crates/gateway-s3/src/multipart.rs:287`), and the part task retains commit ownership after request cancellation (`crates/server/src/multipart.rs:397`), exercised by `crates/server/tests/s3_multipart_parts.rs:2631`. Relevant rubric: §14.5 Premature GC and Torn write / half-commit observable; §14.6 interrupted-write abuse case.
+
+Reading-only review. Frozen C4 evidence records all 21 new integration tests green and all 21 red with production changes reverted. Diff coverage was not measured because the patch did not apply to origin/main. Documented deferrals were excluded; no additional missing abuse-case test was identified within this diff's scope.
+<!-- pdca:leaf-complete -->

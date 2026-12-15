@@ -1,0 +1,8 @@
+Assets and boundaries: chunk data, metadata/namespace and commit integrity, leases, and audit events; Internet → S3 gateway (L1) → metadata/chunk storage, upload-target isolation, and the staging/reaper lease handoff (§14.1–§14.2).
+
+- Hardening — `crates/gateway-s3/src/multipart_body.rs:114`: an always-ready stream of empty pieces returns before the idle timer is armed or polled; only `Poll::Pending` reaches that check (`:129`). Thus the wrapper does not enforce its no-byte deadline for every stream it accepts. The empty-piece test at `crates/gateway-s3/src/multipart_body.rs:195` includes pending intervals and misses this case. Arm/check the deadline when empty pieces arrive too, with a regression asserting timeout despite continued empty results. This concerns §14.4 Gateway denial of service and §14.5 Write-path DoS / resource exhaustion; §14.6 calls for the corresponding refusal assertion. Scope: `Cargo.toml:114` configures Axum for HTTP/1 only, so this review has not established Internet reachability of the empty-piece bypass; this is a hardening note, not a demonstrated remote vulnerability.
+
+No other security findings. The reviewed paths preserve target binding, payload verification before part commit, fail-closed reaper/clock checks, and settlement of commits after request cancellation. The new tests assert that refused requests leave committed parts unchanged. No threat-model wording update is required by these changes. The brief's tracked deferrals are not reopened.
+
+Reading review only: no builds or tests run. Frozen evidence reports CI and all 21 multipart integration tests passing; diff coverage was not measured, and the separate batch-review gate remains failed. This advisory does not determine acceptance.
+<!-- pdca:leaf-complete -->
