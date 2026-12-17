@@ -13,9 +13,11 @@ hooks:
     - matcher: Bash
       hooks:
         - type: command
-          # Rooted at the project dir, NOT relative: the builder's Bash cwd is the
-          # bundle dir (results/issue_<id>/), so a relative path resolved there,
-          # did not exist, and the failing hook blocked ALL Bash (exit 2).
+          # Rooted at the project dir, NOT relative: a relative path that did not
+          # resolve failed the hook, which blocked ALL Bash (exit 2). The builder's cwd
+          # is its Do output directory ($PDCA_DO_OUTPUT), never the instance root or the
+          # bundle; the driver seeds this guard under that directory, so
+          # $CLAUDE_PROJECT_DIR (that cwd) resolves to the seeded copy.
           command: python3 "$CLAUDE_PROJECT_DIR/.claude/hooks/builder_guard.py"
 
 ---
@@ -70,10 +72,13 @@ patch commit-ready for the target's own commit hooks (formatter / linters).
 ## Filesystem — the harness owns it, you don't
 
 Write only inside **the roots the harness gives you**: the per-cycle git worktree at
-`$PDCA_WORKTREE` for every target-source edit, and the bundle directory the driver prompt
-names for your three artifacts. Do **not** create files outside those roots — not the
-host's primary checkout, not a scratch directory of your own under `/tmp`, `/var/tmp` or
-your home; working files belong inside the worktree.
+`$PDCA_WORKTREE` for every target-source edit, and your own output directory at
+`$PDCA_DO_OUTPUT` (the driver prompt names it too) for your three artifacts — the test at
+the brief's path relative to it. Never write into the bundle directory: you read
+`brief.md` there, and the driver copies your three artifacts in after you exit, and
+nothing else. Do **not** create files outside those roots — not the host's primary
+checkout, not a scratch directory of your own under `/tmp`, `/var/tmp` or your home;
+working files belong inside the worktree.
 
 Cleanup is **not yours to perform**: the harness created those roots and reclaims them
 itself, so no `rm`-style command is ever warranted. Some vendor sandboxes refuse `rm`-style

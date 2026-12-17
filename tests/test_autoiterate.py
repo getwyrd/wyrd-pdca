@@ -763,7 +763,8 @@ class DefersHumanFindings(_Base):
                 self.assertNotIn(row, _section6(summ), "a recovered failure came back")
                 self.assertEqual(flow.accept_blockers(d), [f"- [ ] {ordinary}"])
                 self.assertEqual(_ledger(d), [ordinary])
-                self.assertIn("with no verdict left for the next Check", buf.getvalue())
+                self.assertIn("about this Check's own run left for the next Check",
+                              buf.getvalue())
 
     def test_only_a_review_or_gate_with_no_verdict_is_left_to_the_next_check(self) -> None:
         """Which rows count as "no verdict", pinned at the source (`collect_needs_human`):
@@ -2297,6 +2298,288 @@ class TagContractPrompts(unittest.TestCase):
         self.assertNotIn("when in doubt, omit", adversary.lower())
         self.assertIn("- NEEDS-HUMAN [human] — ", adversary)
         self.assertIn("an untagged bullet is read as\n`[human]`", adversary)
+
+
+class PlanAdvisoryTickSurvivesIterateDo(_Base):
+    """A plan-advisory finding the human ticked stays cleared across every iterate-do (#603).
+
+    An iterate-do keeps the ``plan-advisory-*.md`` artifacts (only iterate-plan archives
+    them), so every re-assembly folded the same findings into §6 again, unticked, and the
+    human re-cleared them each round. The tick must persist until the plan-advisory evidence
+    is replaced (iterate-plan, or a plan-advisory re-run, even one raising the same text); a
+    finding the human never ticked must still be open and still block accept. Assembly must
+    never write a ``- [x]`` itself: a tick it wrote would read as the human's.
+
+    Driven end to end through the production beats: ``signoff.record`` + ``driver.advance``
+    for the iterate, the real gates and ``assemble.assemble_summary`` for each rebuild, and
+    the stub plan-advisory leaf (``leaves.run_plan_advisory``) for the re-run legs. Only
+    pre-existing API is called, so the red leg loads and fails on the behaviour.
+    """
+
+    TICKED = "the success criterion names no test"
+    OPEN = "the scope omits the CLI entry point"
+    PLAN = ("# Plan advisory — x\n\n"
+            f"- NEEDS-HUMAN — {TICKED}\n"
+            f"- NEEDS-HUMAN — {OPEN}\n"
+            f"\n{assemble.LEAF_COMPLETE_TRAILER}\n")
+    STUB_LEAF = {"id": "plan-reviewer", "mode": "stub",
+                 "role": "refute the brief: wrong root cause, untestable criterion"}
+
+    # --- the beats -----------------------------------------------------------------------
+    def _planned(self, iid: str) -> Path:
+        d = self._bundle(iid)
+        (d / "plan-advisory-x.md").write_text(self.PLAN, encoding="utf-8")
+        assemble.assemble_summary(d, self.cfg)
+        return d
+
+    def _tick(self, d: Path, text: str) -> None:
+        summ = d / "SUMMARY.md"
+        body = summ.read_text(encoding="utf-8")
+        self.assertIn(f"- [ ] {text}\n", _section6(summ), "precondition: the row is open")
+        summ.write_text(body.replace(f"- [ ] {text}\n", f"- [x] {text}\n"), encoding="utf-8")
+
+    def _iterate(self, d: Path, action: str) -> None:
+        signoff.record(d / "SUMMARY.md", action=action, by="human", date="2026-10-10")
+        with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+            driver.advance(d, self.cfg)                          # the one iterate beat
+
+    def _rebuild(self, d: Path) -> None:
+        """A fresh Do + Check round on whatever brief and plan advisory the bundle holds."""
+        (d / "patch.diff").write_text("--- a\n+++ b\n", encoding="utf-8")
+        (d / "check-review.md").write_text(_CLEAN_REVIEW, encoding="utf-8")
+        gates.run_gates(d, self.cfg)
+        assemble.assemble_summary(d, self.cfg)
+        self.assertEqual(state.state(d), state.AWAITING_SIGNOFF)
+
+    # --- what §6 must and must not say ---------------------------------------------------
+    def _assert_cleared(self, d: Path, text: str) -> None:
+        sec6 = _section6(d / "SUMMARY.md")
+        self.assertNotIn(f"- [ ] {text}", sec6, "a ticked plan finding came back open")
+        self.assertNotIn(f"- [x] {text}", sec6, "assembly must never write a tick")
+        self.assertNotIn(f"- [X] {text}", sec6)
+        blockers = flow.accept_blockers(d)
+        self.assertFalse([r for r in blockers if text in r], blockers)
+
+    def _assert_open(self, d: Path, text: str) -> None:
+        self.assertIn(f"- [ ] {text}\n", _section6(d / "SUMMARY.md"))
+        self.assertIn(f"- [ ] {text}", flow.accept_blockers(d))
+        self.assertIn(f"- [ ] {text}", signoff.open_needs_human(d / "SUMMARY.md"))
+
+    # --- the legs ------------------------------------------------------------------------
+    def test_a_tick_survives_two_iterate_dos_and_the_unticked_one_still_blocks(self) -> None:
+        d = self._planned("PATICK")
+        self._assert_open(d, self.TICKED)
+        self._assert_open(d, self.OPEN)
+        self._tick(d, self.TICKED)
+        self._iterate(d, "iterate-do")                           # round N → N+1
+        self.assertTrue((d / "iteration-v1").is_dir())
+        self.assertTrue((d / "plan-advisory-x.md").exists())     # the evidence stayed
+        self._rebuild(d)
+        self._assert_cleared(d, self.TICKED)
+        self._assert_open(d, self.OPEN)                          # (i) never ticked: open
+        self._iterate(d, "iterate-do")                           # N+1 → N+2, no new tick
+        self.assertTrue((d / "iteration-v2").is_dir())
+        self._rebuild(d)
+        self._assert_cleared(d, self.TICKED)                     # the tick persisted
+        self._assert_open(d, self.OPEN)
+
+    def test_an_iterate_plan_reopens_it_even_with_byte_identical_text(self) -> None:
+        d = self._planned("PAREPLAN")
+        self._tick(d, self.TICKED)
+        self._iterate(d, "iterate-do")
+        self._rebuild(d)
+        self._assert_cleared(d, self.TICKED)
+        self._iterate(d, "iterate-plan")                         # (ii) the evidence is replaced
+        self.assertEqual(state.state(d), state.UNPLANNED)
+        (d / "brief.md").write_text("- **Slug:** ai-replanned\n", encoding="utf-8")
+        (d / "plan-advisory-x.md").write_text(self.PLAN, encoding="utf-8")  # same bytes
+        self._rebuild(d)
+        self._assert_open(d, self.TICKED)                        # new evidence, open again
+        self._assert_open(d, self.OPEN)
+
+    def test_a_plan_advisory_rerun_reopens_it_with_the_stub_leafs_same_text(self) -> None:
+        self.cfg.plan_advisory_leaves = [dict(self.STUB_LEAF)]
+        d = self._bundle("PARERUN")
+        with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+            leaves.run_plan_advisory(d, self.cfg)
+        assemble.assemble_summary(d, self.cfg)
+        sec6 = _section6(d / "SUMMARY.md")
+        stub_rows = [ln[len("- [ ] "):] for ln in sec6.splitlines()
+                     if ln.startswith("- [ ] ") and "plan-advisory lens is a stub" in ln]
+        self.assertEqual(len(stub_rows), 1, sec6)
+        row = stub_rows[0]
+        self._tick(d, row)
+        self._iterate(d, "iterate-do")
+        self._rebuild(d)
+        self._assert_cleared(d, row)
+        with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+            leaves.run_plan_advisory(d, self.cfg)                # (ii) a re-run, same text
+        assemble.assemble_summary(d, self.cfg)
+        self._assert_open(d, row)
+
+    def test_a_ledger_copy_does_not_bring_a_ticked_plan_finding_back(self) -> None:
+        d = self._bundle("PALEDGER")
+        (d / "plan-advisory-x.md").write_text(self.PLAN, encoding="utf-8")
+        # (iii) an earlier auto-iterate round deferred the plan finding: plan findings are
+        # HUMAN, so `autoiterate.deferrable` keeps them.
+        items = assemble.collect_needs_human(d, self.cfg)
+        self.assertIn(self.TICKED, autoiterate.deferrable(items))
+        _write_ledger(d, [self.TICKED])
+        assemble.assemble_summary(d, self.cfg)
+        self.assertEqual(_section6(d / "SUMMARY.md").count(self.TICKED), 1)  # rendered once
+        self._tick(d, self.TICKED)
+        self._iterate(d, "iterate-do")
+        self._rebuild(d)
+        self._assert_cleared(d, self.TICKED)
+        self._assert_open(d, self.OPEN)
+        # Even a ledger that still holds it (written again by a round after the tick) must
+        # not bring it back through `_deferred_needs_human`.
+        _write_ledger(d, [self.TICKED])
+        assemble.assemble_summary(d, self.cfg)
+        self._assert_cleared(d, self.TICKED)
+        self._iterate(d, "iterate-do")
+        self._rebuild(d)
+        self._assert_cleared(d, self.TICKED)
+        self._assert_open(d, self.OPEN)
+
+    def test_a_tick_quoted_into_section5_clears_no_plan_finding(self) -> None:
+        """Ticks are read from the §6 assembly wrote, never from a quote a leaf put in §5."""
+        quote = ("Quoting the previous round's summary:\n\n"
+                 "## 6. NEEDS-HUMAN — items the human must clear before sign-off\n"
+                 f"- [x] {self.TICKED}\n")
+        d = self._bundle("PAQUOTE", advisory=f"# Adversary\n\n{quote}")
+        (d / "plan-advisory-x.md").write_text(self.PLAN, encoding="utf-8")
+        assemble.assemble_summary(d, self.cfg)
+        self._iterate(d, "iterate-do")                           # the human ticked nothing
+        (d / "check-advisory-adversary.md").write_text(f"# Adversary\n\n{quote}",
+                                                       encoding="utf-8")
+        self._rebuild(d)
+        self._assert_open(d, self.TICKED)
+
+
+class CheckDecorrelationNoteIsNotDeferred(_Base):
+    """#605 — the Check-side decorrelation note is a row about that Check's own run.
+
+    Under ``[leaves.advisory_selection] mode = "vendor-complement"``, a Check that cannot pick
+    a different-vendor advisory writes ``check-advisory-decorrelation.md``
+    (``leaves._decorrelation_note``). The note is about that Check's leaf selection, not the
+    patch, and every Check selects again. So, like a review or a gate that gave no verdict, it
+    must never be deferred into the ledger: it shows in a round's §6 exactly when that round
+    wrote it, and blocks accept there until the human clears it.
+
+    Round 1 has no ``loop-telemetry.json`` (the builder family is unknown), so Check's real
+    advisory step (``leaves.run_advisory_leaves`` → ``_select_advisory``) writes the note
+    beside a C4 IMPL row. The decision is ``autoiterate.write_decision`` on
+    ``assemble.collect_needs_human``'s items, the iterate is ``driver.advance``, and round 2 is
+    ``driver.run_issue``: stub Do, real gates, real advisory selection, and only the reviewer
+    leaf replaced by a clean review. Only pre-existing API is called, so the red leg loads
+    and fails on the behaviour.
+    """
+
+    NOTE = "could not be decorrelated from the builder"    # `_select_advisory`'s note
+    STUB = "advisory code-review lens is a stub here"       # `_stub_advisory`'s finding
+    POOL = ({"id": "adversary", "family": "codex"},)        # the builder is family claude
+
+    def _select_vendor_complement(self) -> None:
+        self.cfg.advisory_leaves = [dict(spec) for spec in self.POOL]
+        self.cfg.advisory_selection = {"mode": "vendor-complement"}
+
+    def _round1(self, iid: str) -> Path:
+        d = self._bundle(iid, review=_IMPL_ONLY_REVIEW)
+        self._select_vendor_complement()
+        self.assertFalse((d / "loop-telemetry.json").exists(), "precondition: family unknown")
+        leaves.run_advisory_leaves(d, self.cfg)                # Check's advisory step
+        self.assertTrue(leaves.advisory_artifact(d, "decorrelation").exists())
+        assemble.assemble_summary(d, self.cfg)
+        self.assertEqual(len(self._note_rows(d)), 1, "precondition: round 1's §6 shows it")
+        items = assemble.collect_needs_human(d, self.cfg)
+        self.assertTrue(any(it.kind == assemble.IMPL for it in items), items)
+        with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+            autoiterate.write_decision(d, items)
+            self.assertEqual(flow._apply_decision(self.cfg, d, by="auto-iterate",
+                                                  today="2026-10-14", apply_now=False),
+                             "iterate-do")
+            self.assertEqual(state.state(d), state.ITERATE_DO)
+            driver.advance(d, self.cfg)                        # the iterate: archive round 1
+        self.assertTrue((d / "iteration-v1").is_dir())
+        self.assertFalse(leaves.advisory_artifact(d, "decorrelation").exists(),
+                         "premise: the round-1 note is gone before round 2")
+        return d
+
+    def _round2(self, d: Path) -> Path:
+        def clean_review(bundle: Path, cfg: Config) -> None:
+            (bundle / "check-review.md").write_text(_CLEAN_REVIEW, encoding="utf-8")
+
+        with mock.patch.object(leaves, "run_review", clean_review), \
+             redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+            driver.run_issue(d, self.cfg)        # Do (stub) → Check (real advisory selection)
+        self.assertEqual(state.state(d), state.AWAITING_SIGNOFF)
+        return d / "SUMMARY.md"
+
+    def _note_rows(self, d: Path) -> list[str]:
+        return [ln for ln in _section6(d / "SUMMARY.md").splitlines() if self.NOTE in ln]
+
+    def _decide(self, d: Path, action: str) -> str | None:
+        (d / leaves.SIGNOFF_DECISION).write_text(f"{action}\n", encoding="utf-8")
+        with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+            return flow._apply_decision(self.cfg, d, by="human", today="2026-10-14",
+                                        apply_now=False)
+
+    def test_a_note_round_2_did_not_write_is_not_carried_into_its_section6(self) -> None:
+        d = self._round1("DECOR1")
+        # Round 2's Do recorded the builder that ran, so its selection finds the complement.
+        (d / "loop-telemetry.json").write_text(
+            json.dumps({"attempts": [{"family": "claude"}]}), encoding="utf-8")
+        self._round2(d)
+        self.assertFalse(leaves.advisory_artifact(d, "decorrelation").exists(),
+                         "precondition: round 2 wrote no note")
+        self.assertTrue(leaves.advisory_artifact(d, "adversary").exists())
+        self.assertEqual(self._note_rows(d), [],
+                         "a note about round 1's thrown-away review came back in §6")
+        self.assertEqual([t for t in autoiterate.deferred(d) if self.NOTE in t], [])
+        self.assertEqual([b for b in flow.accept_blockers(d) if self.NOTE in b], [])
+        # Keyed on the note alone: round 1's ordinary advisory finding was still deferred.
+        self.assertTrue([t for t in autoiterate.deferred(d) if self.STUB in t],
+                        autoiterate.deferred(d))
+
+    def test_a_note_round_2_wrote_again_shows_once_and_blocks_accept(self) -> None:
+        d = self._round1("DECOR2")
+        summ = self._round2(d)                                 # still no loop-telemetry.json
+        self.assertTrue(leaves.advisory_artifact(d, "decorrelation").exists(),
+                        "precondition: round 2's own selection wrote the note")
+        rows = self._note_rows(d)
+        self.assertEqual(len(rows), 1, _section6(summ))
+        self.assertTrue(rows[0].startswith("- [ ] "), rows)
+        self.assertEqual([t for t in autoiterate.deferred(d) if self.NOTE in t], [])
+        # It blocks accept on its own: clear every other row, and C6 still refuses…
+        row = rows[0].removeprefix("- [ ] ")
+        summ.write_text(summ.read_text(encoding="utf-8").replace("- [ ]", "- [x]")
+                        .replace(f"- [x] {row}", f"- [ ] {row}"), encoding="utf-8")
+        self.assertEqual(flow.accept_blockers(d), [f"- [ ] {row}"])
+        self.assertEqual(self._decide(d, "accept"), "blocked")
+        self.assertEqual(state.state(d), state.AWAITING_SIGNOFF)
+        # …until the human clears it.
+        summ.write_text(summ.read_text(encoding="utf-8").replace(f"- [ ] {row}", f"- [x] {row}"),
+                        encoding="utf-8")
+        self.assertEqual(self._decide(d, "accept"), "accept")
+        self.assertEqual(state.state(d), state.COMPLETE)
+
+    def test_the_flow_notice_does_not_call_the_note_a_row_with_no_verdict(self) -> None:
+        d = self._bundle("DECOR3", review=_IMPL_ONLY_REVIEW)
+        self._select_vendor_complement()
+        leaves._select_advisory(self.cfg.advisory_leaves, d, self.cfg)   # writes the note
+        self.assertTrue(leaves.advisory_artifact(d, "decorrelation").exists())
+        assemble.assemble_summary(d, self.cfg)
+        buf = io.StringIO()
+        with redirect_stderr(buf), redirect_stdout(io.StringIO()):
+            self.assertTrue(flow._maybe_auto_iterate(
+                self.cfg, d, by="", today="2026-10-14", apply_now=False))
+        notice = buf.getvalue()
+        self.assertNotIn("with no verdict", notice)
+        self.assertIn("; 1 row(s) about this Check's own run left for the next Check to "
+                      "re-check", notice)
+        self.assertNotIn("deferred to handover", notice)
+        self.assertIsNone(_ledger(d), "nothing about this Check's own run is held")
 
 
 if __name__ == "__main__":

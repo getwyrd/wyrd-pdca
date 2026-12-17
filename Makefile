@@ -22,13 +22,15 @@
 #   make setup      one-time: grant Claude read of the workspace (permissions)
 #   make            full self-test: offline guards + a real driver cycle on stub leaves
 #   make check      fast: driver tests only, offline (~1s)
+#   make sandbox-install    opt-in, sudo: let the leaf sandbox start on an AppArmor
+#                           host that restricts user namespaces (Ubuntu >= 24.04)
 
 PYTHON ?= python3
 export PYTHONPATH := src
 PDCA := $(PYTHON) -m pdca_harness.cli
 
 .DEFAULT_GOAL := test
-.PHONY: test check install install-check setup
+.PHONY: test check install install-check setup sandbox-install sandbox-uninstall
 
 # One-time permission setup so the interactive leaves don't prompt: grant Claude
 # read of the whole workspace. Writes the machine-local .claude/settings.local.json
@@ -41,6 +43,11 @@ open('.claude/settings.local.json', 'w'), indent=2)"
 	@echo "wrote .claude/settings.local.json — workspace read + /tmp (PERMISSIONS only)"
 	@echo "(folder TRUST is separate — it lives in the GLOBAL ~/.claude.json, not here:"
 	@echo " the first interactive '<cli> flow' asks once to TRUST this project — accept it.)"
+	@# Secret guard (.pre-commit-config.yaml): git hooks are not cloned, so activate per clone.
+	@# Runs the default branch's reviewed activation script; the hook it writes reads copies in
+	@# the git directory, so a checked-out branch cannot redefine what runs on commit.
+	@s=$$(PATH=/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin git show refs/remotes/origin/HEAD:.secret-guard/activate.sh) && /bin/sh -c "$$s" activate || \
+	{ echo "secret guard NOT active: needs pre-commit (pipx install pre-commit==4.7.0) and origin/HEAD, then re-run make setup" >&2; exit 1; }
 
 # --- install every tool `flow` needs (issue #207) --------------------------
 # Delegates to scripts/bootstrap-tools.sh: harness-universal tools (git, gh, a
@@ -63,6 +70,20 @@ install: .venv/.installed
 # REQUIRED tool is missing (a preflight for CI / a fresh host).
 install-check:
 	@PYTHON=$(PYTHON) ./scripts/bootstrap-tools.sh --check
+
+# --- leaf sandbox on userns-restricted hosts (issue #950) -----------------
+# Opt-in and interactive: a host-security change the human makes with sudo, so
+# `make install` never calls it. Installs a bwrap copy with an AppArmor `userns`
+# grant for that one path (scripts/install-leaf-sandbox.sh --print shows every
+# file); `pdca doctor`'s "nested user namespaces" row reports the result.
+# Already root (`sudo make sandbox-install`) ⇒ no second sudo: run by root, sudo
+# would reset $$SUDO_USER to root, and the script's as-the-user check refuses that.
+SANDBOX_SUDO = $(if $(filter 0,$(shell id -u)),,sudo)
+sandbox-install:
+	$(SANDBOX_SUDO) ./scripts/install-leaf-sandbox.sh
+
+sandbox-uninstall:
+	$(SANDBOX_SUDO) ./scripts/install-leaf-sandbox.sh --uninstall
 
 # --- self-test -------------------------------------------------------------
 # Depends on `check` so the cheap guards fail fast before the cycle.

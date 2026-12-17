@@ -47,10 +47,13 @@ class DifficultyRouting(unittest.TestCase):
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def _bundle(self, difficulty: str | None) -> Path:
-        d = self.tmp / f"issue_{difficulty}"
+    def _bundle(self, difficulty: str | None, target: str = "") -> Path:
+        # Under the bundle root, where every bundle lies: a Do whose builder runs unconfined
+        # is refused for one that does not (#1038).
+        d = self.tmp / "results" / f"issue_{difficulty}"
         d.mkdir(parents=True)
-        body = "- **Slug:** s\n"
+        body = "- **Slug:** s\n" + (f"- **Repo + branch target:** {target} @ main\n"
+                                     if target else "")
         if difficulty is not None:
             body += f"- **Difficulty:** {difficulty}\n"
         (d / "brief.md").write_text(body, encoding="utf-8")
@@ -102,7 +105,12 @@ class DifficultyRouting(unittest.TestCase):
             builder=LeafConfig(mode="stub", family="local", argv=[]),
             builder_variants=[{"mode": "command", "family": "frontier", "argv": NOOP,
                                "when": {"field": "difficulty", "substring": "high"}}])
-        d = self._bundle("high")
+        # A command Do edits the brief's target checkout, never the instance root (#1029):
+        # a plain directory outside the instance.
+        target = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, target, ignore_errors=True)
+        cfg.repo_checkouts = {"org/repo": str(target)}
+        d = self._bundle("high", target="org/repo")
         leaves.do_build(d, cfg)
         self.assertTrue((d / "loop-telemetry.json").exists())  # the command path ran
 
