@@ -20,6 +20,14 @@ before the first fold), several merge bases until "Update branch". Real git agai
 ``origin`` + a primary checkout (the ``FoldGit`` shape of ``tests/test_integrate.py``),
 plus offline cases; ``gh`` is always patched.
 
+A base that would undo work on the line (a revert of a merged PR) is never merged in: the
+fold stops, names the bundle whose work it would remove, and puts the line back for the
+carry (#623).
+
+A branch the run carried that is rewritten since (re-published from the base, the way a
+`pdca publish` force-push does) stops the run's next fold before it merges or pushes
+anything, and the commit a fold checked is the one it merges (#633).
+
 Only modules are imported (never a symbol the fix adds), and the new ``merged.merged_head``
 is patched with ``create=True``, so with the production change reverted these cases still
 load and run — and fail.
@@ -40,7 +48,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from pdca_harness import flow, integrate, merged, publish, signoff
+from pdca_harness import flow, integrate, merged, publish, signoff, state
 from pdca_harness.config import Config, LeafConfig, _normalize_host_ci
 
 TEMPLATES = Path(__file__).resolve().parents[1] / "templates"
@@ -104,9 +112,12 @@ def _merged_heads(heads: dict[str, str | None]):
     commit its PR merged with (absent / None: not merged). Patches the new
     ``merged.merged_head`` (``create=True``: absent before the fix) and, consistently,
     ``merged.is_merged`` — so a fold that asks only "is it merged?" is judged on the same
-    facts. Yields the ``merged_head`` mock."""
+    facts. The merge commit reads as unknown, so no case here reaches a real ``gh``; a squash
+    merge has its own cases (tests/test_stack_squash_merge.py). Yields the ``merged_head``
+    mock."""
     with mock.patch.object(merged, "merged_head", create=True,
                            side_effect=lambda _cfg, iid: heads.get(iid)) as head, \
+            mock.patch.object(merged, "merge_and_head", return_value=None), \
             mock.patch.object(merged, "is_merged",
                               side_effect=lambda _cfg, iid: bool(heads.get(iid))):
         yield head
@@ -156,11 +167,12 @@ class StackFoldGit(unittest.TestCase):
         (d / "patch.diff").write_text(_git(self.primary, "diff", "HEAD~1", "HEAD"),
                                       encoding="utf-8")
         _git(self.primary, "push", "-q", "origin", branch)
+        cut = _git(self.primary, "rev-parse", "HEAD~1").strip()
         _git(self.primary, "checkout", "-q", "main")
         mode = "new-pr" if cut_from == "origin/main" else "stacked-pr"
         (d / "publish.json").write_text(json.dumps(
             {"mode": mode, "branch": branch, "base": "main", "repo": "org/repo",
-             "pr_url": f"https://example.test/pr/{iid}"}), encoding="utf-8")
+             "pr_url": f"https://example.test/pr/{iid}", "cut_from": cut}), encoding="utf-8")
         return d
 
     def _push_from_human(self, files: dict[str, str], *, to: str, url: str = "",
@@ -444,6 +456,196 @@ class StackFoldGit(unittest.TestCase):
         self.assertTrue(self._ancestor(self._tip("main"), tip))
         self.assertTrue(self._ancestor(t, tip), "the line was rewritten, not appended to")
         self.assertEqual([x for p in pushes for x in p if x.startswith("--force")], [], pushes)
+        self.assertIn(f"reaches {LINE} through origin/main", err.getvalue())
+
+    # -- #623: a base that would undo work on the line is never taken in ------------------
+
+    def _revert_on_main(self, *args: str) -> str:
+        """The maintainer reverts ``args`` (a ``git revert`` target) on ``main`` and pushes;
+        returns the revert commit."""
+        _git(self.human, "fetch", "-q", "origin")
+        _git(self.human, "checkout", "-q", "-B", "main", "origin/main")
+        _git(self.human, "revert", "--no-edit", *args)
+        _git(self.human, "push", "-q", "origin", "main")
+        return _git(self.human, "rev-parse", "HEAD").strip()
+
+    def _fixup_merged_then_reverted(self, batch: list[str] | None = None
+                                    ) -> tuple[Path, str, str, str]:
+        """The #593 adversary repro: fold [A] → T1 (onto ``batch``'s line); a fixup lands on
+        fix/A; fix/A merges into main and is deleted; then main reverts that merge. Returns
+        (A, T1, the head A's PR merged with, the revert)."""
+        a = self._publish("A", {"a.txt": "a\n"})
+        integrate.fold(self.cfg, [a], folded_this_run={}, batch=batch)
+        t1 = self._tip(integrate.integration_branch(self.cfg, "main", batch))
+        self._push_from_human({"fix.txt": "f\n"}, to="fix/A", off="origin/fix/A")
+        head = self._tip("fix/A")
+        self._merge_pr("A")
+        self._delete("fix/A")
+        return a, t1, head, self._revert_on_main("-m", "1", "HEAD")
+
+    def _z_reverted_then_a_gone(self, batch: list[str], *, topic: bool = False
+                                ) -> tuple[Path, Path, str, dict[str, str]]:
+        """Criterion (2)'s history: Z and A are folded onto ``batch``'s line (→ T1); main
+        merges Z's PR, then reverts Z's work — the commit that added z.txt or, with
+        ``topic``, a topic commit adding topic.txt that Z's PR branch had merged in; then a
+        fixup lands on fix/A, fix/A merges and is deleted, and B is published. Returns (A,
+        B, T1, the heads Z's and A's PRs merged with)."""
+        z = self._publish("Z", {"z.txt": "z\n"})
+        undo = self._tip("fix/Z")
+        if topic:                                            # Z's author merges a topic
+            undo = self._push_from_human({"topic.txt": "t\n"}, to="topic")
+            _git(self.human, "fetch", "-q", "origin")
+            _git(self.human, "checkout", "-q", "-B", "fix/Z", "origin/fix/Z")
+            _git(self.human, "merge", "-q", "--no-ff", "--no-edit", "origin/topic")
+            _git(self.human, "push", "-q", "origin", "fix/Z")
+        a = self._publish("A", {"a.txt": "a\n"})
+        integrate.fold(self.cfg, [z, a], folded_this_run={}, batch=batch)
+        t1 = self._tip(integrate.integration_branch(self.cfg, "main", batch))
+        heads = {"Z": self._tip("fix/Z")}
+        self._merge_pr("Z")
+        self._delete("fix/Z")
+        self._revert_on_main(undo)
+        self._push_from_human({"fix.txt": "f\n"}, to="fix/A", off="origin/fix/A")
+        heads["A"] = self._tip("fix/A")
+        self._merge_pr("A")
+        self._delete("fix/A")
+        return a, self._publish("B", {"b.txt": "b\n"}), t1, heads
+
+    def test_a_base_that_reverts_the_gone_bundle_stops_the_fold(self) -> None:
+        # Criterion (1). Ancestry still says main has A's merged head, but taking main in
+        # would delete a.txt from the line: B would build without A. The fold stops, names
+        # A, pushes nothing, and never claims the work "reaches" the line. B, cut from the
+        # reverted main, has A's commit and the revert in its history but brought neither
+        # to the line, so it is not named.
+        a, t1, head, _revert = self._fixup_merged_then_reverted()
+        b = self._publish("B", {"b.txt": "b\n"})
+        err = io.StringIO()
+        with _merged_heads({"A": head}), redirect_stderr(err), \
+                self.assertRaises(integrate.IntegrationError) as ctx:
+            integrate.fold(self.cfg, [a, b], folded_this_run={TARGET: t1})
+        msg = str(ctx.exception)
+        for part in ("issue_A's work", "taking origin/main in would remove",
+                     "a.txt (issue_A) would go back", LINE):
+            self.assertIn(part, msg)
+        self.assertEqual(self._tip(LINE), t1)                # nothing pushed
+        self.assertNotIn("reaches", err.getvalue())
+
+    def test_a_base_that_reverts_another_bundle_on_the_line_stops_the_fold(self) -> None:
+        # Criterion (2). Z and A are on the line; main merges then reverts Z. A's fixup
+        # merges and its branch goes, so the fold would take main in — and with it the
+        # revert of Z. Z is not in this fold's bundles: it is named through the batch.
+        batch = ["Z", "A", "B"]
+        line = integrate.integration_branch(self.cfg, "main", batch)
+        a, b, t1, heads = self._z_reverted_then_a_gone(batch)
+        with _merged_heads(heads), redirect_stderr(io.StringIO()), \
+                self.assertRaises(integrate.IntegrationError) as ctx:
+            integrate.fold(self.cfg, [a, b], folded_this_run={TARGET: t1}, batch=batch)
+        msg = str(ctx.exception)
+        self.assertIn("issue_Z's work", msg)
+        self.assertIn("z.txt (issue_Z)", msg)
+        self.assertEqual(self._tip(line), t1)                # nothing pushed
+
+    def test_a_reverted_topic_merged_into_a_bundles_branch_names_that_bundle(self) -> None:
+        # Z's PR branch merged a topic branch: Z's work, though not on fix/Z's first-parent
+        # chain. Main reverts only the topic commit, so taking main in would remove
+        # topic.txt from the line. The stop names Z for it, not just the topic commit.
+        batch = ["Z", "A", "B"]
+        line = integrate.integration_branch(self.cfg, "main", batch)
+        a, b, t1, heads = self._z_reverted_then_a_gone(batch, topic=True)
+        with _merged_heads(heads), redirect_stderr(io.StringIO()), \
+                self.assertRaises(integrate.IntegrationError) as ctx:
+            integrate.fold(self.cfg, [a, b], folded_this_run={TARGET: t1}, batch=batch)
+        msg = str(ctx.exception)
+        self.assertIn("issue_Z's work", msg)
+        self.assertIn("topic.txt (issue_Z) would go back", msg)
+        self.assertEqual(self._tip(line), t1)                # nothing pushed
+
+    def test_an_archived_batch_bundle_is_still_named(self) -> None:
+        # The batch is looked up by id as the flow looks a bundle up (`find_bundle`), so Z,
+        # archived to results/completed/ after its fold, is still found and named.
+        batch = ["Z", "A", "B"]
+        a, b, t1, heads = self._z_reverted_then_a_gone(batch)
+        archive = self.cfg.bundle_root / "completed"
+        archive.mkdir()
+        self.cfg.bundle("Z").rename(archive / "issue_Z")
+        with _merged_heads(heads), redirect_stderr(io.StringIO()), \
+                self.assertRaises(integrate.IntegrationError) as ctx:
+            integrate.fold(self.cfg, [a, b], folded_this_run={TARGET: t1}, batch=batch)
+        self.assertIn("z.txt (issue_Z) would go back", str(ctx.exception))
+
+    def test_a_bundle_reached_twice_is_named_once(self) -> None:
+        # A is passed to the fold as an archived copy and found again through the batch at
+        # its active path: two paths, one bundle, so it is named once for a.txt.
+        batch = ["A", "B"]
+        a, t1, head, _revert = self._fixup_merged_then_reverted(batch)
+        copy = self.cfg.bundle_root / "completed" / "issue_A"
+        shutil.copytree(a, copy)
+        b = self._publish("B", {"b.txt": "b\n"})
+        with _merged_heads({"A": head}), redirect_stderr(io.StringIO()), \
+                self.assertRaises(integrate.IntegrationError) as ctx:
+            integrate.fold(self.cfg, [copy, b], folded_this_run={TARGET: t1}, batch=batch)
+        self.assertIn("a.txt (issue_A) would go back", str(ctx.exception))
+
+    def test_the_carry_skips_a_bundle_whose_base_would_undo_it_and_folds_the_rest(
+            self) -> None:
+        # Criterion (4). The #646 carry passes `skipped`: A is recorded with the reason and
+        # the line is put back before main came in, so B merges, and the push carries, a
+        # line that still has a.txt and not the revert. B is a later wave, cut from the line
+        # as the flow cuts it — one cut from the reverted main would carry the revert itself.
+        a, t1, head, revert = self._fixup_merged_then_reverted()
+        b = self._publish("B", {"b.txt": "b\n"}, cut_from=f"origin/{LINE}")
+        skipped: dict[str, str] = {}
+        with _merged_heads({"A": head}), redirect_stderr(io.StringIO()):
+            integrate.fold(self.cfg, [a, b], folded_this_run={TARGET: t1}, skipped=skipped)
+        self.assertEqual(list(skipped), ["issue_A"], skipped)
+        self.assertIn("would remove issue_A's work", skipped["issue_A"])
+        tip = self._tip(LINE)
+        self.assertEqual(self._show(tip, "a.txt"), "a\n")
+        self.assertEqual(self._show(tip, "b.txt"), "b\n")
+        self.assertFalse(self._ancestor(revert, tip), "the revert reached the line")
+        self.assertTrue(self._ancestor(t1, tip))
+
+    def test_a_line_that_will_not_go_back_stops_even_the_carry(self) -> None:
+        # Criterion (4)'s guard: a line the fold cannot put back after refusing main still
+        # has the revert, so the carry must not record A as skipped and go on to merge B
+        # and push it. The fold stops instead, and pushes nothing.
+        a, t1, head, _revert = self._fixup_merged_then_reverted()
+        b = self._publish("B", {"b.txt": "b\n"}, cut_from=f"origin/{LINE}")
+        real = integrate._git
+
+        def stuck(repo: Path, *args: str) -> int:
+            # Only the reset back to the line's tip fails: the fold's opening reset of the
+            # shared tree to HEAD (#631) must pass, or that one stops the fold first.
+            return 1 if args[:1] == ("reset",) and args[-1] != "HEAD" else real(repo, *args)
+
+        skipped: dict[str, str] = {}
+        with _merged_heads({"A": head}), mock.patch.object(integrate, "_git", stuck), \
+                redirect_stderr(io.StringIO()), \
+                self.assertRaises(integrate.IntegrationError) as ctx:
+            integrate.fold(self.cfg, [a, b], folded_this_run={TARGET: t1}, skipped=skipped)
+        self.assertIn(f"could not reset {LINE}", str(ctx.exception))
+        self.assertEqual(skipped, {})
+        self.assertEqual(self._tip(LINE), t1)                # nothing pushed
+
+    def test_a_base_that_edits_a_bundles_file_is_still_taken_in(self) -> None:
+        # Criterion (5), no false stop: main changes a.txt to new content (not back to what
+        # it was before A) — nothing is removed, so main comes in as before.
+        a = self._publish("A", {"a.txt": "a\n"})
+        integrate.fold(self.cfg, [a], folded_this_run={})
+        t1 = self._tip(LINE)
+        self._push_from_human({"fix.txt": "f\n"}, to="fix/A", off="origin/fix/A")
+        head = self._tip("fix/A")
+        self._merge_pr("A")
+        self._delete("fix/A")
+        self._push_from_human({"a.txt": "a2\n"}, to="main")
+        b = self._publish("B", {"b.txt": "b\n"})
+        err = io.StringIO()
+        with _merged_heads({"A": head}), redirect_stderr(err):
+            integrate.fold(self.cfg, [a, b], folded_this_run={TARGET: t1})
+        tip = self._tip(LINE)
+        self.assertEqual(self._show(tip, "a.txt"), "a2\n")
+        self.assertEqual(self._show(tip, "fix.txt"), "f\n")
+        self.assertEqual(self._show(tip, "b.txt"), "b\n")
         self.assertIn(f"reaches {LINE} through origin/main", err.getvalue())
 
     def test_a_merged_head_missing_from_the_clone_is_not_carried(self) -> None:
@@ -949,6 +1151,241 @@ class StackFoldGit(unittest.TestCase):
         self.assertNotEqual(other, subset)
         for name in (first, subset, other):
             self.assertTrue(name.startswith("pdca-integration/main-r"), name)
+
+    # -- #633: a branch the run carried, rewritten since, stops the next fold --------------
+
+    @staticmethod
+    def _carried_kw(carried: dict[str, str]) -> dict:
+        """``carried=`` for a fold that takes it. The code before #633 has no such parameter
+        and is called without it, so the red leg fails the way the bug does — the rewrite
+        merged without a word, or blamed on an overlap — rather than on a TypeError."""
+        return ({"carried": carried}
+                if "carried" in inspect.signature(integrate.fold).parameters else {})
+
+    def _fold_then_rewrite_a(self, rewrite: dict[str, str], **kw
+                             ) -> tuple[Path, Path, str, str]:
+        """Fold A (→ T1), then rewrite fix/A as a commit adding ``rewrite``, cut from the
+        base — so it lacks the head the line took, as a re-publish's `--force-with-lease`
+        push leaves it — and publish B off the line. Returns (A, B, T1, the rewrite)."""
+        a = self._publish("A", {"a.txt": "a\n"})
+        integrate.fold(self.cfg, [a], folded_this_run={}, **kw)
+        t1, head = self._tip(LINE), self._tip("fix/A")
+        rebuilt = self._push_from_human(rewrite, to="fix/A", force=True)
+        self.assertFalse(self._ancestor(head, rebuilt))      # a rewrite, not a fast-forward
+        b = self._publish("B", {"b.txt": "b\n"}, cut_from=f"origin/{LINE}")
+        return a, b, t1, rebuilt
+
+    def _publish_on(self, base: str, iid: str, files: dict[str, str]) -> Path:
+        """``_publish`` for a bundle that targets ``base``: cut from ``origin/<base>``."""
+        d = self._publish(iid, files, cut_from=f"origin/{base}")
+        (d / "brief.md").write_text(
+            f"- **Slug:** {iid.lower()}\n- **Repo + branch target:** org/repo @ {base}\n",
+            encoding="utf-8")
+        rec = json.loads((d / "publish.json").read_text(encoding="utf-8"))
+        rec.update(mode="new-pr", base=base)
+        (d / "publish.json").write_text(json.dumps(rec), encoding="utf-8")
+        return d
+
+    def test_a_carried_branch_rewritten_mid_run_stops_the_fold(self) -> None:
+        # Criterion (1). The rewrite adds a2.txt, so it would merge cleanly — and put A's
+        # old and new commits on the line together, with no error. The fold must stop
+        # before it merges or pushes anything, and say which branch was rewritten and what
+        # to do. Both folds are handed the same record.
+        carried: dict[str, str] = {}
+        kw = self._carried_kw(carried)
+        a, b, t1, _rebuilt = self._fold_then_rewrite_a({"a2.txt": "a, rebuilt\n"}, **kw)
+        steps: list[str] = []
+        real = integrate._git
+
+        def spy(repo: Path, *args: str) -> int:
+            if args[:1] in (("merge",), ("push",)):
+                steps.append(" ".join(args))
+            return real(repo, *args)
+
+        with mock.patch.object(integrate, "_git", spy), \
+                self.assertRaises(integrate.IntegrationError) as ctx:
+            integrate.fold(self.cfg, [a, b], folded_this_run={TARGET: t1}, **kw)
+        msg = str(ctx.exception)
+        for part in ("issue_A", "fix/A", "rewritten", "Restore", "re-issue"):
+            self.assertIn(part, msg)
+        self.assertEqual(steps, [])                          # nothing merged, nothing pushed
+        self.assertEqual(self._tip(LINE), t1)
+
+    def test_a_conflicting_rewrite_is_named_a_rewrite_not_an_overlap(self) -> None:
+        # Criterion (1b). The rewrite changes a.txt, which the line has from A's old
+        # commit: merging it conflicts, and before #633 that was blamed on an undeclared
+        # cross-wave overlap.
+        carried: dict[str, str] = {}
+        kw = self._carried_kw(carried)
+        a, b, t1, _rebuilt = self._fold_then_rewrite_a({"a.txt": "a, rebuilt\n"}, **kw)
+        with self.assertRaises(integrate.IntegrationError) as ctx:
+            integrate.fold(self.cfg, [a, b], folded_this_run={TARGET: t1}, **kw)
+        msg = str(ctx.exception)
+        self.assertIn("rewritten", msg)
+        self.assertNotIn("cross-wave overlap", msg)
+        self.assertEqual(self._tip(LINE), t1)
+
+    def test_a_fast_forward_of_a_carried_branch_is_merged_and_recorded(self) -> None:
+        # Criterion (2) with the record on: a fixup that extends fix/A is merged, and the
+        # head recorded for A moves on with it. A fold with nothing new passes the check.
+        carried: dict[str, str] = {}
+        kw = self._carried_kw(carried)
+        a = self._publish("A", {"a.txt": "a\n"})
+        integrate.fold(self.cfg, [a], folded_this_run={}, **kw)
+        t1 = self._tip(LINE)
+        fixup = self._push_from_human({"a.txt": "a, after review\n"}, to="fix/A",
+                                      off="origin/fix/A")
+        b = self._publish("B", {"b.txt": "b\n"}, cut_from=f"origin/{LINE}")
+        integrate.fold(self.cfg, [a, b], folded_this_run={TARGET: t1}, **kw)
+        t2 = self._tip(LINE)
+        self.assertTrue(self._ancestor(fixup, t2))
+        self.assertEqual(self._show(t2, "a.txt"), "a, after review\n")
+        integrate.fold(self.cfg, [a, b], folded_this_run={TARGET: t2}, **kw)
+        self.assertEqual(self._tip(LINE), t2)                # nothing new, nothing merged
+        if kw:
+            self.assertEqual(carried, {"issue_A": fixup, "issue_B": self._tip("fix/B")})
+
+    def test_the_carry_with_no_record_merges_a_rewritten_branch_as_before(self) -> None:
+        # Criterion (2b): the #646 pre-wave carry passes `skipped` and no record, so it
+        # checks nothing — the fold behaves as it did before #633.
+        a, b, t1, rebuilt = self._fold_then_rewrite_a({"a2.txt": "a, rebuilt\n"})
+        skipped: dict[str, str] = {}
+        integrate.fold(self.cfg, [a, b], folded_this_run={TARGET: t1}, skipped=skipped)
+        self.assertEqual(skipped, {})
+        tip = self._tip(LINE)
+        self.assertTrue(self._ancestor(t1, tip))
+        self.assertTrue(self._ancestor(rebuilt, tip))
+
+    def test_a_carried_branch_deleted_after_its_merge_is_judged_as_gone(self) -> None:
+        # Criterion (3): a branch deleted after its PR merged is not "rewritten". With the
+        # record on, `_gone_branch` still judges it by the head its PR merged with.
+        carried: dict[str, str] = {}
+        kw = self._carried_kw(carried)
+        a = self._publish("A", {"a.txt": "a\n"})
+        integrate.fold(self.cfg, [a], folded_this_run={}, **kw)
+        t1 = self._tip(LINE)
+        head = self._tip("fix/A")
+        self._merge_pr("A")
+        self._delete("fix/A")
+        b = self._publish("B", {"b.txt": "b\n"}, cut_from=f"origin/{LINE}")
+        err = io.StringIO()
+        with _merged_heads({"A": head}), redirect_stderr(err):
+            integrate.fold(self.cfg, [a, b], folded_this_run={TARGET: t1}, **kw)
+        tip = self._tip(LINE)
+        self.assertTrue(self._ancestor(t1, tip))
+        self.assertTrue(self._ancestor(self._tip("fix/B"), tip))
+        self.assertIn(f"{LINE} already carries that commit", err.getvalue())
+
+    def test_a_rewrite_between_two_targets_fetches_never_reaches_the_line(self) -> None:
+        # Check round 1 (C5): main and zbase share this checkout, so the fetch for zbase
+        # also refreshes fix/A. fix/A is rewritten after the fold read and checked it, just
+        # before that second fetch. The fold must merge the commit it checked — never
+        # fix/A read again, which puts A's old and new commits on main's line — and keep
+        # the record at that commit, so the next fold refuses the rewrite.
+        _git(self.origin, "branch", "zbase", "main")
+        zline, ztarget = "pdca-integration/zbase", ("org/repo", "zbase")
+        carried: dict[str, str] = {}
+        kw = self._carried_kw(carried)
+        a = self._publish("A", {"a.txt": "a\n"})
+        c = self._publish_on("zbase", "C", {"c.txt": "c\n"})
+        integrate.fold(self.cfg, [a, c], folded_this_run={}, **kw)
+        tips = {TARGET: self._tip(LINE), ztarget: self._tip(zline)}
+        head = self._tip("fix/A")
+        b = self._publish("B", {"b.txt": "b\n"}, cut_from=f"origin/{LINE}")
+        real, fetches, rebuilt = integrate._git, [], []
+
+        def racing(repo: Path, *args: str) -> int:
+            if args[:1] == ("fetch",):
+                fetches.append(args[-1])
+                if len(fetches) == 2:                        # just before the second fetch
+                    rebuilt.append(self._push_from_human({"a2.txt": "a, rebuilt\n"},
+                                                         to="fix/A", force=True))
+            return real(repo, *args)
+
+        with mock.patch.object(integrate, "_git", racing):
+            integrate.fold(self.cfg, [a, b, c], folded_this_run=tips, **kw)
+        tip = self._tip(LINE)
+        self.assertEqual(len(rebuilt), 1, fetches)           # the rewrite happened mid-fold
+        self.assertFalse(self._ancestor(rebuilt[0], tip), "the rewrite reached the line")
+        self.assertTrue(self._ancestor(self._tip("fix/B"), tip))    # the fold went on
+        if kw:
+            self.assertEqual(carried["issue_A"], head)       # the commit checked and merged
+        with self.assertRaises(integrate.IntegrationError) as ctx:
+            integrate.fold(self.cfg, [a, b, c],
+                           folded_this_run={TARGET: tip, ztarget: self._tip(zline)}, **kw)
+        self.assertIn("rewritten", str(ctx.exception))
+        self.assertEqual(self._tip(LINE), tip)               # nothing pushed
+
+    def test_a_line_moved_before_a_carried_fold_takes_its_lock_is_refused_as_moved(
+            self) -> None:
+        # Check round 1 (sign-off): the check's own fetch runs before the fold takes the
+        # integration lock, so the fold must fetch again under the lock. A line another run
+        # moved in between is then refused as moved (#591), naming both tips — not read off
+        # the earlier fetch, merged onto, and refused only by the unforced push.
+        carried: dict[str, str] = {}
+        kw = self._carried_kw(carried)
+        a = self._publish("A", {"a.txt": "a\n"})
+        integrate.fold(self.cfg, [a], folded_this_run={}, **kw)
+        t1 = self._tip(LINE)
+        b = self._publish("B", {"b.txt": "b\n"}, cut_from=f"origin/{LINE}")
+        real_lock, moved = integrate.integ_lock, []
+
+        @contextlib.contextmanager
+        def late(wt: Path, **lock_kw):
+            moved.append(self._push_from_human({"other.txt": "x\n"}, to=LINE, force=True))
+            with real_lock(wt, **lock_kw) as held:
+                yield held
+
+        with mock.patch.object(integrate, "integ_lock", late), \
+                self.assertRaises(integrate.IntegrationError) as ctx:
+            integrate.fold(self.cfg, [a, b], folded_this_run={TARGET: t1}, **kw)
+        msg = str(ctx.exception)
+        for part in (LINE, t1, moved[0], "#591"):
+            self.assertIn(part, msg)
+        self.assertEqual(self._tip(LINE), moved[0])          # origin untouched
+
+    def test_a_run_stops_when_a_branch_it_carried_is_rewritten(self) -> None:
+        # The flow's half (#633): the run's in-run folds share ONE record. Waves {A} →
+        # {B on A} → {C on B}; while wave 1 builds, fix/A is re-published from the base (a
+        # `pdca publish` in another terminal). The fold after wave 1 stops the run, so C is
+        # never built, and the line stays where the fold after wave 0 left it.
+        self.cfg.publisher = LeafConfig(mode="command", interactive=True)   # real folds
+        ids = ["A", "B", "C"]
+        line = integrate.integration_branch(self.cfg, "main", ids)
+        for iid, dep in (("A", ""), ("B", "A"), ("C", "B")):
+            _brief(self.cfg.bundle(iid), extra=f"- **Depends on:** {dep}\n" if dep else "")
+        built: dict[str, str | None] = {}         # bundle → origin's line when it was built
+
+        def drive(_cfg: Config, wave: list[Path], **_kw) -> int:
+            for d in wave:
+                built[d.name] = self._tip(line) if self._has(line) else None
+                if d.name == "issue_B":
+                    self._push_from_human({"a2.txt": "a, rebuilt\n"}, to="fix/A", force=True)
+                (d / "patch.diff").write_text(_new_file_patch(f"{d.name}.txt", d.name),
+                                              encoding="utf-8")
+                _accept(d)
+            return 1
+
+        def publish_bundle(_cfg: Config, d: Path, **_kw) -> bool:
+            tip, base = publish.read_stack_base_tip(d), publish.read_stack_base(d)
+            self._publish(d.name.removeprefix("issue_"), {f"{d.name}.txt": d.name + "\n"},
+                          cut_from=tip or (f"origin/{base}" if base else "origin/main"))
+            return True
+
+        err = io.StringIO()
+        with mock.patch.object(flow, "_drive_wave", drive), \
+                mock.patch.object(flow, "_publish_bundle", publish_bundle), \
+                mock.patch.object(publish, "draft_texts", lambda *a, **k: True), \
+                redirect_stdout(io.StringIO()), redirect_stderr(err):
+            results = flow._drive_and_act(self.cfg, [self.cfg.bundle(i) for i in ids],
+                                          do_publish=True, do_act=False, by="T",
+                                          today="2026-10-14", batch=ids)
+        log = err.getvalue()
+        self.assertIn("wave 1 did not integrate", log)
+        self.assertIn("issue_A's branch origin/fix/A was rewritten", log)
+        self.assertNotIn("issue_C", built, log)              # wave 2 never ran
+        self.assertEqual(results["C"], state.PLANNED)
+        self.assertEqual(self._tip(line), built["issue_B"])  # as the fold after wave 0 left it
 
 
 class StackPublishDryRun(unittest.TestCase):

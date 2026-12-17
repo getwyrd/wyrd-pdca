@@ -28,6 +28,11 @@ date (`gh pr update-branch`, polled until it lands), waits for that head's rollu
 head and base again, and merges pinned to the head (`--match-head-commit`). The `MergeWave`
 stubs answer that read as "up to date"; `MergeAgainstCurrentBase` drives it against a
 stateful fake host (`_Host`).
+
+Issue #806 confines all of it to the operator's own repository: before anything can write
+to the PR, `_merge_one` asks the host whether the PR is cross-repository, and only the JSON
+boolean `false` lets it go on. Every stub here answers that read as own-repo unless the test
+is about it; `MergeWave.HOST_*` are captured from the real `gh`.
 """
 
 from __future__ import annotations
@@ -56,6 +61,13 @@ def _cfg(root: Path, **overrides: object) -> Config:
         **overrides)
 
 
+def _brief(d: Path, repo: str = "org/repo") -> None:
+    """The brief merge mode reads bundle ``d``'s target base from (issue #500): `main`,
+    the base every stub here reports the PR on, so no test here retargets anything."""
+    (d / "brief.md").write_text(f"- **Repo + branch target:** {repo} @ main\n",
+                                encoding="utf-8")
+
+
 def _rollup(*checks: tuple[str, str], code: int = 0) -> SimpleNamespace:
     """A `gh pr checks --json name,bucket` result: `(name, bucket)` pairs plus the exit
     code gh would pair with them (0 all passed, 1 something failed, 8 something pending —
@@ -76,20 +88,23 @@ def _up_to_date(cmd: list[str]) -> SimpleNamespace | None:
     (up to date). ``None`` for every other command."""
     if cmd[:3] == ["gh", "pr", "view"]:
         return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(
-            {"headRefOid": HEAD, "baseRefName": "main"}))
+            {"headRefOid": HEAD, "baseRefName": "main", "isCrossRepository": False}))
     if cmd[:1] == ["git"] and "rev-parse" in cmd:
         return SimpleNamespace(returncode=0, stderr="", stdout=BASE_TIP + "\n")
     return None
 
 
-def _gh(**by_verb: SimpleNamespace):
+def _gh(*, own_repo: SimpleNamespace | None = None, **by_verb: SimpleNamespace):
     """Build a `subprocess.run` stub: every `gh`/`git` call succeeds, except the verbs
     named here (`checks=`, `ready=`, `merge=`) which return the given result. The default
     rollup is green and the PR up to date with its base, so tests that are not about #413
-    or #531 reach `gh pr merge` exactly as they did before them."""
+    or #531 reach `gh pr merge` exactly as they did before them. `own_repo=` answers issue
+    #806's read and no other, so everything but that read stays healthy."""
     default_checks = _rollup(("ci", "pass"))
 
     def run(cmd, **kw):
+        if own_repo is not None and cmd[-1] == "isCrossRepository":
+            return own_repo
         if cmd[:2] == ["gh", "pr"] and cmd[2] in by_verb:
             return by_verb[cmd[2]]
         if cmd[:3] == ["gh", "pr", "checks"]:
@@ -118,6 +133,7 @@ class MergeWave(unittest.TestCase):
                 patch: str | None = "diff\n", repo: str = "org/repo") -> Path:
         d = self.cfg.bundle(iid)
         d.mkdir(parents=True)
+        _brief(d, repo)
         if patch is not None:
             (d / "patch.diff").write_text(patch, encoding="utf-8")
         if pr_url is not None:
@@ -212,7 +228,12 @@ class MergeWave(unittest.TestCase):
             rc = merge.merge_wave(self.cfg, [b], method="merge")
         self.assertEqual(rc, 0)
         gh = [c for c in runs if c[:2] == ["gh", "pr"]]
-        self.assertEqual(gh[0], ["gh", "pr", "ready", "https://gh/pr/1"])
+        # Issue #806, then issue #500: whether the PR is own-repo, then its base against its
+        # target base, are read before the ready-mark.
+        self.assertEqual(gh[0], ["gh", "pr", "view", "https://gh/pr/1",
+                                 "--json", "isCrossRepository"])
+        self.assertEqual(gh[1][:3], ["gh", "pr", "view"])
+        self.assertEqual(gh[2], ["gh", "pr", "ready", "https://gh/pr/1"])
         self.assertEqual(gh[-1], ["gh", "pr", "merge", "https://gh/pr/1", "--merge",
                                   "--match-head-commit", HEAD])
 
@@ -224,7 +245,8 @@ class MergeWave(unittest.TestCase):
         def fail_ready(cmd, **kw):
             runs.append(cmd)
             rc = 1 if cmd[:3] == ["gh", "pr", "ready"] else 0
-            return SimpleNamespace(returncode=rc, stdout="", stderr="cannot ready")
+            return (_up_to_date(cmd)        # issue #500: the base read before the ready-mark
+                    or SimpleNamespace(returncode=rc, stdout="", stderr="cannot ready"))
 
         with mock.patch("pdca_harness.merge.subprocess.run", side_effect=fail_ready), \
                 mock.patch.object(merge.state, "state", return_value=state.COMPLETE), \
@@ -372,8 +394,12 @@ class MergeWave(unittest.TestCase):
         gh = [c[:3] for c in calls if c[:2] == ["gh", "pr"]]
         # Rollup read AFTER ready; issue #582: read twice — the green is confirmed once.
         # Issue #531: the head is read before and after the rollup wait; no update for a
-        # PR that is not behind its base.
-        self.assertEqual(gh, [["gh", "pr", "ready"], ["gh", "pr", "view"],
+        # PR that is not behind its base. Issue #500: before all that, its base is read
+        # against its target base (the same base here, so no edit). Issue #806: before that,
+        # whether it is own-repo.
+        self.assertEqual(gh, [["gh", "pr", "view"],
+                              ["gh", "pr", "view"], ["gh", "pr", "ready"],
+                              ["gh", "pr", "view"],
                               ["gh", "pr", "checks"], ["gh", "pr", "checks"],
                               ["gh", "pr", "view"], ["gh", "pr", "merge"]])
 
@@ -535,7 +561,9 @@ class MergeWave(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(self._merged(calls))
         gh = [c[:3] for c in calls if c[:2] == ["gh", "pr"]]
-        self.assertEqual(gh, [["gh", "pr", "ready"], ["gh", "pr", "view"]]
+        self.assertEqual(gh, [["gh", "pr", "view"],                          # #806: own repo
+                              ["gh", "pr", "view"], ["gh", "pr", "ready"],   # #500: base
+                              ["gh", "pr", "view"]]
                          + [["gh", "pr", "checks"]] * 4
                          + [["gh", "pr", "view"], ["gh", "pr", "merge"]])  # after read 4
         self.assertNotIn(["gh", "pr", "ready", "https://gh/pr/1", "--undo"], calls)
@@ -709,6 +737,150 @@ class MergeWave(unittest.TestCase):
         self.assertEqual(cfg.merge_wait_secs, 300)     # negative also fails CLOSED
         self.assertIn("merge_wait_secs", err.getvalue())
 
+    # ---- issue #806: merge mode readies and merges only PRs whose head is in the base repo --
+
+    OWN_REPO_READ = ["gh", "pr", "view", "https://gh/pr/1", "--json", "isCrossRepository"]
+
+    # What real `gh` 2.103.3 printed, so these stubs answer as the host does. To read the first
+    # two again, on a fork's PR and on an own-repo PR:
+    #   gh pr view https://github.com/eduralph/pdca-harness/pull/857 --json isCrossRepository
+    #   gh pr view https://github.com/eduralph/pdca-harness/pull/888 --json isCrossRepository
+    HOST_FORK = '{"isCrossRepository":true}\n'
+    HOST_OWN_REPO = '{"isCrossRepository":false}\n'
+    # Its errors: stderr, exit 1, nothing on stdout. The last was captured asking for a field it
+    # does not know, the question a `gh` without this one would get; this field's name is
+    # swapped in and the list of fields cut short.
+    HOST_NO_SUCH_PR = ("GraphQL: Could not resolve to a PullRequest with the number of 999999. "
+                       "(repository.pullRequest)\n")
+    HOST_BAD_TOKEN = ("HTTP 401: Bad credentials (https://api.github.com/graphql)\n"
+                      "Try authenticating with:  gh auth login -h github.com\n")
+    HOST_NO_FIELD = ('Unknown JSON field: "isCrossRepository"\nAvailable fields:\n  additions\n'
+                     "  assignees\n  author\n  autoMergeRequest\n  baseRefName\n  baseRefOid\n"
+                     "  body\n  changedFiles\n  closed\n  closedAt\n  closingIssuesReferences\n"
+                     "  comments\n  commits\n  createdAt\n  deletions\n  files\n"
+                     "  fullDatabaseId\n  headRefName\n  headRefOid\n  headRepository\n"
+                     "  headRepositoryOwner\n  id\n  isDraft\n  labels\n")
+
+    def _refused(self, iid: str, **by_verb: SimpleNamespace) -> str:
+        """Drive bundle ``iid`` and assert it is refused before any write: the one read and
+        nothing after it, so no edit, no ready (nor its undo), no merge. Returns the refusal,
+        which is ONE stderr line naming the bundle, the PR and the rule, and saying STOP."""
+        rc, calls, err = self._drive(iid, **by_verb)
+        self.assertEqual(calls, [self.OWN_REPO_READ])
+        self.assertEqual(rc, 1)
+        line = err.strip()
+        self.assertEqual(len(line.splitlines()), 1, err)
+        for said in ("was NOT merged", f"issue_{iid}", "https://gh/pr/1",
+                     "merge mode readies and merges only PRs whose head is in the base "
+                     "repository", "STOP: later waves are NOT run",
+                     "the PR is left draft or ready, as it was"):
+            self.assertIn(said, line)
+        return line
+
+    def test_cross_repo_pr_is_refused_before_ready(self) -> None:
+        line = self._refused("X1", view=_res(out=json.dumps(
+            {"headRefOid": HEAD, "baseRefName": "main", "isCrossRepository": True})))
+        self.assertIn("its head is on a fork", line)
+        # A fork contributor may hold no merge rights, so the human's merge is not the only way.
+        self.assertIn('Merge the PR by hand, or run this batch in the default [driver] '
+                      'wave_mode = "stack", then re-run', line)
+        self.assertNotIn("stopped the read", line)
+
+    def test_cross_repo_pr_on_another_base_is_not_retargeted(self) -> None:
+        self._refused("X2", view=_res(out=json.dumps(
+            {"headRefOid": HEAD, "baseRefName": "fix/other", "isCrossRepository": True})))
+
+    def test_the_hosts_own_answer_for_a_fork_is_refused(self) -> None:
+        self.assertIn("its head is on a fork",
+                      self._refused("X7", own_repo=_res(out=self.HOST_FORK)))
+
+    def test_failed_own_repo_read_is_refused_quoting_the_error(self) -> None:
+        # Only this read fails, so nothing later would have stopped the merge. What the host
+        # said is quoted on the refusal's one line, whatever lines it said it over.
+        errors = {
+            "no such PR": (
+                self.HOST_NO_SUCH_PR,
+                "GraphQL: Could not resolve to a PullRequest with the number of 999999."),
+            "bad token": (
+                self.HOST_BAD_TOKEN,
+                "HTTP 401: Bad credentials (https://api.github.com/graphql) Try authenticating "
+                "with: gh auth login -h github.com"),
+            "a gh without the field": (
+                self.HOST_NO_FIELD,
+                'Unknown JSON field: "isCrossRepository" Available fields: additions assignees'),
+        }
+        for n, (name, (error, quoted)) in enumerate(errors.items()):
+            with self.subTest(name):
+                line = self._refused(f"F{n}", own_repo=_res(1, err=error))
+                self.assertIn(quoted, line)
+                # Nothing has shown this PR is on a fork, so nothing sends it to a by-hand merge.
+                self.assertIn("Fix what stopped the read, then re-run", line)
+                self.assertNotIn("by hand", line)
+
+    def test_failed_own_repo_read_is_not_believed_whatever_it_printed(self) -> None:
+        line = self._refused("F9", own_repo=_res(1, out=self.HOST_OWN_REPO, err="boom"))
+        self.assertIn("boom", line)
+
+    def test_unusable_own_repo_answer_is_refused(self) -> None:
+        answers = {
+            "empty": "", "not json": "gh: oops", "not an object": "[false]",
+            "key absent": json.dumps({"headRefOid": HEAD, "baseRefName": "main"}),
+            "the string false": json.dumps({"isCrossRepository": "false"}),
+            "zero": json.dumps({"isCrossRepository": 0}),
+            "null": json.dumps({"isCrossRepository": None}),
+        }
+        for n, (name, out) in enumerate(answers.items()):
+            with self.subTest(name):
+                line = self._refused(f"Y{n}", own_repo=_res(out=out))
+                self.assertIn("could not be read", line)
+                self.assertIn(out or "no output", line)   # the answer it could not use, quoted
+                self.assertNotIn("by hand", line)
+
+    def test_own_repo_pr_merges_after_one_read_before_the_base_read(self) -> None:
+        rc, calls, err = self._drive("X4", own_repo=_res(out=self.HOST_OWN_REPO))
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(self._merged(calls))
+        views = [c for c in calls if c[:3] == ["gh", "pr", "view"]]
+        self.assertEqual(views[0], self.OWN_REPO_READ)
+        self.assertEqual(views[1][-1], "headRefOid,baseRefName")
+        self.assertEqual(views.count(self.OWN_REPO_READ), 1)
+
+    def test_refused_fork_pr_keeps_its_marker_and_is_refused_again(self) -> None:
+        # The marker grants nothing by itself: a second attempt on the marked record asks the
+        # host again and is refused again. Nothing else in the record moves: no refusal here
+        # has put the PR on its target base, so the record must not say it has.
+        d = self._bundle("X5")
+        calls: list[list[str]] = []
+        gh = _gh(own_repo=_res(out=self.HOST_FORK))
+
+        def attempt() -> int:
+            def fake_run(cmd, **kw):
+                calls.append(cmd)
+                return gh(cmd, **kw)
+
+            with mock.patch("pdca_harness.merge.subprocess.run", side_effect=fake_run), \
+                    mock.patch.object(merge.state, "state", return_value=state.COMPLETE), \
+                    mock.patch.object(merge.merged, "is_merged", return_value=False), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                return merge.merge_wave(self.cfg, [d])
+
+        self.assertEqual(attempt(), 1)
+        rec = json.loads((d / "publish.json").read_text(encoding="utf-8"))
+        self.assertIs(rec["merge_eligible"], True)
+        self.assertEqual(rec[merge.merged.MARKED_PATCH], merge.merged.patch_hash(d))
+        self.assertNotIn("base", rec)
+        self.assertEqual(calls, [self.OWN_REPO_READ])
+        self.assertEqual(attempt(), 1)
+        self.assertEqual(calls, [self.OWN_REPO_READ] * 2)
+        self.assertEqual(json.loads((d / "publish.json").read_text(encoding="utf-8")), rec)
+
+    def test_malformed_setting_is_refused_before_the_own_repo_read(self) -> None:
+        cfg = _cfg(self.tmp, expected_checks_error="[driver].expected_checks is not a list")
+        rc, calls, err = self._drive("X6", cfg=cfg)
+        self.assertEqual(rc, 1)
+        self.assertEqual(calls, [])
+        self.assertIn("expected_checks is not a list", err)
+
 
 # ---- issue #531: merge only a verified head, one that contains the base it merges into --
 
@@ -738,7 +910,9 @@ class _Host:
     logged in `calls` as `["sleep", secs]`; every `gh pr view` / `gh pr checks` read is
     logged in `views` / `checks` with the head it reported or described."""
 
-    def __init__(self, *urls: str, strict: bool = False, base_remote: str = "origin") -> None:
+    def __init__(self, *urls: str, strict: bool = False, base_remote: str = "origin",
+                 cross_repo: bool = False) -> None:
+        self.cross_repo = cross_repo              # what `isCrossRepository` answers (#806)
         self.parents: dict[str, tuple[str, ...]] = {}
         self.main = self._commit()
         self.head = {u: self._commit(self.main) for u in urls}
@@ -793,6 +967,8 @@ class _Host:
         if cmd[0] == "git":
             return self._git(cmd[3:])                    # drop `git -C <checkout>`
         verb, url = cmd[2], cmd[3]
+        if verb == "view" and cmd[-1] == "isCrossRepository":   # no head read: moves no lag
+            return _res(out=json.dumps({"isCrossRepository": self.cross_repo}))
         if verb == "view":
             self._land_update(url)
             self.views.append((url, self.head[url]))
@@ -821,6 +997,8 @@ class _Host:
             remote, _, branch = args[-1].removesuffix("^{commit}").partition("/")
             sha = self.tracking.get(remote) if branch == "main" else None
             return _res(out=sha + "\n") if sha else _res(1)
+        if args[:2] == ["cat-file", "-e"]:               # #650: is the head here at all?
+            return _res(0 if args[2] in self.local else 1)
         if args[:2] == ["merge-base", "--is-ancestor"]:
             tip, head = args[2:4]
             if self.git_breaks:
@@ -903,6 +1081,7 @@ class MergeAgainstCurrentBase(unittest.TestCase):
             self._n += 1
             d = cfg.bundle(f"S{self._n}")
             d.mkdir(parents=True)
+            _brief(d)
             (d / "patch.diff").write_text("diff\n", encoding="utf-8")
             (d / "publish.json").write_text(
                 json.dumps({"pr_url": url, "repo": "org/repo"}), encoding="utf-8")
@@ -987,17 +1166,23 @@ class MergeAgainstCurrentBase(unittest.TestCase):
         self.assertIn(["gh", "pr", "ready", PR_A, "--undo"], host.calls)
 
     def test_merge_requires_required_call_log_is_unchanged(self) -> None:
-        # (c): "trust the host's protection" — no base read, no update, no rollup read, no
-        # pin: exactly the call log this setting produced before #531, stale merge included.
+        # (c): "trust the host's protection" — no behind read, no update, no rollup read, no
+        # pin: exactly the call log this setting produced before #531, stale merge included,
+        # but for one read of each PR's base against its target base (issue #500) and one of
+        # whether it is own-repo (issue #806).
         host = _Host(PR_A, PR_B)
         cfg = _cfg(self.tmp, merge_requires="required")
         rc, err = self._run(host, [PR_A, PR_B], cfg)
         self.assertEqual(rc, 0, err)
         repo = str(merge.publish._checkout_path(cfg, "org/repo"))
         self.assertEqual(host.calls, [
+            ["gh", "pr", "view", PR_A, "--json", "isCrossRepository"],
+            ["gh", "pr", "view", PR_A, "--json", "headRefOid,baseRefName"],
             ["gh", "pr", "ready", PR_A],
             ["gh", "pr", "merge", PR_A, "--merge"],
             ["git", "-C", repo, "fetch", "origin"],
+            ["gh", "pr", "view", PR_B, "--json", "isCrossRepository"],
+            ["gh", "pr", "view", PR_B, "--json", "headRefOid,baseRefName"],
             ["gh", "pr", "ready", PR_B],
             ["gh", "pr", "merge", PR_B, "--merge"],
         ])
@@ -1013,10 +1198,11 @@ class MergeAgainstCurrentBase(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertIn(PR_B, host.updated)
         b_updated = host.updated[PR_B]
-        # Read before the update, twice while it had not landed, once when it had, and
-        # once more after the rollup wait.
+        # Read against its target base before the ready-mark (issue #500), then before the
+        # update, twice while it had not landed, once when it had, and once more after the
+        # rollup wait.
         self.assertEqual([h for u, h in host.views if u == PR_B],
-                         [b_reviewed, b_reviewed, b_reviewed, b_updated, b_updated])
+                         [b_reviewed] * 4 + [b_updated, b_updated])
         update = self._at(host, ["gh", "pr", "update-branch", PR_B])
         first_read = self._at(host, ["gh", "pr", "checks", PR_B])
         self.assertTrue(any(c[0] == "sleep" for c in host.calls[update:first_read]))
@@ -1107,7 +1293,21 @@ class MergeAgainstCurrentBase(unittest.TestCase):
         self.assertIn("exited 128", err)
         self.assertIn(["gh", "pr", "ready", PR_A, "--undo"], host.calls)
 
-    def test_fork_checkout_reads_the_base_and_the_head_from_their_remotes(self) -> None:
+    def test_fork_pr_is_refused_before_any_write(self) -> None:
+        # Issue #806: the topology below with the host saying what a real fork says. Dropped
+        # from merge mode: its ready-mark and merge are the human's.
+        cfg = _cfg(self.tmp)
+        cfg.base_remote = "upstream"
+        host = _Host(PR_A, base_remote="upstream", cross_repo=True)
+        rc, err = self._run(host, [PR_A], cfg)
+        self.assertEqual(rc, 1)
+        self.assertEqual(host.merged, [])
+        self.assertEqual(host.calls, [["gh", "pr", "view", PR_A, "--json", "isCrossRepository"]])
+        self.assertIn("only PRs whose head is in the base repository", err)
+
+    def test_two_remote_checkout_reads_the_base_and_the_head_from_their_remotes(self) -> None:
+        """The host reports the PR own-repo: one repository reachable under two remote names,
+        so the two-remote fetch logic is what is tested."""
         # base_remote holds the base; the PR branch (and the update's merge commit) lives on
         # origin, where publish pushed it. Both are fetched.
         cfg = _cfg(self.tmp)
@@ -1150,6 +1350,201 @@ class MergeAgainstCurrentBase(unittest.TestCase):
                     # confirm the green — or with the wait off (0): one read, as before.
                     self.assertTrue(budget == 0 or budget - polled >= 15,
                                     f"merged with {budget - polled}s left after polling")
+
+
+# ---- issue #621: a green rollup is believed only once it is the complete one ------------
+
+def _green(*names: str) -> SimpleNamespace:
+    """A green `gh pr checks` read: every named check passed."""
+    return _rollup(*((n, "pass") for n in names))
+
+
+class MergeConfirmRequiresCompleteRollup(unittest.TestCase):
+    """Issue #621: the #582 confirm compared verdicts only, so `green(dco)` → `green(dco)`
+    merged before a slow `e2e` had registered, and `green(dco)` → `green(dco, e2e)` counted
+    as confirmed though the two reads saw different checks. Now the confirm read must list
+    the same checks (as a multiset), and `[driver].expected_checks` names checks a green
+    read must contain. With nothing declared, `green(dco)` → `green(dco)` still merges."""
+
+    URL = "https://gh/pr/1"
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _wait(self, reads: list[SimpleNamespace], wait_secs: int = 300,
+              **kw: object) -> tuple[str, str, int, list[int]]:
+        """`merge._wait_for_green` over scripted `gh pr checks` reads (the last repeats),
+        with `merge._sleep` patched. Returns verdict, detail, reads made, sleeps."""
+        n = {"read": 0}
+        slept: list[int] = []
+
+        def fake_run(cmd, **_):
+            self.assertEqual(cmd[:3], ["gh", "pr", "checks"])
+            n["read"] += 1
+            return reads[min(n["read"], len(reads)) - 1]
+
+        with mock.patch("pdca_harness.merge.subprocess.run", side_effect=fake_run), \
+                mock.patch.object(merge, "_sleep", side_effect=slept.append):
+            verdict, detail, waited = merge._wait_for_green(self.URL, wait_secs, **kw)
+        self.assertLessEqual(sum(slept), wait_secs)
+        self.assertEqual(waited, sum(slept))    # issue #838: what is left is charged onward
+        return verdict, detail, n["read"], slept
+
+    def _merge(self, reads: list[SimpleNamespace], cfg: Config) -> tuple[int, list, str]:
+        """One COMPLETE bundle through `merge.merge_wave` with scripted rollup reads.
+        Returns the exit code, every command shelled, and stderr."""
+        d = cfg.bundle("621")
+        d.mkdir(parents=True)
+        _brief(d)
+        (d / "patch.diff").write_text("diff\n", encoding="utf-8")
+        (d / "publish.json").write_text(json.dumps({"pr_url": self.URL, "repo": "org/repo"}),
+                                        encoding="utf-8")
+        calls: list[list[str]] = []
+        n = {"read": 0}
+
+        def fake_run(cmd, **_):
+            calls.append(cmd)
+            if cmd[:3] == ["gh", "pr", "checks"]:
+                n["read"] += 1
+                return reads[min(n["read"], len(reads)) - 1]
+            return _up_to_date(cmd) or SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with mock.patch("pdca_harness.merge.subprocess.run", side_effect=fake_run), \
+                mock.patch.object(merge, "_sleep"), \
+                mock.patch.object(merge.state, "state", return_value=state.COMPLETE), \
+                mock.patch.object(merge.merged, "is_merged", return_value=False), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            rc = merge.merge_wave(cfg, [d])
+        return rc, calls, err.getvalue()
+
+    @staticmethod
+    def _merged(calls: list[list[str]]) -> bool:
+        return any(c[:3] == ["gh", "pr", "merge"] for c in calls)
+
+    # (1) declared checks -------------------------------------------------------------
+
+    def test_declared_check_that_never_registers_never_reads_green(self) -> None:
+        verdict, detail, reads, _ = self._wait([_green("dco")], expected=("dco", "e2e"))
+        self.assertEqual(verdict, "pending")
+        self.assertIn("e2e", detail)
+        self.assertNotIn("dco", detail.split("(")[0])   # names only what is missing
+        self.assertGreater(reads, 2)                     # it kept waiting to the bound
+
+    def test_declared_check_missing_refuses_the_merge_and_undoes_ready(self) -> None:
+        cfg = _cfg(self.tmp, expected_checks=("dco", "e2e"))
+        rc, calls, err = self._merge([_green("dco")], cfg)
+        self.assertEqual(rc, 1)
+        self.assertFalse(self._merged(calls))
+        self.assertIn("e2e", err)
+        self.assertIn(["gh", "pr", "ready", self.URL, "--undo"], calls)
+
+    def test_declared_check_that_registers_and_passes_merges_after_two_same_reads(self) -> None:
+        reads = [_green("dco"), _green("dco"), _green("dco", "e2e"), _green("dco", "e2e")]
+        verdict, _, n, slept = self._wait(reads, expected=("dco", "e2e"))
+        self.assertEqual((verdict, n), ("green", 4))
+        self.assertEqual(slept[-1], 15)                  # confirm one poll interval later
+        rc, calls, _ = self._merge(reads, _cfg(self.tmp, expected_checks=("dco", "e2e")))
+        self.assertEqual(rc, 0)
+        self.assertTrue(self._merged(calls))
+
+    def test_declared_check_that_is_skipped_does_not_block(self) -> None:
+        # gh reports skipped and neutral checks as `skipping` — a completed non-failure.
+        read = _rollup(("dco", "pass"), ("e2e", "skipping"))
+        verdict, _, n, _ = self._wait([read], expected=("dco", "e2e"))
+        self.assertEqual((verdict, n), ("green", 2))
+
+    # (1b) single read --------------------------------------------------------------
+
+    def test_declared_check_applies_to_the_single_read_of_wait_zero(self) -> None:
+        verdict, detail, n, slept = self._wait([_green("dco")], 0, expected=("dco", "e2e"))
+        self.assertEqual((verdict, n, slept), ("pending", 1, []))
+        self.assertIn("e2e", detail)
+        rc, calls, err = self._merge(
+            [_green("dco")], _cfg(self.tmp, merge_wait_secs=0, expected_checks=("dco", "e2e")))
+        self.assertEqual(rc, 1)
+        self.assertFalse(self._merged(calls))
+        self.assertIn("e2e", err)
+        self.assertIn(["gh", "pr", "ready", self.URL, "--undo"], calls)
+
+    # (2) names compared ------------------------------------------------------------
+
+    def test_confirm_read_over_a_different_set_is_not_a_confirmation(self) -> None:
+        # 29 s of budget: room for one confirm (15 s) but not a second, so a changed set at
+        # the confirm leaves the green unconfirmed.
+        verdict, _, n, _ = self._wait([_green("dco"), _green("dco", "e2e")], 29)
+        self.assertEqual((verdict, n), ("pending", 2))
+        # With budget left, the changed set is confirmed by a later read listing the same.
+        verdict, _, n, slept = self._wait(
+            [_green("dco"), _green("dco", "e2e"), _green("dco", "e2e")])
+        self.assertEqual((verdict, n, slept), ("green", 3, [15, 15]))
+        rc, calls, _ = self._merge([_green("dco"), _green("dco", "e2e"), _green("dco", "e2e")],
+                                   _cfg(self.tmp))
+        self.assertEqual(rc, 0)
+        self.assertEqual(len([c for c in calls if c[:3] == ["gh", "pr", "checks"]]), 3)
+
+    def test_names_are_compared_as_a_multiset(self) -> None:
+        # The same job name in two workflows (or a re-run listed twice) is a different rollup.
+        verdict, _, n, _ = self._wait([_green("build"), _green("build", "build")], 29)
+        self.assertEqual((verdict, n), ("pending", 2))
+        verdict, _, n, _ = self._wait(
+            [_green("build"), _green("build", "build"), _green("build", "build")])
+        self.assertEqual((verdict, n), ("green", 3))
+
+    # (3) unchanged with nothing declared ---------------------------------------------
+
+    def test_same_set_with_nothing_declared_still_confirms(self) -> None:
+        verdict, detail, n, slept = self._wait([_green("dco")])
+        self.assertEqual((verdict, detail, n, slept), ("green", "1 check", 2, [15]))
+        rc, calls, _ = self._merge([_green("dco")], _cfg(self.tmp))
+        self.assertEqual(rc, 0)
+        self.assertTrue(self._merged(calls))
+
+    # (4) the setting -----------------------------------------------------------------
+
+    def test_expected_checks_comes_from_the_driver_table(self) -> None:
+        root = self.tmp / "instance"
+        root.mkdir()
+        toml = root / "pdca.toml"
+        base = '[paths]\nbundle_root = "results"\n'
+
+        toml.write_text(base, encoding="utf-8")                    # unset ⇒ empty
+        cfg = Config.load(root)
+        self.assertEqual((cfg.expected_checks, cfg.expected_checks_error), ((), ""))
+
+        toml.write_text(base + '\n[driver]\nexpected_checks = ["dco", "e2e"]\n',
+                        encoding="utf-8")
+        self.assertEqual(Config.load(root).expected_checks, ("dco", "e2e"))
+
+        toml.write_text(base + '\n[driver]\nexpected_checks = "e2e"\n', encoding="utf-8")
+        cfg = Config.load(root)                                    # bare string ⇒ one item
+        self.assertEqual((cfg.expected_checks, cfg.expected_checks_error), (("e2e",), ""))
+
+        for bad in ("5", '["e2e", 3]', '{ name = "e2e" }', '[""]', "true"):
+            with self.subTest(value=bad):
+                toml.write_text(base + f"\n[driver]\nexpected_checks = {bad}\n",
+                                encoding="utf-8")
+                with redirect_stderr(io.StringIO()) as err:
+                    cfg = Config.load(root)
+                self.assertIn("expected_checks", err.getvalue())   # warns on stderr
+                self.assertIn("expected_checks", cfg.expected_checks_error)
+
+    def test_malformed_expected_checks_fails_closed_in_merge_mode(self) -> None:
+        # Not the empty default: a green rollup that would merge without the setting is
+        # refused, naming the bad setting.
+        root = self.tmp / "instance2"
+        root.mkdir()
+        (root / "pdca.toml").write_text(
+            '[paths]\nbundle_root = "results"\n\n[driver]\nexpected_checks = 5\n',
+            encoding="utf-8")
+        with redirect_stderr(io.StringIO()):
+            loaded = Config.load(root)
+        cfg = _cfg(self.tmp, expected_checks=loaded.expected_checks,
+                   expected_checks_error=loaded.expected_checks_error)
+        rc, calls, err = self._merge([_green("dco", "e2e")], cfg)
+        self.assertEqual(rc, 1)
+        self.assertFalse(self._merged(calls))
+        self.assertIn("expected_checks", err)
 
 
 if __name__ == "__main__":

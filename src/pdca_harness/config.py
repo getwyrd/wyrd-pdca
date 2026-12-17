@@ -286,6 +286,25 @@ class Config:
     # actually does instead. Also grants codex api.github.com, so the reviewer's prior-art check
     # (#277) can be settled mechanically too. Empty/False (the default) ⇒ today's behaviour.
     leaf_network_access: bool = False
+    # WHY this instance accepts a reviewer sandbox weaker than the harness's own
+    # ([leaves.sandbox] posture_reason, issue #917). `pdca doctor` gives every command-mode
+    # Check reviewer, advisory and plan advisory a posture row; one the harness does not confine,
+    # or one the two grants above widen, is a REQUIRED failure there until this records why —
+    # then a WARN quoting it, which `--strict` still escalates. One reason for the whole
+    # instance; a leaf the harness will not spawn, or a claude plan advisory under a flow
+    # variable that refuses a Check leaf, stays required whatever it says. Stripped; "" (the
+    # default) ⇒ no reason recorded.
+    leaf_posture_reason: str = ""
+    # The claude Do builder's own sandbox ([leaves.builder] sandbox, issue #1054). A claude
+    # builder runs in its output directory under a seeded, fail-closed Claude Code sandbox
+    # (`leaves._seed_claude_builder`), and Do refuses to launch it on a host whose sandbox
+    # cannot start (#950's probe). `false` is the opt-out for such a host: no `sandbox` block is
+    # seeded, while the output-directory cwd, the flag-level delivery, the Edit denies and the
+    # instance's merged rules stay, and every Do prints that the builder ran unconfined. Applies
+    # to every builder backend (a variant, an escalation rung). STRICT, failing toward ON: only
+    # the boolean `false` turns it off; anything else (a quoted "false" too) keeps it on, with a
+    # note.
+    builder_sandbox: bool = True
     # Builder escalation ladder (issue #135): an OPEN list of stronger Do backends keyed
     # on the attempt number ([[leaves.builder_escalation]] in pdca.toml). Each:
     # {min_iteration, family, mode, argv}. On iterate, do_build picks the entry with the
@@ -420,8 +439,10 @@ class Config:
     # ordered sequence of dependency waves; `wave_mode` selects how each wave's accepted
     # work reaches the next: "stack" (default) folds it onto a run-scoped integration
     # branch the next wave builds on — push-only, fork-safe, STOP discipline intact;
-    # "merge" (own-repo / CD) instead `gh pr merge`s each wave before the next.
-    # [driver].wave_mode in pdca.toml.
+    # "merge" (own-repo / CD) instead `gh pr merge`s each wave before the next; "none"
+    # (#927) carries nothing: each bundle is built on and opens its draft PR against its own
+    # target base, no line is pushed, and a dependent is built only once its prerequisite's
+    # PR has merged into its base (#844, flow.py). [driver].wave_mode in pdca.toml.
     wave_mode: str = "stack"
     # The `gh pr merge` strategy for wave_mode="merge" (issue #wave-model): merge | squash |
     # rebase. Default "merge" (a merge commit — auditable, bisectable). [driver].merge_method.
@@ -446,10 +467,21 @@ class Config:
     # performs no wait at all — a single read, the original immediate-refusal behaviour.
     # [driver].merge_wait_secs.
     merge_wait_secs: int = 300
+    # Checks a complete rollup must contain (issue #621). The confirm read above only proves
+    # the same checks stayed green; it cannot know about a slow job that has not registered
+    # yet. Every name here must be reported and pass (or be skipped/neutral) before the
+    # merge-mode rollup gate reads green; a missing one reads as pending. Empty (default)
+    # declares nothing. [driver].expected_checks: a list of check names, or one bare name.
+    expected_checks: tuple[str, ...] = ()
+    # Why ``[driver].expected_checks`` was malformed, or "" when it parsed. Set ⇒ merge mode
+    # refuses every PR naming the bad setting (fail-closed: falling back to the empty list
+    # would be the weakest reading and merge what the operator configured against).
+    expected_checks_error: str = ""
     # Optional integration re-gate (#wave-model): after each wave folds onto the
     # integration branch, run the repo-scoped gates over that tip before the next wave
     # builds on it, so a combination that is red though each fix was green alone STOPs the
-    # run. Off by default (needs the project's repo-scoped gates). [driver].regate_between_waves.
+    # run, as does a re-gate that reaches no verdict (#1060). Off by default (needs the
+    # project's repo-scoped gates). [driver].regate_between_waves.
     regate_between_waves: bool = False
     # Footprint sweep (issue #297): what the flow does with the harness's sibling
     # worktrees once a run's waves complete (the publish/freeze boundary). "clean"
@@ -776,6 +808,24 @@ class Config:
                   f"{_net!r} — treating it as FALSE (the grant stays closed). Write "
                   "`network_access = true`, unquoted.", file=sys.stderr)
         leaf_network_access = _net is True
+        # …and the operator's reason for accepting a weaker leaf sandbox (issue #917). It turns a
+        # REQUIRED `pdca doctor` posture row into a WARN, so it fails CLOSED like the grant above:
+        # only a string with text in it counts (stripped). A non-string, empty or whitespace-only
+        # value is reported and treated as ABSENT, so those rows stay required.
+        _reason = leaves.get("sandbox", {}).get("posture_reason")
+        leaf_posture_reason = _reason.strip() if isinstance(_reason, str) else ""
+        if _reason is not None and not leaf_posture_reason:
+            print(f"config: [leaves.sandbox] posture_reason must be a non-empty string, got "
+                  f"{_reason!r} — treating it as ABSENT (no reason recorded, so `doctor` keeps "
+                  "every weaker reviewer sandbox posture row required).", file=sys.stderr)
+        # …and the claude builder's sandbox opt-out (issue #1054). The other way up from the
+        # grant above: this key turns a confinement OFF, so only the boolean `false` does that.
+        _bsb = leaves.get("builder", {}).get("sandbox", True)
+        if not isinstance(_bsb, bool):
+            print(f"config: [leaves.builder] sandbox must be a boolean, got {_bsb!r} — "
+                  "treating it as TRUE (the builder sandbox stays on). Write "
+                  "`sandbox = false`, unquoted.", file=sys.stderr)
+        builder_sandbox = _bsb is not False
 
         # Builder escalation ladder (issue #135) — stronger Do backends keyed on attempt
         # number. PDCA_LEAVES_MODE forces their mode too (CI / offline determinism); ""
@@ -851,7 +901,15 @@ class Config:
         worktree = bool(driver_cfg.get("worktree", True))  # issue #94; on by default
         overflow = max(0, int(driver_cfg.get("overflow", 0)))  # issue #226; 0 ⇒ heal in place
         lane_preflight = driver_cfg.get("lane_preflight", "")  # issue #213
-        wave_mode = driver_cfg.get("wave_mode", "stack")  # #wave-model: stack | merge
+        # #wave-model: stack | merge | none (#927). An unknown value is refused, never replaced
+        # (issue #842): the ValueError stops the run before any work, and the CLI prints it as
+        # one line and exits 2. The match is exact on purpose: every check compares with `==`,
+        # so folding case or whitespace would start merging PRs for an instance that does not
+        # merge today. The type comes first so that every TOML value is refused the same way.
+        wave_mode = driver_cfg.get("wave_mode", "stack")
+        if not isinstance(wave_mode, str) or wave_mode not in ("stack", "merge", "none"):
+            raise ValueError(
+                f"[driver].wave_mode {wave_mode!r} is not one of stack | merge | none")
         merge_method = driver_cfg.get("merge_method", "merge")  # merge | squash | rebase
         # Check-rollup policy for merge mode (issue #413). An unknown value falls back to
         # "all" with a note — the fail-safe direction is the STRICTER reading (verify the
@@ -886,6 +944,13 @@ class Config:
             print(f"config: [driver].merge_wait_secs {merge_wait_secs} exceeds the "
                   f"{_MERGE_WAIT_CAP_SECS}s cap — using the cap.", file=sys.stderr)
             merge_wait_secs = _MERGE_WAIT_CAP_SECS
+        # Checks a complete rollup must contain (issue #621). A bad value warns and fails
+        # CLOSED like merge_requires above — never to the empty default, the weakest reading.
+        expected_checks, expected_checks_error = _expected_checks(
+            driver_cfg.get("expected_checks", []))
+        if expected_checks_error:
+            print(f"config: {expected_checks_error} — merge mode will refuse every PR until "
+                  "it is fixed", file=sys.stderr)
         regate_between_waves = bool(driver_cfg.get("regate_between_waves", False))
         act_cadence = max(1, int(driver_cfg.get("act_cadence", 5)))  # issue #109
         # Scratch root for throwaway heavy leaf work (issue #134); env wins for one run.
@@ -978,6 +1043,8 @@ class Config:
             advisory_leaves=advisory_leaves,
             leaf_unsandboxed_commands=leaf_unsandboxed_commands,
             leaf_network_access=leaf_network_access,
+            leaf_posture_reason=leaf_posture_reason,
+            builder_sandbox=builder_sandbox,
             advisory_selection=advisory_selection,
             plan_advisory_leaves=plan_advisory_leaves,
             plan_advisory_selection=plan_advisory_selection,
@@ -1007,6 +1074,8 @@ class Config:
             merge_method=merge_method,
             merge_requires=merge_requires,
             merge_wait_secs=merge_wait_secs,
+            expected_checks=expected_checks,
+            expected_checks_error=expected_checks_error,
             regate_between_waves=regate_between_waves,
             act_cadence=act_cadence,
             scratch_dir=scratch_dir,
@@ -1030,6 +1099,18 @@ class Config:
                 "subject", "chore(records): record {n} result bundle(s)")),
             records_issue=str(records_cfg.get("issue", "") or ""),
         )
+
+
+def _expected_checks(raw: object) -> tuple[tuple[str, ...], str]:
+    """Parse ``[driver].expected_checks`` (issue #621) into ``(names, "")``, or ``((),
+    why)`` when it is malformed. A bare string is one name; a list must hold only non-blank
+    strings. Names are stripped and de-duplicated in order. Anything else — another type, a
+    blank name — is malformed: the caller fails closed on ``why``, never on ``()``."""
+    items = [raw] if isinstance(raw, str) else raw
+    if isinstance(items, list) and all(isinstance(n, str) and n.strip() for n in items):
+        return tuple(dict.fromkeys(n.strip() for n in items)), ""
+    return (), ("[driver].expected_checks must be a check name or a list of non-blank check "
+                f"names, got {raw!r}")
 
 
 def _normalize_host_ci(entries: list) -> list[dict]:

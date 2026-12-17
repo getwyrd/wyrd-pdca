@@ -4,10 +4,15 @@ Most checks are DERIVED from the parsed config, so they track ``pdca.toml``
 edits automatically: every distinct command-leaf ``argv[0]`` must be on PATH
 (with a per-family auth probe where one exists), ``gh`` must be present and
 authenticated for publish/merge, the bundle root must be writable, and the
-tracker ``notes_cmd``'s tool must resolve. When the harness will actually seed a
-**bounded leaf sandbox** — a `[leaves.sandbox]` exemption, on a leaf whose family
-can be confined to it — its dependencies are checked too, because a sandbox that
-cannot start does not fail: it silently does not confine (#289).
+tracker ``notes_cmd``'s tool must resolve. Every command-mode Check reviewer, advisory
+and plan advisory gets a **sandbox posture** row, judged as the run will spawn it
+(#917): one weaker than the harness's own — not confined, or widened by a
+`[leaves.sandbox]` key — is a REQUIRED failure unless its `posture_reason` records
+why. When the harness will actually seed a **leaf sandbox** that must start — every
+Check leaf it confines (#936), a claude plan reviewer, a bounded `[leaves.sandbox]`
+exemption — its dependencies are checked too, because a sandbox that cannot start
+does not confine (#289). On Linux the leaf's
+``bwrap`` is also probed for the nested user namespace the sandbox needs (#950).
 Instance-specific prerequisites
 (a Docker engine image, sibling checkouts, a scraper browser, …) are declared
 as data in ``pdca.toml``::
@@ -36,12 +41,14 @@ idempotent — the doctor never installs or changes anything.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import NamedTuple
 
 from .config import Config, LeafConfig
 
@@ -123,7 +130,19 @@ def check_leaf_budget(cfg: Config, ram: int | None) -> tuple[str, str]:
 
 
 def _have(cmd: str) -> bool:
-    return shutil.which(cmd) is not None
+    """``cmd`` resolves on PATH. A leaf sandbox dependency (:data:`_SANDBOX_DEPS`) is looked up
+    where the leaf looks for it, on :func:`_leaf_path` (#950): a ``bwrap`` row is OK exactly
+    when a claude leaf would find a ``bwrap``, the installer's trusted copy included."""
+    return shutil.which(cmd, path=_leaf_path() if cmd in _SANDBOX_DEPS else None) is not None
+
+
+def _leaf_path() -> str | None:
+    """The ``PATH`` a claude leaf started from here gets: this process's, under the rule
+    ``leaves._invoke`` applies (:func:`leaves.sandbox_path`, #950). None when this process has
+    no ``PATH``: the leaf then has none either, and a lookup uses the default."""
+    from . import leaves  # lazy: doctor stays import-light
+    path = os.environ.get("PATH")
+    return None if path is None else leaves.sandbox_path(path)
 
 
 def _footprint_counts(cfg: Config) -> tuple[int, int, int]:
@@ -232,15 +251,188 @@ _SANDBOX_DEPS = {
 }
 
 
-def _sandbox_expected(cfg: Config) -> bool:
-    """True iff the harness will actually SEED a bounded sandbox into a leaf — so a missing
-    dependency is a false security claim, not merely an absent feature.
+_USERNS_FIX = ("sudo scripts/install-leaf-sandbox.sh (or make sandbox-install) — a bwrap copy "
+               "with an AppArmor userns grant for that one path; or, host-wide, "
+               "sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0")
 
-    That is exactly: a `[leaves.sandbox] unsandboxed_commands` exemption is configured, AND at
-    least one **sandboxed** leaf (reviewer / advisory) runs in command mode on a family that can
-    be confined to the harness's own settings (`settings_scope_argv` — claude). Those are the
-    only runs where `leaves._seed_sandbox_settings` writes `sandbox.enabled` and the harness
-    promises "only the named commands escape".
+
+def _nested_userns_probe() -> tuple[str, str]:
+    """(status, hint) for: can the ``bwrap`` a claude leaf runs create the NESTED user
+    namespace Claude Code's seccomp helper needs (issue #950)? Ubuntu ≥ 24.04's AppArmor
+    `bwrap-userns-restrict` lets /usr/bin/bwrap make one namespace but denies capabilities
+    inside a second, so every sandboxed Bash call dies on `setgroups`.
+
+    The ``bwrap`` probed is the one a claude leaf started from here would run: looked up, as
+    the leaf's own lookup does, on :func:`_leaf_path`, the ``PATH`` ``leaves._invoke`` gives
+    it. A trusted copy is probed even where it is the only ``bwrap`` on that ``PATH``; a copy
+    the leaf would not get (untrusted or stale) is not. Anything that keeps the probe from
+    answering is MISSING: fail closed."""
+    if not _have("unshare"):
+        return MISSING, "could not probe: `unshare` (util-linux) not found on PATH"
+    bwrap = shutil.which("bwrap", path=_leaf_path())
+    if bwrap is None:
+        return MISSING, "could not probe: no `bwrap` on the PATH a claude leaf gets"
+    argv = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+            "--unshare-user", "unshare", "--user", "--map-root-user", "true"]
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError) as e:
+        return MISSING, f"could not probe with {bwrap}: {e}"
+    if proc.returncode == 0:
+        return OK, ""
+    why = (proc.stderr or proc.stdout or "").strip().splitlines()
+    return MISSING, (f"{bwrap} cannot nest a user namespace"
+                     f"{' (' + why[-1] + ')' if why else ''} — the leaf sandbox cannot start. "
+                     f"Fix: {_USERNS_FIX}")
+
+
+class _Reading(NamedTuple):
+    """One command-mode Check leaf as its spawn reads it (:func:`_check_leaf_readings`)."""
+    role: str             # "reviewer" or "advisory:<id>", as its posture row names it
+    confinement: object   # the spawn's `leaves._Confinement`; None when the leaf is refused
+    refused: str = ""     # why the harness will not spawn it (`leaves._LeafNotSpawned`)
+
+
+def _check_leaf_readings(cfg: Config) -> list[_Reading]:
+    """Every command-mode Check leaf — ``[leaves.reviewer]`` and each ``[[leaves.advisory]]`` —
+    read ONCE, the way its spawn reads it (issue #917).
+
+    Each leaf is built as the run builds it: ``run_review`` spawns ``cfg.reviewer``, and
+    ``run_advisory_leaves`` builds each advisory with ``leaves._advisory_leaf``, which keeps the
+    ``agent`` / ``model`` / ``effort`` keys the reading vets (:func:`_command_leaves` drops
+    them). Each is then judged by ``leaves._check_leaf_confinement``, the one reading the
+    spawn's ``_confine_and_seed`` acts on — never re-derived here, or doctor would judge a
+    configuration Check does not use. That function prints operator warnings on stderr, so it
+    runs exactly once per leaf per :func:`run`: the posture rows and :func:`_sandbox_expected`
+    both read this result. A leaf the harness REFUSES (``leaves._LeafNotSpawned``) is kept with
+    its reason, never propagated: doctor reports it and does not crash."""
+    from . import leaves  # lazy: doctor stays import-light
+    built = [("reviewer", cfg.reviewer)]
+    for spec in cfg.advisory_leaves:
+        leaf_id = spec.get("id") or "advisory"
+        built.append((f"advisory:{leaf_id}", leaves._advisory_leaf(spec, "advisory", leaf_id)))
+    readings: list[_Reading] = []
+    for role, leaf in built:
+        if leaf.mode != "command":
+            continue  # a stub spawns nothing, so there is no sandbox to judge
+        try:
+            readings.append(_Reading(role, leaves._check_leaf_confinement(cfg, leaf)))
+        except leaves._LeafNotSpawned as exc:
+            readings.append(_Reading(role, None, str(exc)))
+    return readings
+
+
+def _plan_review_leaves(cfg: Config) -> list[tuple[str, LeafConfig]]:
+    """``(role, leaf)`` for each command-mode ``[[leaves.plan_advisory]]``, built and selected
+    the way ``leaves._run_plan_advisory_leaves`` builds and selects it."""
+    from . import leaves  # lazy: doctor stays import-light
+    out: list[tuple[str, LeafConfig]] = []
+    for spec in getattr(cfg, "plan_advisory_leaves", []):
+        leaf_id = spec.get("id") or "plan-advisory"
+        leaf = leaves._advisory_leaf(spec, "plan_advisory", leaf_id)
+        if leaf.mode == "command":
+            out.append((f"plan-advisory:{leaf_id}", leaf))
+    return out
+
+
+_POSTURE_REASON = "[leaves.sandbox] posture_reason"
+# The read posture of every seed the harness writes (#935): a FIXED list of credential
+# locations, not all of $HOME — so a row never calls it just "read-denying" (#855 sign-off).
+_NAMED_MINIMUM = "named-minimum deny (#935), credential variables unset"
+
+
+def _posture(cfg: Config, gaps: list[str], fix: str, ok: str) -> tuple[str, str, bool]:
+    """``(status, hint, required)`` for one posture row (issue #917). With nothing weaker than
+    the harness's own sandbox (``gaps`` empty) it is OK. Otherwise a REQUIRED MISSING naming
+    what is weaker and both remedies — ``fix``, or a recorded reason — unless
+    ``posture_reason`` records one: then a WARN quoting it, and NOT required, since
+    ``_Report.row`` fails the run on any non-OK required row and the reason could never unblock
+    it. ``--strict`` still escalates that WARN: a recorded reason accepts a weaker sandbox, it
+    does not make the sandbox OK."""
+    if not gaps:
+        return OK, ok, False
+    weaker = "; ".join(gaps)
+    reason = getattr(cfg, "leaf_posture_reason", "")
+    reason = reason.strip() if isinstance(reason, str) else ""   # fail closed: none recorded
+    if reason:
+        return (WARN, f"{weaker} — accepted by {_POSTURE_REASON} "
+                      f"{json.dumps(reason, ensure_ascii=False)}", False)
+    return MISSING, f"{weaker} — {fix}, or record why in {_POSTURE_REASON}", True
+
+
+def _check_leaf_posture(cfg: Config, reading: _Reading) -> tuple[str, str, bool]:
+    """The posture row of one Check reviewer or advisory, from its spawn's reading (#917)."""
+    if reading.confinement is None:
+        # It never runs, so there is no posture to accept: required, whatever the reason says.
+        return (MISSING, f"not spawned: {reading.refused} — the harness will not run it until "
+                         f"that is fixed, and {_POSTURE_REASON} cannot accept a leaf with no "
+                         "sandbox at all", True)
+    c = reading.confinement
+    # The seed's own rule (`leaves._seed_sandbox_settings`): a confined leaf always takes the
+    # exemption, an unconfined one only on a family with a `settings_scope_argv`.
+    exempted = bool(cfg.leaf_unsandboxed_commands) and bool(
+        c.confined or c.profile.settings_scope_argv)
+    # `leaves._sandbox_argv` appends the spawn profile's `network_argv` (codex); the built-in
+    # profiles a confined leaf spawns with have none. The seeded domain grants
+    # (`allowedDomains`, …) are domain-scoped, not a widening.
+    network = bool(cfg.leaf_network_access and c.profile.network_argv)
+    gaps = []
+    if not c.confined:
+        gaps.append("not confined, so no read deny the sandbox enforces ("
+                    + ("its argv is not a shape the harness confines" if c.deny_always
+                       else f"a {c.profile.name} leaf reads none of the seeded policy") + ")")
+    if exempted:
+        gaps.append("`unsandboxed_commands` runs its named commands outside the sandbox, where "
+                    "they can read your credentials")
+    if network:
+        gaps.append("`network_access` opens its socket/network layer for every command")
+    widening = [key for key, on in (("unsandboxed_commands", exempted),
+                                    ("network_access", network)) if on]
+    fix = ("run it as a confined claude leaf (docs 05, the leaf sandbox)" if not c.confined
+           else "drop `" + "` and `".join(widening) + "`")
+    return _posture(cfg, gaps, fix, ok=f"confined ({c.profile.name} profile): {_NAMED_MINIMUM}, "
+                                       "nothing widened")
+
+
+def _plan_leaf_posture(cfg: Config, leaf: LeafConfig) -> tuple[str, str, bool]:
+    """The posture row of one plan advisory (#917). Its runner seeds the minimal plan policy,
+    #935's deny included, exactly when the family has a ``settings_scope_argv``
+    (``leaves._seed_plan_sandbox_settings``); it never takes a ``[leaves.sandbox]`` grant.
+
+    That seed holds only inside the harness's trust boundary, the environment
+    ``leaves._unconfinable_env`` reads: ``CLAUDE_CODE_RESTRICTED`` stops Claude Code loading
+    the seeded project settings, and ``NODE_OPTIONS`` hands node options the harness does not
+    read. A Check leaf is refused there (``leaves._check_leaf_confinement``), but the plan
+    runner spawns its leaf in this process's environment regardless. So that row is never OK:
+    it is MISSING and required whatever ``posture_reason`` says, as the refused Check leaf's
+    is. The fix is to unset the variable, not to accept a seed that does not hold."""
+    from . import leaves  # lazy: doctor stays import-light
+    profile = cfg.profile(leaf)
+    if profile.settings_scope_argv and (outside := leaves._unconfinable_env(os.environ)):
+        return (MISSING, f"plan seed not in force: {outside} — the plan runner spawns it "
+                         f"regardless, and {_POSTURE_REASON} cannot accept that", True)
+    gaps = [] if profile.settings_scope_argv else [
+        f"not confined, so no read deny the sandbox enforces (a {profile.name} plan reviewer "
+        "gets no plan seed)"]
+    return _posture(cfg, gaps, "run it as a claude plan reviewer",
+                    ok=f"plan seed ({profile.name} profile): {_NAMED_MINIMUM}, "
+                       "no [leaves.sandbox] grant")
+
+
+def _sandbox_expected(cfg: Config, readings: list[_Reading]) -> bool:
+    """True iff the harness will actually SEED a sandbox that a leaf it spawns must START — so a
+    missing dependency is a false security claim, not merely an absent feature.
+
+    A Check reviewer or advisory is judged by ``readings``, its spawn's own reading
+    (:func:`_check_leaf_readings`, taken once per :func:`run` and shared with the posture
+    rows). Since #936 every CONFINED one is seeded `enabled` + `failIfUnavailable`
+    unconditionally (`leaves._seed_sandbox_settings`), exemption or not, so it refuses to start
+    without these dependencies — this used to wait for an exemption, and said nothing for a
+    reviewer that could not start (#917). An UNCONFINED one is seeded them only for a
+    `[leaves.sandbox] unsandboxed_commands` exemption on a family with a `settings_scope_argv`,
+    the rule before #936; codex and gemini have none, so they never count. A leaf the harness
+    REFUSES (`leaves._LeafNotSpawned`) is never spawned and has no sandbox to start: it does
+    not count, and its own required posture row fails the run instead.
 
     Two earlier signals were WRONG, and both are gone (PR #290 review):
 
@@ -260,16 +452,34 @@ def _sandbox_expected(cfg: Config) -> bool:
     grants) for every confinable family, with no `[leaves.sandbox]` exemption involved —
     so a claude-family plan reviewer needs the dependencies even when no exemption is
     configured (the seeded `failIfUnavailable` makes the leaf REFUSE without them).
+
+    So does a claude Do BUILDER (#1054, :func:`_builder_sandbox_expected`): the driver seeds it
+    the same fail-closed sandbox, unless ``[leaves.builder] sandbox = false``.
     """
     leaves_map = _command_leaves(cfg)
     if any(cfg.profile(leaf).settings_scope_argv
            for role, leaf in leaves_map.items() if role.startswith("plan-advisory:")):
         return True
-    if not getattr(cfg, "leaf_unsandboxed_commands", None):
+    if _builder_sandbox_expected(cfg, leaves_map):
+        return True
+    exempt = bool(getattr(cfg, "leaf_unsandboxed_commands", None))
+    return any(c.confinement is not None
+               and (c.confinement.confined
+                    or (exempt and bool(c.confinement.profile.settings_scope_argv)))
+               for c in readings)
+
+
+def _builder_sandbox_expected(cfg: Config, leaves_map: dict[str, LeafConfig]) -> bool:
+    """Whether a Do builder a real run may spawn — ``[leaves.builder]``, a routed variant or an
+    escalation rung (``leaves_map``, :func:`_command_leaves`) — is a claude one the driver runs
+    under its seeded, fail-closed sandbox (#1054): Do then refuses to start it without the
+    sandbox's dependencies. Not with ``[leaves.builder] sandbox = false``. Read as Do reads
+    it (``leaves._builder_sandboxed``): a :class:`Config` field, its default set where a
+    Config is made, so no second default here could tell doctor otherwise than Do."""
+    if not cfg.builder_sandbox:
         return False
-    return any(cfg.profile(leaf).settings_scope_argv
-               for role, leaf in leaves_map.items()
-               if role == "reviewer" or role.startswith("advisory:"))
+    return any(cfg.profile(leaf).name == "claude" for role, leaf in leaves_map.items()
+               if role == "builder" or role.startswith(("variant:", "escalation:")))
 
 
 def _auth_probe(family: str) -> tuple[str, str] | None:
@@ -470,6 +680,302 @@ def failing_dependencies(brief_path, cfg) -> list[str]:
     return failed
 
 
+# The secret guard (.secret-guard/activate.sh, .pre-commit-config.yaml). The harness commits
+# into the instance repo (records, reverts) and into each target checkout (publish), as the
+# user running the driver, so the guard only protects those commits where that user activated
+# it. Doctor does not re-implement the guard's rules: it runs the default branch's reviewed
+# activation script in a throwaway shared copy of the clone and compares every artifact it
+# writes, byte for byte, with the clone's own, so drift, a stale version or a modified hook,
+# runner or policy all show up as a difference. The one exception is activation's worktree
+# core.hooksPath rule (_worktree_divergence): that copy has no worktrees, so doctor applies it.
+GUARD_SCRIPT = ".secret-guard/activate.sh"
+GUARD_ACTIVATE = ('s=$(PATH=/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin git show '
+                  'refs/remotes/origin/HEAD:.secret-guard/activate.sh) && /bin/sh -c "$s" activate')
+_GUARD_REQ = 'exec "$(git rev-parse --path-format=absolute --git-common-dir)/secret-guard-run" "$@"'
+# What activation writes into the git directory (the hook only without core.hooksPath).
+_GUARD_ARTIFACTS = ("secret-guard-run", "secret-guard.yaml", "secret-guard-gitleaks.toml",
+                    "secret-guard-pre-commit")
+_GIT_CLEAN_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+                  "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES")
+
+
+def _git_raw(repo: Path, *args: str, env: dict | None = None) -> str | None:
+    """``git -C repo args`` stdout, unstripped, or None when git fails."""
+    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, env=env)
+    return r.stdout if r.returncode == 0 else None
+
+
+def _git_bytes(repo: Path, *args: str) -> bytes | None:
+    """``git -C repo args`` stdout as the bytes Git wrote, or None when git fails. Unlike
+    ``_git_raw``, nothing is decoded or newline-translated, so a value compares literally."""
+    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True)
+    return r.stdout if r.returncode == 0 else None
+
+
+def _printable_path(path: Path) -> str:
+    """``path`` for a hint, escaped where a terminal would not show it as written: a byte that
+    is not UTF-8 as ``\\xNN``, a control or format character by the rule of handoff's
+    ``_printable`` (``\\r``, ``\\x1b``, ``\\u202e``). Printing the row then cannot fail on a
+    name, and a name cannot hide or forge a line of the report."""
+    text = os.fsencode(path).decode("utf-8", "backslashreplace")
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii")
+                   for c in text)
+
+
+def _read_bytes(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _in_work_tree(path: Path) -> bool:
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_CLEAN_ENV}
+    target = path if path.is_dir() else path.parent
+    return (_git_raw(target, "rev-parse", "--is-inside-work-tree", env=env) or "").strip() == "true"
+
+
+def _crosses_work_tree(path: Path) -> bool:
+    """True when ``path`` passes through a work tree a branch controls. Symlinks are followed
+    one hop at a time, as activation's ``chain_unsafe`` does: the place each link sits, every
+    directory crossed (also on the way to ``..``) and the final target are checked, so a chain
+    such as ``outside -> checkout/link -> outside`` is caught. Unfollowable: treated as inside."""
+    p = path if path.is_absolute() else Path.cwd() / path
+    for _ in range(40):
+        prefix, link, rest = Path(p.anchor), None, ()
+        parts = p.parts[1:]
+        for i, part in enumerate(parts):
+            prefix = prefix / part
+            if prefix.is_symlink():
+                if _in_work_tree(prefix.parent):
+                    return True
+                link, rest = prefix, parts[i + 1:]
+                break
+            if part != ".." and prefix.is_dir() and _in_work_tree(prefix):
+                return True
+        if link is None:
+            return _in_work_tree(p.resolve())
+        try:
+            target = Path(os.readlink(link))
+        except OSError:
+            return True
+        p = (target if target.is_absolute() else link.parent / target).joinpath(*rest)
+    return True
+
+
+def _repo_worktrees(repo: Path) -> list[Path]:
+    """The physical paths of ``repo``'s worktrees (bare entries excluded)."""
+    listing = _git_raw(repo, "worktree", "list", "--porcelain") or ""
+    roots = []
+    for block in listing.split("\n\n"):
+        lines = block.splitlines()
+        path = next((ln[9:] for ln in lines if ln.startswith("worktree ")), None)
+        if path and "bare" not in lines:
+            roots.append(Path(path).resolve())
+    return roots
+
+
+def _in_repo_worktrees(path: Path, roots: list[Path], git_dir: Path) -> bool:
+    """``path`` (as written, each prefix, or resolved) lies in one of ``roots`` outside the
+    git directory: a checkout of this repository a branch can rewrite."""
+    def inside(p: Path) -> bool:
+        try:
+            real = p.resolve()
+        except OSError:
+            return True
+        if real == git_dir or git_dir in real.parents:
+            return False
+        return any(real == root or root in real.parents for root in roots)
+    prefix = Path(path.anchor)
+    for part in path.parts[1:]:
+        prefix = prefix / part
+        if prefix.is_symlink() and inside(prefix.parent):
+            return True
+    return inside(path)
+
+
+def _hooks_path_at(repo: Path, *git_dir: str) -> bytes | None:
+    """The effective core.hooksPath at ``repo`` (or through the ``--git-dir=<dir>`` given), read
+    as activation's ``get_hooks_path`` reads it: None when ``config --get`` fails (unset), else
+    the bytes ``config --path`` prints minus exactly one trailing newline (b"" if that fails)."""
+    if _git_bytes(repo, *git_dir, "config", "--get", "core.hooksPath") is None:
+        return None
+    value = _git_bytes(repo, *git_dir, "config", "--path", "core.hooksPath") or b""
+    return value.removesuffix(b"\n")
+
+
+def _worktree_divergence(repo: Path, common: Path) -> list[Path]:
+    """The git directories whose worktree resolves core.hooksPath differently from ``repo``, so
+    Git there would not run the guard: activation's worktree rule. As activation does, each is
+    read through its own git directory, so a per-worktree setting, an includeIf "gitdir:" or
+    "onbranch:" and a moved or missing checkout all count. The directories are the ones
+    activation reads: the common directory ``common`` (not when the main worktree is bare) and
+    every ``worktrees/<name>`` entry with a ``gitdir`` file, dot-prefixed names included. Equal
+    means written equally, byte for byte. Empty when the value here is set but empty or
+    unreadable: activation stops before this rule then, and the row's empty-path check reports
+    it."""
+    ref = _hooks_path_at(repo)
+    if ref == b"":
+        return []
+    # The main worktree's record, as activation's awk reads it: up to the first empty line.
+    listing = _git_bytes(repo, "worktree", "list", "--porcelain", "-z") or b""
+    main = listing.replace(b"\0", b"\n").split(b"\n\n", 1)[0].split(b"\n")
+    try:
+        entries = sorted((common / "worktrees").iterdir())
+    except OSError:
+        entries = []
+    dirs = [] if b"bare" in main else [common]
+    dirs += [a for a in entries if os.path.isfile(a / "gitdir")]
+    # ref is never b"" here, so this is activation's test: both unset (None), or both set to
+    # the same non-empty value.
+    return [a for a in dirs if _hooks_path_at(repo, f"--git-dir={a}") != ref]
+
+
+def _remote_head_current(repo: Path, rev: str) -> bool | None:
+    """Whether ``rev`` (the cached refs/remotes/origin/HEAD) is still the remote's HEAD:
+    True/False, or None when the remote cannot be asked (offline, no access)."""
+    try:
+        r = subprocess.run(["git", "-C", str(repo), "ls-remote", "origin", "HEAD"],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0 or not r.stdout.strip():
+        return None
+    return r.stdout.split()[0] == rev
+
+
+def _dry_activation(repo: Path, rev: str, script: str) -> tuple[Path, Path] | str:
+    """Run the reviewed ``script`` in a throwaway shared copy of ``repo`` at ``rev`` (default
+    hooks, no global or system git config). Returns ``(tmpdir, git_dir)`` holding the
+    expected artifacts, or the failure text."""
+    try:
+        tmp = Path(tempfile.mkdtemp(prefix="pdca-guard-"))
+    except OSError as exc:
+        return f"no temporary directory ({exc})"
+    copy = tmp / "copy"
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_CLEAN_ENV}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", SECRET_GUARD_REF="HEAD")
+    steps = (["git", "clone", "-q", "--shared", "--no-checkout", str(repo), str(copy)],
+             ["git", "-C", str(copy), "update-ref", "--no-deref", "HEAD", rev])
+    try:
+        for argv in steps:
+            r = subprocess.run(argv, capture_output=True, text=True, env=env)
+            if r.returncode != 0:
+                shutil.rmtree(tmp, ignore_errors=True)
+                return (r.stderr or "git failed").strip()
+        r = subprocess.run(["/bin/sh", "-c", script, "activate"], cwd=copy,
+                           capture_output=True, text=True, env=env)
+    except OSError as exc:
+        shutil.rmtree(tmp, ignore_errors=True)
+        return str(exc)
+    if r.returncode != 0:
+        shutil.rmtree(tmp, ignore_errors=True)
+        return (r.stderr or r.stdout or "activation failed").strip().splitlines()[-1]
+    return tmp, copy / ".git"
+
+
+def secret_guard_status(repo: Path) -> tuple[str, str] | None:
+    """``(status, hint)`` for the secret guard in the clone at ``repo``; None when ``repo`` is
+    not a git checkout or ships no guard (nothing to activate)."""
+    common = _git_bytes(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if common is None:
+        return None
+    rev = (_git_raw(repo, "rev-parse", "--verify", "--quiet",
+                    "refs/remotes/origin/HEAD^{commit}") or "").strip()
+    if not rev:
+        if _git_raw(repo, "cat-file", "-e", f"HEAD:{GUARD_SCRIPT}") is not None:
+            return WARN, ("cannot read the default branch (refs/remotes/origin/HEAD); run there: "
+                          "git remote set-head origin -a, then re-run doctor")
+        return None
+    script = _git_raw(repo, "show", f"{rev}:{GUARD_SCRIPT}")
+    if script is None:
+        # No guard as last fetched; a remote that moved since may have added one.
+        if _remote_head_current(repo, rev) is False:
+            return WARN, ("the remote default branch moved since the last fetch and may ship the "
+                          "guard; run there: git fetch origin, then re-run doctor")
+        return None
+    # The git directory exactly as Git printed it, only its newline dropped: trimmed or decoded
+    # as text, a name ending in a space or a CR would be another directory, or none.
+    d = Path(os.fsdecode(common.removesuffix(b"\n")))
+    again = f"run there: {GUARD_ACTIVATE}"
+    diverging = _worktree_divergence(repo, d)
+    if diverging:
+        return WARN, ("the worktrees with these git directories resolve core.hooksPath "
+                      f"differently from here ({', '.join(map(_printable_path, diverging))}), "
+                      "so Git there would not run the guard; write core.hooksPath identically in "
+                      "every worktree (same absolute path, no trailing slash difference), or "
+                      f"unset it everywhere, then {again}")
+
+    # Where Git looks for the hook, and nothing a branch could replace on the way.
+    hooks_set = _git_raw(repo, "config", "--get", "core.hooksPath") is not None
+    hooks_path = (_git_raw(repo, "config", "--path", "core.hooksPath") or "").strip()
+    if hooks_set:
+        if not hooks_path:
+            return WARN, ("core.hooksPath is set but empty, so Git runs no hooks; unset it "
+                          f"(git config --unset core.hooksPath), then {again}")
+        hp = Path(hooks_path)
+        if not hp.is_absolute() or _crosses_work_tree(hp) or \
+                _crosses_work_tree(hp / "pre-commit"):
+            return WARN, (f"core.hooksPath ({hooks_path}) is relative or passes through a work "
+                          f"tree, where a branch could replace the hook; {again}")
+        hook_file = hp / "pre-commit"
+        hook = (_read_bytes(hook_file) or b"").decode(errors="replace")
+        wired = _GUARD_REQ in hook.splitlines()
+    else:
+        hook_file = d / "hooks" / "pre-commit"
+        wired = hook_file.is_file()
+    # .git/hooks matters only while Git uses it (no core.hooksPath).
+    watched = (*_GUARD_ARTIFACTS, *(() if hooks_set else ("hooks", "hooks/pre-commit")))
+    links = [n for n in watched if (d / n).is_symlink()]
+    if links:
+        return WARN, f"{', '.join(links)} in {d} is a symlink; {again}"
+    if not (wired and os.access(hook_file, os.X_OK) and os.access(d / "secret-guard-run", os.X_OK)):
+        return WARN, f"not active in this clone; {again}"
+
+    # What the default branch's script writes, compared with what the clone has.
+    on_path = shutil.which("pre-commit")
+    if on_path is None:
+        return WARN, ("cannot verify: pre-commit is not on PATH "
+                      f"(pipx install pre-commit==4.7.0), then {again}")
+    roots, git_dir = _repo_worktrees(repo), d.resolve()
+    recorded = (_read_bytes(d / "secret-guard-pre-commit") or b"").decode(errors="replace").strip()
+    for which, exe in (("on PATH", on_path), ("recorded", recorded)):
+        if exe and _in_repo_worktrees(Path(exe), roots, git_dir):
+            return WARN, (f"the pre-commit {which} ({exe}) is in a checkout of this repository, "
+                          f"where a branch can replace it; put the pipx one first on PATH, then {again}")
+    legacy = d / "hooks" / "pre-commit.legacy"
+    if not hooks_set and (legacy.exists() or legacy.is_symlink()):
+        approved = (_read_bytes(d / "secret-guard-legacy.approved") or b"").decode().strip()
+        current = (_git_raw(repo, "hash-object", "--", str(legacy)) or "").strip()
+        if legacy.is_symlink() or not current or approved != current:
+            return WARN, ("hooks/pre-commit.legacy is not approved as it is now, so every commit "
+                          f"stops before the guard; review it, then run there: {GUARD_ACTIVATE} "
+                          "--approve-legacy (or delete it)")
+        if not os.access(legacy, os.X_OK):
+            return WARN, ("hooks/pre-commit.legacy is approved but not executable, so every commit "
+                          "fails before the guard; chmod +x it (or delete it), then re-run doctor")
+    dry = _dry_activation(repo, rev, script)
+    if isinstance(dry, str):
+        return WARN, f"cannot verify (a dry activation failed: {dry}); {again}"
+    tmp, expected = dry
+    try:
+        names = [*_GUARD_ARTIFACTS] + ([] if hooks_set else ["hooks/pre-commit"])
+        differ = [n for n in names if _read_bytes(d / n) != _read_bytes(expected / n)]
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    if differ:
+        return WARN, (f"stale or modified ({', '.join(differ)} differ from what the default "
+                      f"branch's script writes); {again}")
+    current = _remote_head_current(repo, rev)
+    if current is None:
+        return WARN, ("matches the last fetched default branch, but the remote could not be "
+                      "asked (git ls-remote origin HEAD) to confirm it is still current")
+    if not current:
+        return WARN, ("the remote default branch moved since the last fetch; run there: "
+                      f"git fetch origin, then re-run doctor (and {GUARD_ACTIVATE} if it warns)")
+    return OK, ""
+
+
 def run(cfg: Config, *, strict: bool = False) -> int:
     r = _Report()
 
@@ -505,6 +1011,19 @@ def run(cfg: Config, *, strict: bool = False) -> int:
         r.row(OK, f"bundle root writable ({cfg.bundle_root.name}/)")
     except OSError as exc:
         r.row(MISSING, "bundle root writable", str(exc), required=True)
+
+    if _have("git"):
+        from . import sweep  # lazy: doctor stays import-light
+        seen: set[Path] = set()
+        for repo in [cfg.root, *sweep.target_checkouts(cfg)]:
+            repo = repo.resolve()
+            if repo in seen or not repo.is_dir():
+                continue
+            seen.add(repo)
+            status = secret_guard_status(repo)
+            if status is not None:
+                label = "secret guard" if repo == cfg.root.resolve() else f"secret guard ({repo.name})"
+                r.row(status[0], label, status[1])
 
     print()
     print("== model leaves (from pdca.toml) ==")
@@ -543,7 +1062,20 @@ def run(cfg: Config, *, strict: bool = False) -> int:
         r.row(OK if found else WARN, f"notes_cmd tool ({tool})",
               "" if found else "the Plan beat's tracker fetch will fail without it")
 
-    if _sandbox_expected(cfg):
+    # Each Check leaf read ONCE, as its spawn reads it: the reading prints operator warnings,
+    # and both the posture rows and the dependency rows below need it (#917).
+    readings = _check_leaf_readings(cfg)
+    postures = [(c.role, *_check_leaf_posture(cfg, c)) for c in readings]
+    postures += [(role, *_plan_leaf_posture(cfg, leaf)) for role, leaf in _plan_review_leaves(cfg)]
+    if postures:
+        print()
+        print("== reviewer sandbox posture ==")
+        # A leaf sandbox weaker than the harness's own is visible BEFORE a run: REQUIRED unless
+        # `posture_reason` records why, then a WARN that `--strict` still escalates (#917).
+        for role, status, hint, required in postures:
+            r.row(status, f"reviewer sandbox posture ({role})", hint, required=required)
+
+    if _sandbox_expected(cfg, readings):
         print()
         print("== leaf sandbox ==")
         # The sandbox does not fail closed on its own: with `sandbox.enabled` true but a
@@ -551,12 +1083,28 @@ def run(cfg: Config, *, strict: bool = False) -> int:
         # unconfined. A leaf would then run *everything* outside a sandbox that pdca.toml and
         # docs 05 both say bounds it to the named commands. So these are REQUIRED — the
         # consequence of a miss is not a degraded feature, it is a false security claim (#289).
-        for tool, (why, package) in _SANDBOX_DEPS.items():
+        # Every seed now carries `failIfUnavailable`, so a miss makes the leaf refuse to start
+        # instead: still REQUIRED, as a reviewer that cannot start reviews nothing.
+        # Not on macOS (#1053): Claude Code's macOS sandbox uses neither bwrap nor socat, so
+        # the rows there are two false REQUIRED failures. Every other platform keeps them, native
+        # Windows included: no sandbox starts there at all, and dropping the rows would let
+        # doctor pass while every claude leaf refuses to start.
+        deps = {} if sys.platform == "darwin" else _SANDBOX_DEPS
+        for tool, (why, package) in deps.items():
             r.row(OK if _have(tool) else MISSING, f"{tool} ({why})",
                   "" if _have(tool) else
-                  f"sudo apt install {package} — without it the leaf sandbox silently does NOT "
-                  "engage and the bounded exemption does not hold",
+                  f"sudo apt install {package} — without it the leaf sandbox cannot start, so "
+                  "the leaf refuses to run",
                   required=True)
+        # Present is not enough on an AppArmor host that restricts user namespaces: the
+        # sandbox then cannot START (#950). Linux only (bwrap is Linux's); no bwrap ⇒ the
+        # row above already says so, and there is nothing to probe. `_have` looks those rows'
+        # tools up on the PATH a claude leaf gets (`_leaf_path`), so the `bwrap` row is OK
+        # exactly when the leaf has a `bwrap`, the installer's copy included, and the probe
+        # runs the one the leaf would run.
+        if sys.platform.startswith("linux") and _have("bwrap"):
+            status, hint = _nested_userns_probe()
+            r.row(status, "nested user namespaces (bwrap)", hint, required=True)
 
     print()
     print("== workspace ==")
