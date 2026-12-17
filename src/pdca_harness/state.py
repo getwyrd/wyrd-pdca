@@ -258,6 +258,8 @@ EVIDENCE_OWNERS: dict[str, str] = {
     "build.memory.jsonl": OWNER_DRIVER,
     "auto-iterate.json": OWNER_DRIVER,
     "loop-telemetry.json": OWNER_DRIVER,
+    # Token use per leaf attempt (eduralph/pdca-harness#1207).
+    "usage.jsonl": OWNER_DRIVER,
     "deferred-findings.json": OWNER_DRIVER,
     "sizing.json": OWNER_DRIVER,
     "stack-base": OWNER_DRIVER,

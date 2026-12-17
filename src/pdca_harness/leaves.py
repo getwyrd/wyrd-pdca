@@ -71,6 +71,7 @@ from . import progress
 from . import prompts
 from . import sources
 from . import state
+from . import usage as usage_mod
 from . import worktree
 from .config import Config, LeafConfig, memory_max_value
 
@@ -850,6 +851,7 @@ def _invoke(
     profile: families.FamilyProfile | None = None,
     drop_env: collections.abc.Iterable[str] = (),
     on_spawn: collections.abc.Callable[[], None] | None = None,
+    usage_log: usage_mod.Log | None = None,
 ) -> None:
     """Run the leaf's configured command in ``workdir``, feeding it ``prompt``.
 
@@ -984,12 +986,23 @@ def _invoke(
     # session's numbers attributed to one leaf, worse than no numbers.
     telemetry = (_MemoryTelemetry(memory_log, _leaf_memory_bound(leaf, cfg))
                  if cap and memory_log is not None else None)
+    observer = on_event
+    collector = usage_mod.Collector() if usage_log is not None else None
+    if collector is not None:
+        def observer(ev: dict) -> None:
+            collector(ev)
+            if on_event is not None:
+                on_event(ev)
     with _exec_watched(argv, len(cap), on_spawn) as (spawn, fds, started):
         rc, output, produced = progress.run_with_heartbeat(
             spawn, cwd=workdir, input_text=prompt, label=label, status=status,
             stream_json=use_stream, tee_stderr=True, stream_format=profile.stream_format,
-            env=run_env, telemetry=telemetry.tick if telemetry else None, on_event=on_event,
+            env=run_env, telemetry=telemetry.tick if telemetry else None, on_event=observer,
             on_spawn=started, pass_fds=fds)
+    if collector is not None:
+        model = leaf.model or (_argv_pinned(leaf.argv, profile.model_flag)
+                               if profile.model_flag else None)
+        usage_log.add(collector, family=leaf.family, model=model or "", ok=rc == 0)
     if rc != 0:
         if telemetry is not None:
             # The death explained next to the death reported: the post-mortem rides
@@ -1164,6 +1177,7 @@ def _invoke_leaf_resilient(
     attempts: int = 3,
     backoff: float = 4.0,
     harvest: _LeafHarvest | None = None,
+    usage_log: usage_mod.Log | None = None,
     **kw,
 ) -> Exception | None:
     """Run a headless reviewer/advisory leaf with bounded retry + error capture (#138).
@@ -1209,6 +1223,10 @@ def _invoke_leaf_resilient(
     if memory_log is not None:
         memory_log.unlink(missing_ok=True)
         kw.setdefault("memory_log", memory_log)
+    # Never cleared: the rows of every attempt and round add up (usage.py). Named like the
+    # error log: `check-review.error.log` → the `check-review` rows of `usage.jsonl`.
+    if usage_log is None:
+        usage_log = usage_mod.Log(error_log.parent, error_log.name.removesuffix(".error.log"))
     records: list[str] = []
     last: Exception | None = None
     # An `on_event` observer that keeps state (`_BashSandboxProbe`) starts each attempt
@@ -1219,7 +1237,9 @@ def _invoke_leaf_resilient(
         if callable(reset):
             reset()
         try:
-            _invoke(leaf, workdir, prompt(attempt) if callable(prompt) else prompt, **kw)
+            usage_log.attempt = attempt
+            _invoke(leaf, workdir, prompt(attempt) if callable(prompt) else prompt,
+                    usage_log=usage_log, **kw)
             # Success — leave no error log behind, as before (#138). Now that a failed
             # attempt flushes its record as it happens (#540), "no error log" has to be
             # RESTORED on the retry that recovers: an unfinished record left beside a
@@ -2569,10 +2589,13 @@ def _sizer_pass(leaf: LeafConfig, d: Path, cfg: Config, label: str) -> dict | No
                          f"builder was started. Remove it from {json.dumps(str(d))} by hand, "
                          "then re-run.") from exc
     launch = _sizer_hold(d, label)
+    usage_log = usage_mod.Log(d, label.replace(" ", "-"), deferred=True)
     try:
-        _invoke(leaf, d, _sizer_prompt(d, cfg), cfg=cfg, label=label)
+        _invoke(leaf, d, _sizer_prompt(d, cfg), cfg=cfg, label=label, stream_json=True,
+                usage_log=usage_log)
     except Exception as exc:  # noqa: BLE001 — an advisory leaf never aborts the beat…
         _after_sizer(d, label, launch, failed=exc)  # …unless it left a finding
+        usage_log.flush()
         print(f"leaves: {label} did not run ({exc}) — continuing on the structural "
               "estimate alone", file=sys.stderr)
         return None
@@ -2581,6 +2604,7 @@ def _sizer_pass(leaf: LeafConfig, d: Path, cfg: Config, label: str) -> dict | No
             _after_sizer(d, label, launch, stopped=True)
         raise
     _after_sizer(d, label, launch)
+    usage_log.flush()
     return _read_sizing(d)
 
 
@@ -7345,6 +7369,8 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int, *,
     # (#1052) — none while a launch the driver never saw end is recorded for the lane.
     lane_wt = worktree._wt_dir(target) if cfg.worktree else None
     held = _held_branch(d, lane_wt)
+    # Written once every check of the bundle against its launch listing is done (usage.py).
+    run["usage"] = usage_mod.Log(d, "build", deferred=True)
     try:
         _do_build_launch(d, cfg, builder, n, target=target, run=run, owned=owned)
     except BaseException:
@@ -7355,6 +7381,8 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int, *,
                 _settle_launch(run["launch"])
             _put_back_branch(d, lane_wt, held, was=run.get("base"))
         raise
+    finally:
+        run["usage"].flush()
 
 
 def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, target: Path,
@@ -7560,6 +7588,7 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
                 stream_json=_BUILDER_STREAM,
                 env=env, extra_argv=launch.extra or None, cfg=cfg,
                 profile=launch.profile, on_spawn=started, drop_env=launch.drop_env,
+                usage_log=run["usage"],
             )
         finally:
             # The builder has stopped, however it ended: before the driver runs git again
@@ -11341,7 +11370,8 @@ def run_publish(d: Path, cfg: Config) -> None:
                 # instead of asking the human. The real checkout never is (#932): the
                 # deterministic half of publish runs git against that tree, not this leaf.
                 _invoke(cfg.publisher, workdir, _publish_prompt(d, cfg, copy),
-                        env=merged, cfg=cfg, drop_env=drop,
+                        env=merged, cfg=cfg, drop_env=drop, stream_json=True,
+                        label=f"Publish {d.name}", usage_log=usage_mod.Log(d, "publisher"),
                         extra_argv=_grant_argv([copy] if copy is not None else [], profile))
             finally:
                 # However the session ends, Ctrl-C included: the copy's whole directory,
