@@ -1,0 +1,5 @@
+- NEEDS-HUMAN [impl] — `crates/server/src/container_delete.rs:130`, `crates/server/src/container_delete.rs:210`: **Late fence acquisition can escape cleanup.** An acquisition returning `CommitUnknownResult { may_still_commit: true }` may still land after the error (`crates/traits/src/lib.rs:240`). If the sole cleanup release runs first, its exact-fence precondition conflicts; `release_then` ignores that outcome and returns. The acquisition can subsequently install a fence with no remaining owner to release it, refusing bucket writes until another DELETE takes over after the expiry window. Handle the outstanding acquisition without treating this cleanup conflict as settled. Add coverage for late application: the new fault helper always sets `may_still_commit: false` (`crates/server/tests/s3_bucket_delete.rs:232`). This confirms the defect repeated in the frozen T4 review, consolidated here into one finding.
+
+No additional correctness or reuse/simplification findings. Reviewed against the target source and frozen gate evidence; tests were not rerun.
+
+<!-- pdca:leaf-complete -->

@@ -1,0 +1,10 @@
+Assets: metadata/namespace and stored-object integrity through shared delete routing; boundaries: Internet → S3 gateway (L1) → metadata/namespace store (§14.1–§14.2).
+
+No security findings. No adverse security effect or weakening of an existing defence was identified in this diff.
+
+- Authentication still precedes both new routes (`crates/gateway-s3/src/dispatch.rs:54`, `crates/gateway-s3/src/dispatch.rs:105`). Listing all bucket records follows ADR-0046 decision 4's single-owner Alpha scope; it does not bypass an existing tenant partition (§14.5 External-principal impersonation; §14.5 Cross-tenant read / traversal).
+- The new scan preserves the bounded, complete-or-error metadata contract and rejects mismatched records (`crates/server/src/lib.rs:869`). XML-unrepresentable names and backend read failures return errors; internal diagnostics remain outside client responses (`crates/gateway-s3/src/bucket.rs:615`, `crates/gateway-s3/src/bucket.rs:677`, `crates/gateway-s3/src/error.rs:326`). No new credential disclosure was found (§14.2 metadata boundary; §14.4 Information disclosure).
+- Removing `location` from the denylist preserves conflicting-selector refusals and explicitly retains the bulk-delete fence (`crates/gateway-s3/src/routing.rs:214`, `crates/gateway-s3/src/routing.rs:345`). Regression assertions check refusals and that stored objects remain intact (`crates/server/tests/s3_bucket_list_location.rs:1200`); metadata-failure and invalid-name cases also assert failure (`crates/server/tests/s3_bucket_list_location.rs:830`, `crates/server/tests/s3_bucket_list_location.rs:897`, `crates/server/tests/s3_bucket_list_location.rs:1161`). These preserve the relevant gateway boundary protections (§14.4 Tampering; §14.6–§14.7).
+
+Read-only review against the target threat model, SECURITY.md and relevant ADRs. No builds or tests were run. Frozen gate evidence reports CI success and all 17 new integration tests passing. The separate batch-review pagination findings do not establish an additional security weakening. No supply-chain change or threat-model update is required by the reviewed changes.
+<!-- pdca:leaf-complete -->

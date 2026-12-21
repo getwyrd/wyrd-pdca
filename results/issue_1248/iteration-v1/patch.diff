@@ -1,0 +1,957 @@
+diff --git a/crates/core/src/metadata.rs b/crates/core/src/metadata.rs
+index 0912589..2aebe43 100644
+--- a/crates/core/src/metadata.rs
++++ b/crates/core/src/metadata.rs
+@@ -28,6 +28,7 @@ pub mod identity_marker;
+ mod inode;
+ mod ops;
+ mod orphan;
++mod paging;
+ mod pending;
+ mod resolve;
+ mod retirement;
+diff --git a/crates/core/src/metadata/ops.rs b/crates/core/src/metadata/ops.rs
+index 4fd251c..25f8511 100644
+--- a/crates/core/src/metadata/ops.rs
++++ b/crates/core/src/metadata/ops.rs
+@@ -729,6 +729,22 @@ fn attribute_unaccounted_inode_row(action: &str, key: &[u8], detail: impl std::f
+ /// mark so `Gateway::recover` can seed the counter ([`crate::inode_alloc::seed_floor`]). An
+ /// empty store yields `0` and allocation starts at 1, unchanged.
+ ///
++/// **It reads `inode:` in bounded pages** (`INODE_WALK_PAGE` rows each, each page checked against
++/// the paging contract by `paging::checked_page`), never with one `scan`. A `scan` is complete or
++/// it fails, so on a store holding more records than [`SCAN_CAP`](wyrd_traits::SCAN_CAP) it answers
++/// `ScanCapExceeded`, which kept a gateway over a merely large store from starting (#1248). The
++/// mark is the largest id any row's key names over **every** page, never the last key read: pages
++/// arrive in byte order, where `inode:9` sorts after `inode:12`.
++///
++/// Paging gives no snapshot (`scan_page` clause 4, `crates/traits/src/lib.rs`): a record created
++/// behind the cursor while the walk runs, by another gateway on the same store, can be missed, and
++/// the mark can then land below a live id. That is harmless, because the mark is a starting point,
++/// not a safety property: the allocator never hands out an id whose `inode:` record exists,
++/// whatever the counter says ([`crate::inode_alloc::allocate`], #1247), so a missed record costs
++/// the allocator a step past its id, never a collision. Nor can a low mark rewind a counter already
++/// above it: the seed only ever raises the counter. A key present for the whole walk is still read
++/// exactly once (clause 4).
++///
+ /// **It is total over the content it walks: no arrangement of stored records makes it
+ /// refuse** (issue #652). `Gateway::recover` runs it *before the gateway serves anything*,
+ /// so an `Err` here is not one damaged object's failure — it costs **every healthy object**
+@@ -750,10 +766,14 @@ fn attribute_unaccounted_inode_row(action: &str, key: &[u8], detail: impl std::f
+ ///   (`crates/custodian/src/gc.rs:378-382`), for the reason its module doc gives at
+ ///   `gc.rs:22-31`: "the one object's fault is contained: it is attributed, and the walk —
+ ///   and every other object's protection — continues".
+-/// * A fault that is **not** a record's own — the `scan` itself failing — still propagates
+-///   (`?`). A walk that cannot read the metadata store has no mark at all, and containing
+-///   that as "one record is unreadable" would be the wrong answer for every record in it
+-///   (the split `gc.rs:355-359` already draws).
++/// * A fault that is **not** a record's own — reading a page failing, on any page — still
++///   propagates (`?`), as the store raised it. A walk that cannot read the metadata store has
++///   no mark at all, and containing that as "one record is unreadable" would be the wrong
++///   answer for every record in it (the split `gc.rs:355-359` already draws).
++/// * So does a page that breaks `scan_page`'s contract: more rows than the walk asked for, rows
++///   that do not move past the cursor, a cursor that is not the last key returned, or an empty
++///   page that is not the end. Each is an error naming that page, checked before any row of it
++///   is read, so the walk stays bounded and always ends.
+ ///
+ /// A store that holds `inode:<u64::MAX>` names an id with **no successor**, so the floor the
+ /// caller derives (`mark + 1`) saturates at `u64::MAX`. The mark has always come from the key
+@@ -779,42 +799,82 @@ fn attribute_unaccounted_inode_row(action: &str, key: &[u8], detail: impl std::f
+ /// last reason for this walk to resolve any record's chunk map at all.
+ pub async fn high_water_marks(store: &impl MetadataStore) -> Result<InodeId> {
+     let mut max_inode: InodeId = 0;
+-    for (key, value) in store.scan(b"inode:").await? {
+-        // The KEY first and unconditionally: the mark must never depend on anything this
+-        // walk might fail to read out of the value beside it.
+-        let Some(id) = parse_inode_key(&key) else {
+-            // A row under this prefix that is not `inode:<id>` names no id the allocator
+-            // can mint ([`inode_key`] is the sole writer of the prefix and ids are `u64`),
+-            // so skipping it cannot put the mark below a live id — but it is still a row
+-            // this walk cannot account for, so it is named rather than dropped in silence.
+-            //
+-            // Named ONCE, then the row is done: whatever its value holds, no id inside it
+-            // could raise the mark, so reading it further could only add a second event and
+-            // a second counter tick for one stored row — one repair obligation per row.
+-            attribute_unaccounted_inode_row(
+-                UNPARSABLE_INODE_KEY,
+-                &key,
+-                "not an `inode:<id>` key, so it names no recoverable id",
+-            );
+-            continue;
+-        };
+-        max_inode = max_inode.max(id);
+-        // The VALUE is read ONLY to attribute what this walk cannot account for — never to
+-        // derive the mark. Startup is the one pass that sees every record, so a record no
+-        // reader can decode, and one whose chunk map this build has no resolver for, are
+-        // both named here instead of surfacing later as one object's unexplained failure.
+-        // Failing on either, as this walk used to, is what let one record stop the gateway.
+-        match decode::<InodeRecord>(&value) {
+-            Ok(record) if record.chunk_map.as_flat().is_none() => attribute_unaccounted_inode_row(
+-                UNRESOLVED_SEGMENTED_ROOT,
+-                &key,
+-                ChunkMapError::SegmentedMapUnsupported {
+-                    operation: "high_water_marks",
+-                },
+-            ),
+-            Ok(_) => {}
+-            Err(fault) => attribute_unaccounted_inode_row(UNDECODABLE_INODE_RECORD, &key, fault),
++    let mut after: Option<Vec<u8>> = None;
++    loop {
++        let (page, next) = paging::checked_page(
++            store,
++            INODE_PREFIX,
++            INODE_WALK,
++            after.as_deref(),
++            INODE_WALK_PAGE,
++        )
++        .await?;
++        for (key, value) in &page {
++            if let Some(id) = inode_row_id(key, value) {
++                max_inode = max_inode.max(id);
++            }
+         }
++        // `checked_page` held `next` to `None` or this page's last key, so the walk resumes
++        // strictly past every row it just read, and an empty page always ends it.
++        match next {
++            Some(cursor) => after = Some(cursor),
++            None => return Ok(max_inode),
++        }
++    }
++}
++
++/// The prefix [`high_water_marks`] walks: every key [`inode_key`] writes.
++const INODE_PREFIX: &[u8] = b"inode:";
++
++/// How [`high_water_marks`]' walk names itself when it refuses a page.
++const INODE_WALK: &str = "startup recovery's inode walk";
++
++/// The most `inode:` rows one page of [`high_water_marks`]' walk asks for, so recovery holds one
++/// page of the namespace at a time, never the whole of it.
++///
++/// 1,024 rows: a store at [`SCAN_CAP`](wyrd_traits::SCAN_CAP) (2^20 records) is read in 1,024
++/// round trips, each holding a thousandth of what the one `scan` this replaced held. A store
++/// whose own cap is lower clamps the page to it (`wyrd_traits::page_limit`), which costs more
++/// round trips, never an error.
++const INODE_WALK_PAGE: usize = 1024;
++
++/// The id one row of the `inode:` namespace contributes to [`high_water_marks`]' mark, if any,
++/// with whatever the walk cannot account for in the row attributed
++/// ([`attribute_unaccounted_inode_row`]). At most one event per row.
++fn inode_row_id(key: &[u8], value: &[u8]) -> Option<InodeId> {
++    // The KEY first and unconditionally: the mark must never depend on anything this
++    // walk might fail to read out of the value beside it.
++    let Some(id) = parse_inode_key(key) else {
++        // A row under this prefix that is not `inode:<id>` names no id the allocator
++        // can mint ([`inode_key`] is the sole writer of the prefix and ids are `u64`),
++        // so skipping it cannot put the mark below a live id — but it is still a row
++        // this walk cannot account for, so it is named rather than dropped in silence.
++        //
++        // Named ONCE, then the row is done: whatever its value holds, no id inside it
++        // could raise the mark, so reading it further could only add a second event and
++        // a second counter tick for one stored row — one repair obligation per row.
++        attribute_unaccounted_inode_row(
++            UNPARSABLE_INODE_KEY,
++            key,
++            "not an `inode:<id>` key, so it names no recoverable id",
++        );
++        return None;
++    };
++    // The VALUE is read ONLY to attribute what this walk cannot account for — never to
++    // derive the mark. Startup is the one pass that sees every record, so a record no
++    // reader can decode, and one whose chunk map this build has no resolver for, are
++    // both named here instead of surfacing later as one object's unexplained failure.
++    // Failing on either, as this walk used to, is what let one record stop the gateway.
++    match decode::<InodeRecord>(value) {
++        Ok(record) if record.chunk_map.as_flat().is_none() => attribute_unaccounted_inode_row(
++            UNRESOLVED_SEGMENTED_ROOT,
++            key,
++            ChunkMapError::SegmentedMapUnsupported {
++                operation: "high_water_marks",
++            },
++        ),
++        Ok(_) => {}
++        Err(fault) => attribute_unaccounted_inode_row(UNDECODABLE_INODE_RECORD, key, fault),
+     }
+-    Ok(max_inode)
++    Some(id)
+ }
+diff --git a/crates/core/src/metadata/paging.rs b/crates/core/src/metadata/paging.rs
+new file mode 100644
+index 0000000..f65a533
+--- /dev/null
++++ b/crates/core/src/metadata/paging.rs
+@@ -0,0 +1,153 @@
++//! The check a paged walk of the metadata store makes of every page before it acts on it
++//! ([`checked_page`]).
++
++use super::*;
++use wyrd_traits::{BoxError, ScanPage};
++
++/// One page of the keys under `prefix` strictly after `after`, at most `limit` of them, checked
++/// against [`MetadataStore::scan_page`]'s contract before the walk acts on it. `walk` names the
++/// walk in the refusal.
++///
++/// The contract already promises what this checks (`crates/traits/src/lib.rs`, `scan_page`: the
++/// page bound, and clauses 2 and 3), but a walk that trusted it would read past its budget on a
++/// store that broke the bound, and loop forever on one that broke the cursor. So the page is
++/// checked for the facts a walk's bound and its termination rest on, and a page that fails is an
++/// error naming it, never a page accepted silently:
++///
++/// * it holds at most `limit` rows;
++/// * a non-empty page's last key is past `after`, and its `next` is `None` or exactly
++///   `Some(that last key)`, the continuation clause 3 states. Rows that move forward are not
++///   enough on their own: a page whose rows end past `after` while its `next` names an earlier
++///   key hands the walk a cursor it has already passed, so the walk asks for the same page
++///   again, forever; a `next` past the last row would skip the keys between them;
++/// * an empty page's `next` is `None`: an empty page is always terminal.
++///
++/// A walk that resumes only from a `next` this returned therefore moves its cursor strictly
++/// forward on every page, and ends. Its shape and refusal text follow the custodian's walk
++/// helper (`crates/custodian/src/gc.rs`, `checked_page`); this one checks `next` itself as well.
++///
++/// Keys are rendered with [`slice::escape_ascii`], which is injective, so the refusal names
++/// exactly one cursor.
++///
++/// # Errors
++///
++/// The store's own error, unchanged, when `scan_page` fails; otherwise an error naming the page
++/// (its prefix and its `after`) and the clause it breaks.
++pub(crate) async fn checked_page(
++    store: &(impl MetadataStore + ?Sized),
++    prefix: &[u8],
++    walk: &str,
++    after: Option<&[u8]>,
++    limit: usize,
++) -> Result<ScanPage> {
++    let (page, next) = store.scan_page(prefix, after, limit).await?;
++    if let Some(breach) = contract_breach(&page, next.as_deref(), after, limit) {
++        return Err(BoxError::from(format!(
++            "{walk}: scan_page under {} after {} {breach} — refused rather than walked",
++            prefix.escape_ascii(),
++            after.map_or_else(
++                || "the start of the prefix".to_owned(),
++                |after| after.escape_ascii().to_string(),
++            ),
++        )));
++    }
++    Ok((page, next))
++}
++
++/// How one page breaks the contract [`checked_page`] holds it to, or `None` if it does not.
++fn contract_breach(
++    page: &[(Vec<u8>, Bytes)],
++    next: Option<&[u8]>,
++    after: Option<&[u8]>,
++    limit: usize,
++) -> Option<String> {
++    if page.len() > limit {
++        return Some(format!(
++            "returned {} rows for a limit of {limit}, past the walk's budget",
++            page.len(),
++        ));
++    }
++    let Some((last, _)) = page.last() else {
++        return next.map(|next| {
++            format!(
++                "returned an empty page with the cursor {}: an empty page is always terminal, \
++                 so the walk would ask for it again forever",
++                next.escape_ascii(),
++            )
++        });
++    };
++    if after.is_some_and(|after| last.as_slice() <= after) {
++        return Some(format!(
++            "returned rows ending at {}, which is not past the cursor, so the walk would not \
++             move forward",
++            last.escape_ascii(),
++        ));
++    }
++    match next {
++        Some(next) if next != last.as_slice() => Some(format!(
++            "returned rows ending at {} with the cursor {}: the cursor must be none or the last \
++             key returned, or the walk resumes where the page did not end",
++            last.escape_ascii(),
++            next.escape_ascii(),
++        )),
++        _ => None,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn rows(keys: &[&str]) -> Vec<(Vec<u8>, Bytes)> {
++        keys.iter()
++            .map(|key| (key.as_bytes().to_vec(), Bytes::new()))
++            .collect()
++    }
++
++    fn key(key: &str) -> Option<&[u8]> {
++        Some(key.as_bytes())
++    }
++
++    /// Every page shape the contract allows passes, and each clause refuses the page that
++    /// breaks it: the recovery legs (`crates/server/tests/recovery_pages_past_scan_cap.rs`)
++    /// reach three of them through `Gateway::recover`, and the last-row clause only here.
++    #[test]
++    fn each_clause_refuses_the_page_that_breaks_it() {
++        let after = key("p:2");
++        // A full page resuming from its last key, a short terminal page, an empty terminal
++        // page, and a first page.
++        assert_eq!(
++            contract_breach(&rows(&["p:3", "p:4"]), key("p:4"), after, 2),
++            None
++        );
++        assert_eq!(contract_breach(&rows(&["p:3"]), None, after, 2), None);
++        assert_eq!(contract_breach(&[], None, after, 2), None);
++        assert_eq!(contract_breach(&rows(&["p:1"]), key("p:1"), None, 1), None);
++
++        let refused = |page: &[(Vec<u8>, Bytes)], next| {
++            contract_breach(page, next, after, 2).expect("the page breaks the contract")
++        };
++        let oversized = refused(&rows(&["p:3", "p:4", "p:5"]), key("p:5"));
++        assert!(oversized.contains("3 rows for a limit of 2"), "{oversized}");
++        let behind = refused(&rows(&["p:1", "p:2"]), key("p:2"));
++        assert!(
++            behind.contains("ending at p:2, which is not past"),
++            "{behind}"
++        );
++        let stalled = refused(&rows(&["p:3"]), key("p:2"));
++        assert!(
++            stalled.contains("ending at p:3 with the cursor p:2"),
++            "{stalled}"
++        );
++        let skipping = refused(&rows(&["p:3"]), key("p:9"));
++        assert!(
++            skipping.contains("ending at p:3 with the cursor p:9"),
++            "{skipping}"
++        );
++        let empty = refused(&[], key("p:2"));
++        assert!(
++            empty.contains("an empty page with the cursor p:2"),
++            "{empty}"
++        );
++    }
++}
+diff --git a/crates/server/tests/recovery_pages_past_scan_cap.rs b/crates/server/tests/recovery_pages_past_scan_cap.rs
+new file mode 100644
+index 0000000..3b14c0d
+--- /dev/null
++++ b/crates/server/tests/recovery_pages_past_scan_cap.rs
+@@ -0,0 +1,598 @@
++//! **Startup recovery reads `inode:` in bounded pages** (issue #1248, the last child of #687).
++//!
++//! `Gateway::recover()` runs before the gateway serves anything (`cli::serve_s3`). It used to
++//! walk `inode:` with one `scan`, and `scan` is complete or it fails: past the store's cap
++//! (`SCAN_CAP`, 2^20 keys, `crates/traits/src/lib.rs`) it answers `ScanCapExceeded`, so a
++//! gateway over a store that is merely large never started. Every test here therefore runs over
++//! a **real** redb store opened `with_scan_cap(k)`, holding more than `k` committed `inode:`
++//! records, so `scan(b"inode:")` answers `ScanCapExceeded` while `scan_page` still works. Each
++//! fixture checks that of itself before recovery runs ([`capped_store`]).
++//!
++//! Every fixture holds the ids 1 through 12, written by the production PUT path, and
++//! `meta:next_inode` is deleted before recovery, so the floor recovery seeds can only come
++//! from its walk. Pages arrive in byte order (`scan_page` clause 1), and `inode_key` is
++//! `inode:{id}` in decimal, so the last key the walk reads is `inode:9` while the highest id is
++//! 12. A walk that kept the last id it parsed would seed 10, below ids 10, 11 and 12.
++//!
++//! * **(A)** recovery returns `Ok(())`, and `meta:next_inode`, read before any allocation, is
++//!   exactly highest id + 1: what an uncapped store seeds (`Gateway::recover` hands the mark's
++//!   successor to the seeder). The allocation after it is only a further check: #1247's
++//!   allocator skips occupied ids, so a wrong floor of 10 would still allocate 13.
++//! * **(B)** damaged rows that fall on page boundaries are attributed on the audit seam and
++//!   skipped, keys before values, and (A)'s floor still holds.
++//! * **(C)** a store fault on a later page propagates from `recover` as **that** error.
++//! * **(D)** a page that breaks `scan_page`'s contract makes `recover` return an error naming
++//!   that page, within [`RECOVER_BUDGET`], never an accepted page or a loop: (D1) more rows
++//!   than asked for, (D2) rows that move forward with a cursor that stalls, (D3) an empty page
++//!   with a cursor.
++//!
++//! Driven only through API public on `origin/main` (`Gateway::{new, recover}`,
++//! `cli::alloc_inode`, `RedbMetadataStore::with_scan_cap`), so on the base every leg compiles
++//! and fails on its assertions: `recover` answers `ScanCapExceeded` before reading a row.
++//! The composition and the audit capture mirror `gateway_recover_totality.rs` (#652).
++
++#![forbid(unsafe_code)]
++
++use std::io;
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::mpsc::{self, RecvTimeoutError};
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use bytes::Bytes;
++use wyrd_chunkstore_fs::FsChunkStore;
++use wyrd_coordination_mem::MemCoordination;
++use wyrd_core::metadata::inode_key;
++use wyrd_metadata_redb::RedbMetadataStore;
++use wyrd_server::logging::{dispatch, LogConfig};
++use wyrd_server::Gateway;
++use wyrd_traits::{BoxError, CommitOutcome, MetadataStore, ScanCapExceeded, ScanPage, WriteBatch};
++
++/// The allocator's counter key (`wyrd_core::inode_alloc::NEXT_INODE_KEY`), spelled out
++/// because this test names only API public on `origin/main`, where that constant is not.
++const NEXT_INODE_KEY: &[u8] = b"meta:next_inode";
++
++/// `lib::ROOT` is crate-private; every object key binds under inode 0.
++const ROOT: u64 = 0;
++
++/// The seam recovery attributes a row it cannot account for on.
++const AUDIT_TARGET: &str = "wyrd.metadata.recovery.audit";
++
++/// The highest inode id every fixture holds: ids 1 to 12, so byte order ends at `inode:9`.
++const HIGHEST: u64 = 12;
++
++/// The cap (A) and (B) run under: 4 rows a page, so 12 records take three full pages and an
++/// empty one, and (B)'s damaged rows can sit on the edges between them.
++const CAP: usize = 4;
++
++/// The cap (C) and (D) run under: 5 rows a page, so the first page ends at `inode:2` (byte
++/// order `inode:1, 10, 11, 12, 2`), and the page each wrapper breaks is the one after it.
++const CURSOR_CAP: usize = 5;
++
++/// How long one recovery may take before the test calls it hung. A walk that loops on a broken
++/// page never returns, so recovery runs on its own thread and a missed deadline is a failure.
++/// A test-harness deadline, not a lifecycle clock (ADR-0009): nothing under test reads it.
++const RECOVER_BUDGET: Duration = Duration::from_secs(60);
++
++/// A structurally valid segmented chunk-map root, byte for byte the fixture
++/// `gateway_recover_totality.rs` pastes from core's `#[cfg(test)]` constant.
++const SEGMENTED_ROOT_OK: &[u8] = br#"{"size":12,"chunk_map":{"group":{"nonce":"0123456789abcdef0123456789abcdef","epoch":1},"segment_count":2,"segments":[{"index":0,"byte_offset":0,"byte_len":5},{"index":1,"byte_offset":5,"byte_len":7}]},"state":"Committed","version":1}"#;
++
++/// Bytes that are not an inode record.
++const UNDECODABLE: &[u8] = b"not a metadata record";
++
++/// A `MakeWriter` that appends every emitted line to a shared buffer.
++#[derive(Clone, Default)]
++struct Capture(Arc<Mutex<Vec<u8>>>);
++
++impl Capture {
++    fn contents(&self) -> String {
++        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
++    }
++}
++
++impl io::Write for Capture {
++    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++        self.0.lock().unwrap().extend_from_slice(buf);
++        Ok(buf.len())
++    }
++    fn flush(&mut self) -> io::Result<()> {
++        Ok(())
++    }
++}
++
++impl<'w> tracing_subscriber::fmt::MakeWriter<'w> for Capture {
++    type Writer = Self;
++    fn make_writer(&'w self) -> Self::Writer {
++        self.clone()
++    }
++}
++
++/// Run `job` on its own thread with the audit seam captured as JSON lines, failing rather than
++/// hanging if it has not returned within [`RECOVER_BUDGET`]. The subscriber is installed on the
++/// job's thread because `with_default` is thread-local.
++fn within<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> (T, Vec<AuditEvent>) {
++    let capture = Capture::default();
++    let sink = capture.clone();
++    let (tx, rx) = mpsc::channel();
++    let worker = std::thread::spawn(move || {
++        let dispatch = dispatch(
++            &LogConfig::new(Some("warn"), Some("json")).expect("log config"),
++            sink,
++            tracing_subscriber::layer::Identity::new(),
++        );
++        let _ = tx.send(tracing::dispatcher::with_default(&dispatch, job));
++    });
++    let outcome = match rx.recv_timeout(RECOVER_BUDGET) {
++        Ok(outcome) => outcome,
++        Err(RecvTimeoutError::Timeout) => panic!(
++            "recovery did not return within {RECOVER_BUDGET:?}: a walk that loops on a page \
++             that breaks scan_page's contract is not an answer",
++        ),
++        Err(RecvTimeoutError::Disconnected) => panic!("the recovery worker thread panicked"),
++    };
++    worker.join().expect("join the recovery worker thread");
++    (outcome, audit_events(&capture.contents()))
++}
++
++/// One event on [`AUDIT_TARGET`]: its `action` and the `key` it names.
++#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
++struct AuditEvent {
++    action: String,
++    key: String,
++}
++
++/// The audit events in captured JSON log lines.
++fn audit_events(captured: &str) -> Vec<AuditEvent> {
++    let mut events: Vec<AuditEvent> = captured
++        .lines()
++        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("a JSON log line"))
++        .filter(|line| line["target"] == AUDIT_TARGET)
++        .map(|line| {
++            let fields = &line["fields"];
++            AuditEvent {
++                action: fields["action"].as_str().unwrap_or_default().to_owned(),
++                key: fields["key"].as_str().unwrap_or_default().to_owned(),
++            }
++        })
++        .collect();
++    events.sort();
++    events
++}
++
++fn event(action: &str, key: &str) -> AuditEvent {
++    AuditEvent {
++        action: action.to_owned(),
++        key: key.to_owned(),
++    }
++}
++
++/// A gateway over `meta` and the real chunk store at `frags`.
++fn gateway<M: MetadataStore>(meta: M, frags: &Path) -> Gateway<M, FsChunkStore, MemCoordination> {
++    Gateway::new(
++        meta,
++        FsChunkStore::open(frags).expect("open the fs chunk store"),
++        MemCoordination::new(),
++    )
++}
++
++fn object_key(id: u64) -> String {
++    format!("bucket/object-{id}")
++}
++
++/// Commit the ids 1 to [`HIGHEST`] through the production PUT path, check they are exactly
++/// those ids, then delete `meta:next_inode`, so the floor recovery seeds comes from its walk
++/// alone (a counter left above the records would pass the floor check whatever the walk did).
++fn seed_store(db_path: &Path, frags: &Path) {
++    let meta = RedbMetadataStore::open(db_path).expect("open the redb metadata store");
++    let gw = gateway(meta, frags);
++    for id in 1..=HIGHEST {
++        pollster::block_on(gw.put_object(&object_key(id), format!("body {id}").as_bytes()))
++            .expect("PUT a fixture object");
++    }
++    drop(gw);
++    let meta = RedbMetadataStore::open(db_path).expect("reopen redb");
++    for id in 1..=HIGHEST {
++        let bound = pollster::block_on(wyrd_core::read::resolve(&meta, ROOT, &object_key(id)))
++            .expect("resolve a fixture object");
++        assert_eq!(
++            bound,
++            Some(id),
++            "fixture: the PUTs must commit the ids 1 to {HIGHEST} in order",
++        );
++    }
++    pollster::block_on(meta.commit(WriteBatch::new().delete(NEXT_INODE_KEY.to_vec())))
++        .expect("delete meta:next_inode");
++    assert_eq!(
++        pollster::block_on(meta.get(NEXT_INODE_KEY)).expect("get meta:next_inode"),
++        None,
++        "fixture: the counter is gone before recovery",
++    );
++}
++
++/// Write a raw row, bypassing every production writer.
++fn write_raw(db_path: &Path, key: &[u8], value: &'static [u8]) {
++    let meta = RedbMetadataStore::open(db_path).expect("reopen redb to damage a row");
++    pollster::block_on(meta.commit(WriteBatch::new().put(key.to_vec(), Bytes::from_static(value))))
++        .expect("write the damaged row");
++}
++
++/// The redb store at `db_path` with its scan cap lowered to `cap`, after checking it is the
++/// store the issue describes: one `scan(b"inode:")` answers `ScanCapExceeded`, while
++/// `scan_page` answers a full page with a cursor.
++fn capped_store(db_path: &Path, cap: usize) -> RedbMetadataStore {
++    let meta = RedbMetadataStore::open(db_path)
++        .expect("reopen redb")
++        .with_scan_cap(cap);
++    let refusal = pollster::block_on(meta.scan(b"inode:"))
++        .expect_err("fixture: scan(inode:) must fail past the cap");
++    assert!(
++        refusal.downcast_ref::<ScanCapExceeded>().is_some(),
++        "fixture: scan(inode:) must fail with ScanCapExceeded, got: {refusal}",
++    );
++    let (page, next) = pollster::block_on(meta.scan_page(b"inode:", None, usize::MAX))
++        .expect("fixture: scan_page works past the cap");
++    assert_eq!(
++        page.len(),
++        cap,
++        "fixture: scan_page answers one capped page"
++    );
++    assert!(next.is_some(), "fixture: and a cursor to resume from");
++    meta
++}
++
++/// The persisted counter's bytes, read straight from the store.
++fn counter(db_path: &Path) -> Option<String> {
++    let meta = RedbMetadataStore::open(db_path).expect("reopen redb to read the counter");
++    pollster::block_on(meta.get(NEXT_INODE_KEY))
++        .expect("get meta:next_inode")
++        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
++}
++
++/// One id from the production allocator, `cli::alloc_inode`, on a runtime of its own (its
++/// retry clock is tokio's).
++fn allocate(db_path: &Path) -> u64 {
++    let meta = RedbMetadataStore::open(db_path).expect("reopen redb to allocate");
++    tokio::runtime::Builder::new_current_thread()
++        .enable_all()
++        .build()
++        .expect("a runtime for alloc_inode")
++        .block_on(wyrd_server::cli::alloc_inode(&meta))
++        .expect("alloc_inode")
++}
++
++/// The floor checks of (A) and (B): `meta:next_inode`, read right after recovery and before
++/// any allocation, is exactly highest id + 1, and the next allocation returns it.
++fn assert_floor_is_above_the_highest_id(db_path: &Path) {
++    let floor = HIGHEST + 1;
++    assert_eq!(
++        counter(db_path).as_deref(),
++        Some(floor.to_string().as_str()),
++        "meta:next_inode, read before any allocation, must be exactly the highest stored \
++         inode id + 1 ({floor}), the floor an uncapped store seeds: a walk that kept the last \
++         id it read (inode:9, last in byte order) seeds 10, and one that dropped a damaged \
++         row's id seeds below {floor}",
++    );
++    assert_eq!(
++        allocate(db_path),
++        floor,
++        "the next alloc_inode returns the seeded floor",
++    );
++}
++
++/// A store that forwards to the real redb store beneath it and records every page the walk
++/// was handed, so a test can say which rows each page held.
++struct Recorded {
++    inner: RedbMetadataStore,
++    pages: Arc<Mutex<Vec<Vec<String>>>>,
++}
++
++#[async_trait::async_trait]
++impl MetadataStore for Recorded {
++    async fn get(&self, key: &[u8]) -> wyrd_traits::Result<Option<Bytes>> {
++        self.inner.get(key).await
++    }
++    async fn scan(&self, prefix: &[u8]) -> wyrd_traits::Result<Vec<(Vec<u8>, Bytes)>> {
++        self.inner.scan(prefix).await
++    }
++    async fn scan_page(
++        &self,
++        prefix: &[u8],
++        after: Option<&[u8]>,
++        limit: usize,
++    ) -> wyrd_traits::Result<ScanPage> {
++        let page = self.inner.scan_page(prefix, after, limit).await?;
++        if prefix == b"inode:" {
++            let keys = page.0.iter().map(|(key, _)| key.escape_ascii().to_string());
++            self.pages.lock().unwrap().push(keys.collect());
++        }
++        Ok(page)
++    }
++    async fn commit(&self, batch: WriteBatch) -> wyrd_traits::Result<CommitOutcome> {
++        self.inner.commit(batch).await
++    }
++}
++
++/// Recover over the store at `db_path` capped at [`CAP`], recording the pages of `inode:`.
++fn recover_recorded(
++    db_path: &Path,
++    frags: &Path,
++) -> (Result<(), String>, Vec<AuditEvent>, Vec<Vec<String>>) {
++    let pages = Arc::new(Mutex::new(Vec::new()));
++    let meta = Recorded {
++        inner: capped_store(db_path, CAP),
++        pages: Arc::clone(&pages),
++    };
++    let frags = frags.to_path_buf();
++    let (outcome, audit) = within(move || {
++        pollster::block_on(gateway(meta, &frags).recover()).map_err(|err| err.to_string())
++    });
++    let pages = pages.lock().unwrap().clone();
++    (outcome, audit, pages)
++}
++
++/// **(A)** Past the scan cap, recovery walks every page and seeds the floor above the highest
++/// id, not above the last key it read.
++///
++/// Base RED: `recover` answers `ScanCapExceeded` from its one `scan`.
++#[test]
++fn recovery_past_the_scan_cap_seeds_the_floor_above_the_highest_id() {
++    let dir = tempfile::tempdir().expect("temp dir");
++    let (db_path, frags) = (dir.path().join("meta.redb"), dir.path().join("frags"));
++    seed_store(&db_path, &frags);
++
++    let (outcome, audit, pages) = recover_recorded(&db_path, &frags);
++    outcome.expect(
++        "recover() must return Ok(()) over a store too large for one scan of inode: — the \
++         store is healthy, only large",
++    );
++    assert_eq!(
++        audit,
++        vec![],
++        "every record is healthy, so none is attributed"
++    );
++    let read: Vec<&String> = pages.iter().flatten().collect();
++    assert!(
++        pages.iter().filter(|page| !page.is_empty()).count() > 1,
++        "the walk must span several pages; got {pages:?}",
++    );
++    assert_eq!(
++        read.len(),
++        usize::try_from(HIGHEST).unwrap(),
++        "the walk reads every record once; got {pages:?}",
++    );
++    assert_eq!(
++        read.last().map(|key| key.as_str()),
++        Some("inode:9"),
++        "fixture: the last key in byte order is inode:9, below the highest id",
++    );
++
++    assert_floor_is_above_the_highest_id(&db_path);
++}
++
++/// **(B)** Damaged rows on page boundaries are attributed and skipped, keys before values, and
++/// the floor still holds. Under [`CAP`] the pages are `[1, 10, 11, 12]`, `[1x, 2, 3, 4]`,
++/// `[5, 6, 7, 8]` and `[9]`, and every damaged row is at an edge of one:
++///
++/// * `inode:12` (last of page 1) does not decode. It is also the highest id, so the floor
++///   depends on its key being read before its value;
++/// * `inode:1x` (first of page 2) is a key that names no id;
++/// * `inode:4` (last of page 2) is a segmented root, which this walk has no resolver for;
++/// * `inode:5` (first of page 3) does not decode.
++///
++/// Base RED: `recover` answers `ScanCapExceeded` before reading a row.
++#[test]
++fn damaged_rows_on_page_boundaries_are_attributed_and_the_floor_holds() {
++    let dir = tempfile::tempdir().expect("temp dir");
++    let (db_path, frags) = (dir.path().join("meta.redb"), dir.path().join("frags"));
++    seed_store(&db_path, &frags);
++    write_raw(&db_path, &inode_key(12), UNDECODABLE);
++    write_raw(&db_path, b"inode:1x", UNDECODABLE);
++    write_raw(&db_path, &inode_key(4), SEGMENTED_ROOT_OK);
++    write_raw(&db_path, &inode_key(5), UNDECODABLE);
++
++    let (outcome, audit, pages) = recover_recorded(&db_path, &frags);
++    outcome.expect(
++        "recover() must return Ok(()): damaged rows are attributed and skipped, never a reason \
++         to refuse to start",
++    );
++    let edges: Vec<&str> = pages
++        .iter()
++        .filter_map(|page| Some([page.first()?.as_str(), page.last()?.as_str()]))
++        .flatten()
++        .collect();
++    for damaged in ["inode:12", "inode:1x", "inode:4", "inode:5"] {
++        assert!(
++            edges.contains(&damaged),
++            "fixture: {damaged} must sit on a page boundary; pages were {pages:?}",
++        );
++    }
++
++    let mut expected = vec![
++        event("undecodable-inode-record", "inode:12"),
++        event("unparsable-inode-key", "inode:1x"),
++        event("unresolved-segmented-inode-root", "inode:4"),
++        event("undecodable-inode-record", "inode:5"),
++    ];
++    expected.sort();
++    assert_eq!(
++        audit, expected,
++        "each damaged row is attributed exactly once, by key, and no healthy row is",
++    );
++
++    assert_floor_is_above_the_highest_id(&db_path);
++}
++
++/// The store fault (C) injects.
++#[derive(Debug)]
++struct InjectedFault;
++
++impl std::fmt::Display for InjectedFault {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("injected store fault on the page after inode:2")
++    }
++}
++
++impl std::error::Error for InjectedFault {}
++
++/// How [`BreaksThePageAfterTwo`] answers the page after `inode:2`.
++#[derive(Clone, Copy)]
++enum Breach {
++    /// (C) An error from the store.
++    Fault,
++    /// (D1) One row more than the walk asked for.
++    Oversized,
++    /// (D2) Rows ending at `inode:3`, past the cursor, with `next = inode:2`.
++    StalledCursor,
++    /// (D3) No rows, with `next = inode:2`.
++    EmptyWithCursor,
++}
++
++/// The cursor every page this wrapper breaks follows: the end of the first page under
++/// [`CURSOR_CAP`].
++const BREAK_AFTER: &[u8] = b"inode:2";
++
++/// A store that forwards to the real redb store beneath it, except for the `inode:` page after
++/// [`BREAK_AFTER`], which it answers as its [`Breach`] says. It counts the `inode:` pages
++/// asked for, so a test can tell a refusal from a loop.
++struct BreaksThePageAfterTwo {
++    inner: RedbMetadataStore,
++    breach: Breach,
++    pages: Arc<AtomicUsize>,
++}
++
++#[async_trait::async_trait]
++impl MetadataStore for BreaksThePageAfterTwo {
++    async fn get(&self, key: &[u8]) -> wyrd_traits::Result<Option<Bytes>> {
++        self.inner.get(key).await
++    }
++    async fn scan(&self, prefix: &[u8]) -> wyrd_traits::Result<Vec<(Vec<u8>, Bytes)>> {
++        self.inner.scan(prefix).await
++    }
++    async fn scan_page(
++        &self,
++        prefix: &[u8],
++        after: Option<&[u8]>,
++        limit: usize,
++    ) -> wyrd_traits::Result<ScanPage> {
++        if prefix != b"inode:" {
++            return self.inner.scan_page(prefix, after, limit).await;
++        }
++        self.pages.fetch_add(1, Ordering::SeqCst);
++        if after != Some(BREAK_AFTER) {
++            return self.inner.scan_page(prefix, after, limit).await;
++        }
++        // Rows in a broken page are undecodable, so a walk that accepted one would attribute
++        // them on the audit seam, where the test looks.
++        let row = |key: String| (key.into_bytes(), Bytes::from_static(UNDECODABLE));
++        match self.breach {
++            Breach::Fault => Err(BoxError::from(InjectedFault)),
++            Breach::Oversized => {
++                let rows = (0..=limit).map(|n| row(format!("inode:3{n:08}"))).collect();
++                Ok((rows, Some(format!("inode:3{limit:08}").into_bytes())))
++            }
++            Breach::StalledCursor => Ok((vec![row("inode:3".into())], Some(BREAK_AFTER.to_vec()))),
++            Breach::EmptyWithCursor => Ok((Vec::new(), Some(BREAK_AFTER.to_vec()))),
++        }
++    }
++    async fn commit(&self, batch: WriteBatch) -> wyrd_traits::Result<CommitOutcome> {
++        self.inner.commit(batch).await
++    }
++}
++
++/// Recover over a fixture whose page after `inode:2` breaks as `breach` says. Returns the
++/// error, the audit events, and how many `inode:` pages the walk asked for.
++fn recover_broken(breach: Breach) -> (BoxError, Vec<AuditEvent>, usize, Option<String>) {
++    let dir = tempfile::tempdir().expect("temp dir");
++    let (db_path, frags) = (dir.path().join("meta.redb"), dir.path().join("frags"));
++    seed_store(&db_path, &frags);
++    let pages = Arc::new(AtomicUsize::new(0));
++    let meta = BreaksThePageAfterTwo {
++        inner: capped_store(&db_path, CURSOR_CAP),
++        breach,
++        pages: Arc::clone(&pages),
++    };
++    let fr: PathBuf = frags.clone();
++    let (outcome, audit) = within(move || pollster::block_on(gateway(meta, &fr).recover()));
++    let err = outcome.expect_err("recover() must fail on a page it cannot use");
++    (err, audit, pages.load(Ordering::SeqCst), counter(&db_path))
++}
++
++/// What every broken-page leg shares: the walk read the first page, asked for the broken one
++/// once and stopped, attributed no row (the broken page's rows would be), and seeded nothing.
++fn assert_refused_once(err: &BoxError, audit: &[AuditEvent], pages: usize, seeded: Option<String>) {
++    assert!(
++        err.downcast_ref::<ScanCapExceeded>().is_none(),
++        "the error must be the broken page's, not ScanCapExceeded from one scan: {err}",
++    );
++    assert_eq!(
++        pages, 2,
++        "the walk reads the first page, asks for the page after inode:2 once, and stops \
++         ({err})",
++    );
++    assert_eq!(audit, &[], "no row of the broken page may be read: {err}");
++    assert_eq!(seeded, None, "a walk that failed seeds no floor: {err}");
++}
++
++/// **(C)** A store fault on a later page propagates from `recover` as that very error.
++///
++/// Base RED: the error is `ScanCapExceeded`, from the one `scan`.
++#[test]
++fn a_store_fault_on_a_later_page_propagates_as_itself() {
++    let (err, audit, pages, counter) = recover_broken(Breach::Fault);
++    assert!(
++        err.downcast_ref::<InjectedFault>().is_some(),
++        "recover() must return the injected fault itself, unwrapped, not merely an Err; got: \
++         {err}",
++    );
++    assert_refused_once(&err, &audit, pages, counter);
++}
++
++/// **(D1)** A page with more rows than the walk asked for is refused, naming the page.
++///
++/// Base RED: the error is `ScanCapExceeded`.
++#[test]
++fn an_oversized_page_is_refused() {
++    let (err, audit, pages, counter) = recover_broken(Breach::Oversized);
++    let message = err.to_string();
++    assert!(
++        message.contains("scan_page under inode: after inode:2")
++            && message.contains("rows for a limit of"),
++        "the error must name the page (prefix and cursor) and say it holds more rows than \
++         asked for; got: {message}",
++    );
++    assert_refused_once(&err, &audit, pages, counter);
++}
++
++/// **(D2)** A page whose rows move past the cursor but whose own cursor stalls is refused. Its
++/// last row (`inode:3`) is past `after` (`inode:2`), so a check of the rows alone passes it,
++/// while resuming from its `next` (`inode:2`) would ask for the same page forever.
++///
++/// Base RED: the error is `ScanCapExceeded`.
++#[test]
++fn a_page_whose_cursor_stalls_is_refused() {
++    let (err, audit, pages, counter) = recover_broken(Breach::StalledCursor);
++    let message = err.to_string();
++    assert!(
++        message.contains("scan_page under inode: after inode:2")
++            && message.contains("rows ending at inode:3 with the cursor inode:2"),
++        "the error must name the page and the cursor that is not its last key; got: {message}",
++    );
++    assert_refused_once(&err, &audit, pages, counter);
++}
++
++/// **(D3)** An empty page that carries a cursor is refused: an empty page is always terminal.
++///
++/// Base RED: the error is `ScanCapExceeded`.
++#[test]
++fn an_empty_page_with_a_cursor_is_refused() {
++    let (err, audit, pages, counter) = recover_broken(Breach::EmptyWithCursor);
++    let message = err.to_string();
++    assert!(
++        message.contains("scan_page under inode: after inode:2")
++            && message.contains("an empty page with the cursor inode:2"),
++        "the error must name the page and say an empty page carried a cursor; got: {message}",
++    );
++    assert_refused_once(&err, &audit, pages, counter);
++}
+diff --git a/docs/design/architecture/m4-first-deployment-blueprint.md b/docs/design/architecture/m4-first-deployment-blueprint.md
+index a4117e3..1f07e3a 100644
+--- a/docs/design/architecture/m4-first-deployment-blueprint.md
++++ b/docs/design/architecture/m4-first-deployment-blueprint.md
+@@ -221,7 +221,11 @@ Helsinki — pick one for M4; multi-location is M9). Within it:
+   so a restarted or replaced gateway migrates nothing: on startup `recover()` re-seeds the
+   shared `meta:next_inode` allocator floor above the persisted high-water mark (a bounded
+   seed: a counter it keeps losing the compare-and-set on is left to the allocator), and chunk
+-  ids need no recovery (a fresh random epoch per process).
++  ids need no recovery (a fresh random epoch per process). It reads that mark from the
++  `inode:` records in bounded pages, so a store too large for one scan still starts. Paging
++  takes no snapshot, so the mark can miss a record another gateway writes meanwhile; that
++  costs nothing, because the mark only says where allocation starts: the allocator skips
++  every id whose `inode:` record exists, whatever the counter says (#1247).
+   **Active/active is safe (#477).** The gateway allocates inodes from the shared
+   `meta:next_inode` **CAS** allocator (`wyrd_core::inode_alloc`, the same code the CLI
+   uses) and mints chunk ids **coordination-free** — a per-process random 63-bit epoch as the

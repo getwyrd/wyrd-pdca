@@ -1,0 +1,39 @@
+Review #1222: serve S3 ListBuckets and GetBucketLocation with complete bucket enumeration, resumable pages, and shared-classifier selector precedence.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | Exact wire outcomes, regression guards, dependency on #1221, and scope exclusions make the requested behavior falsifiable; `brief.md:16`, `brief.md:38`, `brief.md:71`. |
+| C2 Reproduction (red pre-fix) | PASS | Independent pre-fix execution compiled and produced 15 assertion failures plus one passing regression guard, matching the missing operations; `review-red.log:400`, `gate-logs/C4-verify.log:155`. |
+| C3 Change | PASS | The promised operations, capability declarations, and living architecture updates remain within the brief; `crates/gateway-s3/src/dispatch.rs:99`, `crates/validate/src/matrix.rs:328`, `docs/design/architecture/06-runtime-view.md:102`. |
+| C4 Verification (red→green) | PASS | Restoring the patch made all 16 tests pass; 450 gateway/validator regression tests and independent scanners also passed, while frozen logs establish full CI and feature-build completion; `review-green.log:25`, `review-reruns.log:6`, `gate-logs/C4-ci.log:5827`. |
+| C5 Causal adequacy | PASS | Enumeration comes from bucket records and location uses shared routing; reversed scans, invalid stored names, and a 10,002-bucket case test the prior failure boundaries, with no capability-probe workaround; `crates/server/src/lib.rs:868`, `crates/server/tests/s3_bucket_list_location.rs:144`, `crates/server/tests/s3_bucket_list_location.rs:978`. |
+| T1 Structure | PASS | Backend access stays at the composition root and S3 projection stays behind the container seam; `crates/gateway-core/src/lib.rs:507`, `crates/server/src/lib.rs:868`, `docs/design/architecture/05-building-block-view.md:137`. |
+| T2 Shape | PASS | Formatting, docs lint, and diff checks pass; the new test root forbids unsafe code and existing XML escaping is reused; `review-reruns.log:7`, `crates/server/tests/s3_bucket_list_location.rs:36`, `crates/gateway-s3/src/bucket.rs:520`. |
+| T3 Runtime | PASS | Real loopback/SDK execution confirms listing, pagination, locations, and refusal behavior; scans fail explicitly and selector combinations preserve stored data; `review-green.log:8`, `crates/server/tests/s3_bucket_list_location.rs:815`, `crates/server/tests/s3_bucket_list_location.rs:1221`. |
+| T4 Contribution | FAIL | Complete disposition of F1 is still owed under the review protocol: the three frozen findings describe that one unresolved defect; affected-path prior-art checking is complete; `gate-logs/T4-batch-review.log:13`, `AGENTS.md:221`, `review-prior-art.log:251`. |
+| T5 Judgment | NEEDS-HUMAN [impl] | Bound every SDK request and paginator wait — a stalled response can otherwise hang the new tests despite their raw-HTTP timeout; `crates/server/tests/s3_bucket_list_location.rs:258`, `crates/server/tests/s3_bucket_list_location.rs:275`, `AGENTS.md:196`. |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Accept the documented Alpha limits for the intended clients and deployments — a fixed owner, capped full scan, refused filters, and smoke coverage deferred to #735 still require product sign-off despite passing SDK tests; `docs/design/architecture/06-runtime-view.md:102`, `brief.md:80`, `brief.md:92`. |
+
+One implementation concern remains: the new SDK tests need bounded waits. The requested functionality passes independent red→green verification, the prior round's boundary fixes have executable coverage, and the prior-art investigation found no competing bucket-verb implementation. This report is advisory; it does not gate acceptance.
+
+**F1 — SDK test waits lack a deadline.** The client disables stalled-stream protection and supplies no operation timeout (`crates/server/tests/s3_bucket_list_location.rs:246`). Its paginator awaits `pages.next()` directly at line 275; direct ListBuckets and GetBucketLocation requests also await without an outer deadline at lines 729, 863, and 1133. The 30-second `HTTP_TIMEOUT` only bounds `exchange` at line 547, which those SDK requests bypass. A response that stalls can therefore leave a test waiting indefinitely, violating `AGENTS.md:196`. Configure an overall SDK operation timeout or wrap every SDK send/page wait in the existing timeout. Preserve the paginator's page-count bound as well. This is one concern, independently grounded in the target, matching all three entries in `gate-logs/T4-batch-review.log:13`. Successful SDK calls were exercised; a stalled-response experiment was not performed.
+
+**Verification evidence supports the functionality.** In the disposable target I stashed the tracked patch while keeping the new integration test, compiled and ran the red leg, then restored the patch and ran green. Red was **15 failed / 1 passed**, not 16 failures; the frozen gate's “16 test(s) ran red” counts executions. Green was **16 passed**. The wider gateway/validator run was **450 passed / 0 failed**. Formatting, docs lint, statics, conformance, and `git diff --check` passed independently (`review-reruns.log:2`). Reverse-application checking confirms the target still contains the supplied patch; no implementation edits were made.
+
+The frozen gate rows are adjudicated as follows. Instance-scoped wrappers were not invoked from the target, and their absence is not a defect.
+
+| Gate | Verdict | Evidence |
+|------|---------|----------|
+| C4-ci | PASS | Captured fmt, clippy, build, tests, dependency checks, conformance, and DST end in “all checks passed”; `gate-logs/C4-ci.log:5827`. Full CI was not independently repeated. |
+| C4-verify | PASS | Frozen 15 assertion failures / 1 guard pass become 16 passes, independently reproduced; `gate-logs/C4-verify.log:14`, `gate-logs/C4-verify.log:155`, `review-green.log:25`. |
+| C4-diff-cov | PASS | 253/261 instrumentable changed lines executed (96.9%); 241 changed lines were unscored, so this is not whole-diff coverage; `gate-logs/C4-diff-cov.log:623`. Not independently repeated. |
+| C5-mutants | N/A | Pending for the settled round, not an executed green result; no mutation result is claimed here; `check-gates.json:69`. |
+| T4-batch-review | FAIL | Three entries independently reduce to F1, still present in the target; `gate-logs/T4-batch-review.log:13`. |
+| T4-contribution | N/A | Contribution artifacts are absent by design; the substantive audit re-runs at publish; `gate-logs/T4-contribution.log:10`. |
+| host-tikv | PASS | Both requested feature-enabled clippy builds completed successfully; `gate-logs/host-tikv.log:114`, `gate-logs/host-tikv.log:213`. No live TiKV service test is claimed or required by this brief. |
+
+**Prior art and review boundaries are accounted for.** Default-branch commit history was queried separately for all 14 affected paths. All 26 closed/unmerged PRs returned by the repository search had their changed-file lists checked against those paths. Only #647 overlapped; its two overlapping patches concern segmented chunk maps, not bucket verbs (`review-prior-art.log:251`, `review-prior-art.log:278`). The history includes the ListObjects container-seam precedent and #668's capability migration (`review-prior-art.log:279`). This discharges the earlier prior-art uncertainty.
+
+Code citations are relative to `$PDCA_TARGET`; brief, gate, and reviewer-log citations are relative to this report's directory. The supplied target contains #1221 and supported both executable legs, so no stale-target caveat applies. No `INTEGRATION.md` was present. No external dependency named in the brief remains unexercised (`brief.md:96`). The reversed-scan wrapper increases the ordering test's ability to detect a missing sort; the primary tests still run through the real server, redb, and SDK. Existing tracked deferrals, including #735, remain settled and are not raised as new defects.
+
+<!-- pdca:leaf-complete -->

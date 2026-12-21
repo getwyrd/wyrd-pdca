@@ -1,0 +1,10 @@
+Assets: metadata/namespace, commit point, stored-object integrity and pending/retirement records; boundaries: Internet → S3 gateway (L1) → metadata (L4), with custodian GC lifetime protections affected indirectly (§14.1–§14.2).
+
+No security findings. This diff strengthens bucket-existence enforcement; no weakened defence or newly inaccurate threat-model boundary was identified.
+
+- Atomicity and reader safety remain intact: bucket pins join the existing create, overwrite and unlink batches, retaining lease guards and atomic retirement evidence (`crates/core/src/metadata/ops.rs:62`, `crates/core/src/metadata/ops.rs:181`, `crates/core/src/metadata/ops.rs:533`). Multipart Create and Complete retain their exact-byte preconditions through the shared helper (`crates/core/src/multipart/create.rs:687`, `crates/core/src/multipart/complete.rs:1926`). Rubric: §14.5 Torn write / half-commit observable and Premature GC; ADR-0015, ADR-0011 and ADR-0046.
+- Gateway checks remain fail-closed: authentication precedes dispatch; decoded-slash bucket aliases are rejected; bulk-delete integrity and parsing checks still precede deletion (`crates/gateway-s3/src/dispatch.rs:54`, `crates/gateway-s3/src/dispatch.rs:145`, `crates/gateway-s3/src/dispatch.rs:245`, `crates/gateway-s3/src/bulk_delete.rs:180`). Rubric: §14.4 Gateway tampering and §14.5 External-principal impersonation. No dependency, unsafe-code, credential-handling or transport changes widen exposure.
+- Abuse-case assertions remain substantive: rejected commits preserve objects and create no retirement evidence; HEAD distinguishes a missing container at the seam (`crates/server/tests/s3_bucket_existence.rs:724`, `crates/server/tests/s3_bucket_existence.rs:898`, `crates/server/tests/s3_bucket_existence.rs:1011`). Frozen `C4-ci.log` reports all nine bucket-existence tests and the CI gate passing. Seeded bucket-precondition DST remains explicitly deferred to #1226 (`crates/core/src/metadata.rs:115`), not a new finding (§14.6–§14.7).
+
+Reading review only; no build or test suite was run.
+<!-- pdca:leaf-complete -->

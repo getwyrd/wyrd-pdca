@@ -1,0 +1,26 @@
+# Adversarial review: #1245, CLI chunk ids leave the inode
+
+**Verdict: could not refute.** I tried to break the evidence, the fix and the verdict. Every attempt failed. Nothing here needs a human decision.
+
+## Evidence: re-ran red→green myself
+
+- `crates/server/tests/cli_chunk_ids_leave_the_inode.rs:83-218`: I copied the target into a scratch dir, built it and ran `cargo test -p wyrd-server --test cli_chunk_ids_leave_the_inode`. **Green: 5/5 pass.** Then I reverted only the production files (`crates/server/src`, `crates/core/src`, `.cargo`) and kept the new test. **Red: 5/5 fail**, with the same messages as `gate-logs/C4-verify.log`. Leg C fails at `:108` with `c re-minted a's chunk ids [10000000000000000, …01, …02]`, which is `(1<<64)|seq`. Legs A, B, D and L fail at `:68` because `a`/`w1` read 3000 bytes that are not their own. So the tests fail for the right reason (another object's fragments really replace the bytes), not because of a build error or a vacuous assertion. Not refuted.
+- Production path, not a copy: legs A–D call the public `cluster_store_put`/`cluster_store_get` directly. Leg L goes through argv `run(…)` (`:207`), and the red stdout `put ok: key=a inode=1 chunks=3 …` is `local_store_put`'s own `println!` (`crates/server/src/cli/put_get.rs:133-137`). The test's `open_cluster_meta` and the local put's `open_local_meta_redb` open the same `meta.redb` (`crates/server/src/cli/store.rs:13-14`, `:356`), so leg L's counter edit hits the store the CLI writes to. The brief asked for a unit test inside the module (`brief.md:48-51`). The integration test runs the same function with less test-only plumbing, so I count this as a deviation in form, not a defect.
+
+## Fix: tried to find an input that breaks it
+
+- **A mutant that still derives the epoch from the inode.** I replaced both call sites (`put_get.rs:108`, `store.rs:375`) with `epoch = inode_id | 1<<63`. That keeps every id ≥ 2^127 (so it looks like ADR-0019) but brings back the inode dependence. **All 5 legs go red**, and leg C reports `80000000000000010000000000000000…`. Leg C now re-puts the same key and bytes under the reused id (`:103-104`) and asserts that it got `a`'s id. That closes iteration 3's gap: a minter keyed on (inode, key) or (inode, key, data) would also fail it. Not refuted.
+- **Other minters that still derive from the inode.** The only production `next_id` sources are `ChunkIds` (`crates/server/src/lib.rs:510-518`, used by the gateway at `:299`/`:614` and the CLI at `put_get.rs:108`/`store.rs:375`). `write_new_object_placed` and `stream_write_data` have no other production callers with their own minter. Nothing decodes an inode from a chunk id: the only `>> 64` is the gRPC wire split (`crates/chunkstore-grpc/src/conv.rs:17`). Not refuted.
+- **Ids already on disk.** CLI objects written before the patch hold ids in `[2^64, 2^127)`. Every new id is ≥ 2^127 (`crates/server/src/lib.rs:532`, top bit set), so a new write can never re-mint an old live or orphaned id. Not refuted.
+- **One epoch per write instead of one per process.** Each CLI invocation calls `local_store_put`/`cluster_store_put` exactly once (`put_get.rs:79-89`, `:230-240`), so the number of epochs drawn per process is the same as ADR-0019's per-process model. The cross-minter residual (~2⁻⁶³ per pair) is the scheme's own. The brief puts it out of scope (`brief.md:62-67`), and it is a tracked deferral (#478, `docs/design/architecture/m4-first-deployment-blueprint.md:231-232`), so I don't raise it.
+- **Leg D's timing and its both-`Conflict` escape.** The hold matches the create commit by its dirent put (`:378-389`), not by position. Each hold is bounded by `timeout(WAIT, …)`, and the std `Mutex` guard is dropped before any await. The leg asserts W1 `Committed` (`:185`), W2 `Conflict` (`:187`), `get w1 = P`, and an exact list of dirents bound to the id (`:194`), not a count. A both-`Conflict` outcome fails it. Not refuted.
+- **Feature builds.** `cli.rs` no longer imports `ChunkId`. No remaining code in `cli.rs` or `cli/` names it, including the `#[cfg(feature = "fdb")]` arms that no gate compiles. The tikv/etcd arms pass in `gate-logs/host-tikv.log`. Not refuted.
+
+## Verdict: where the reviewer might have rationalized
+
+- `check-gates.json` reports C4-ci pass (the new file runs at `gate-logs/C4-ci.log:3344-3351`), C4-verify red→green 5/5 (reproduced above), and T4 review with 0 findings. I found no claim the evidence doesn't support. Two things I left alone because they are older than this patch: the `lib.rs:482-484`/`:523-525` docs still call cross-gateway id ranges "disjoint" (a probabilistic property, deferred to #478), and `segmented_shape_invariants.rs:744` has a stale `lib.rs:246-258` reference on a line this patch didn't change. Both are outside this diff's scope.
+- I found no stale description of inode-derived ids anywhere in the tree (`git grep` for `chunk_id_minter`, `inode << 64`, "inode-derived" and related wording returns nothing outside the patch's own past-tense notes). `.cargo/mutants.toml` no longer lists the `chunk_id_minter` exclusion.
+
+Summary: I attacked the red→green proof, an inode-derived mutant, other minters, ids already on disk, per-write epoch draws, leg D's ordering and its escape case, and feature-gated builds. None of them broke the fix.
+
+<!-- pdca:leaf-complete -->

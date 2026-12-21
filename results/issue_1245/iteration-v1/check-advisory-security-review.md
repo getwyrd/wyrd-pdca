@@ -1,0 +1,9 @@
+Assets: bulk fragments, metadata/chunk maps, and pending-lease/orphan identities; boundaries: CLI writes into metadata and D-server storage, with downstream custodian reclamation (§14.1–§14.2).
+
+No security findings or weakened defences identified. The patch strengthens fragment identity isolation within the existing ADR-0019 scheme.
+
+- `crates/server/src/cli/put_get.rs:113` and `crates/server/src/cli/store.rs:388` use the existing `ChunkIds` minter independently of the allocated inode. This removes deterministic fragment and ledger identity reuse, supporting §14.5 Torn write / half-commit observable and Premature GC. The write-phase ordering and atomic lease/inode guards remain intact. Cross-minter uniqueness retains the explicitly documented probabilistic assumption (`crates/server/src/lib.rs:487`).
+- The abuse-case assertions remain substantive (§14.6–§14.7): absent/stale counters preserve committed bytes (`crates/server/tests/cli_chunk_ids_leave_the_inode.rs:148`, `:163`); deleted-inode reuse produces no overlap with orphaned chunk IDs (`:222`); concurrent writers require W1 to commit its own bytes and W2 to conflict without a dirent (`:368`). The local CLI path separately asserts byte preservation (`crates/server/src/cli/tests.rs:497`). Frozen `C4-verify.log` records all four integration cases red before the fix and green afterward; `C4-ci.log` also records the local unit test passing.
+
+The advisory 25% diff-coverage result measures the server integration target without the local unit test and also reports three comment lines as misses. It does not establish a missing security regression. No new boundary, dependency, disclosure, or model contradiction was identified. Review used target source and frozen evidence only; no build or tests were run.
+<!-- pdca:leaf-complete -->

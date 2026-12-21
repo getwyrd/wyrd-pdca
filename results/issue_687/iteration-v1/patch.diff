@@ -1,0 +1,3835 @@
+diff --git a/.cargo/mutants.toml b/.cargo/mutants.toml
+index 2465ae3..652b9b2 100644
+--- a/.cargo/mutants.toml
++++ b/.cargo/mutants.toml
+@@ -28,8 +28,4 @@ exclude_re = [
+     # u128) occupy disjoint bit ranges, so `|`, `^`, and `+` are identical for
+     # every input.
+     'conv\.rs:24:33: replace \| with \^ in from_wire_chunk_id',
+-    # cli.rs:375 `(inode << 64) | seq` -> `^`: `inode << 64` and `seq` occupy
+-    # disjoint bit ranges (seq never reaches 2^64 within a process), so `|` and `^`
+-    # are identical for every minted id.
+-    'cli\.rs:375:45: replace \| with \^ in chunk_id_minter',
+ ]
+diff --git a/crates/core/src/inode_alloc.rs b/crates/core/src/inode_alloc.rs
+new file mode 100644
+index 0000000..1eac5e2
+--- /dev/null
++++ b/crates/core/src/inode_alloc.rs
+@@ -0,0 +1,496 @@
++//! The inode allocator and the startup seed of the counter it allocates from (issue #687).
++//!
++//! These are the only two writers of the persisted `meta:next_inode` counter
++//! ([`NEXT_INODE_KEY`]). They live in core so every write path (the CLI's local and cluster
++//! `put`, the S3 gateway's PUT and multipart Complete) and the deterministic simulator run
++//! the same code over any `MetadataStore`. Core has no async runtime (ADR-0009), so the
++//! allocator's clock and its wait between attempts come from the caller's
++//! [`AllocRuntime`], the way multipart Create takes its own
++//! ([`crate::multipart::create::CreateRuntime`]).
++//!
++//! # The counter is a hint, not a fact
++//!
++//! The counter says where the next free id probably is. Nothing here trusts it: it can be
++//! absent (a store an older gateway wrote, or one whose key was lost), stale or low (a
++//! restore, a recovery floor that missed a key, an operator's edit), or bytes that are not a
++//! number. Whatever it holds, an [`allocate`]:
++//!
++//! 1. **never returns an id whose `inode:` record exists when the allocation commits.** The
++//!    commit carries `require_absent(inode_key(id))` beside its compare-and-set on the
++//!    counter, so the check and the hand-out are one atomic step;
++//! 2. **never returns `0` (the root) and never wraps.** Ids run from [`FIRST_ID`] to
++//!    `u64::MAX - 1`. A counter at [`SPENT`] (`u64::MAX`) is the end of the id space, refused
++//!    with [`AllocError::Exhausted`] and left as it is;
++//! 3. **repairs the counter by use.** It starts from the counter, or from [`FIRST_ID`] when
++//!    the counter states no number it can trust, steps past every id whose record exists, and
++//!    commits the counter just past the id it hands out. A later allocation starts there, so
++//!    no allocation walks the same occupied ids twice. An unreadable counter is replaced the
++//!    same way, under a compare-and-set on the exact bytes read, and attributed on the audit
++//!    seam ([`seed_floor`] does the same);
++//! 4. **finishes within [`ALLOC_BUDGET_MILLIS`] on the caller's clock**, contended or not.
++//!
++//! # Why an id can be re-issued, and why that is safe
++//!
++//! An id whose object was deleted has no `inode:` record, so an allocation over a counter at
++//! or below it may hand it out again. Two writers can also be handed one id while the counter
++//! is damaged, both before either commits. Neither harms anything, because nothing durable is
++//! derived from the inode id any more:
++//!
++//! * chunk ids are coordination-free on every write path (ADR-0019: a random epoch over a
++//!   sequence, `server/src/lib.rs` `ChunkIds`), so two writers that share an inode id still
++//!   write disjoint fragment files, and a re-issued id never re-mints a chunk id that a
++//!   committed map, a `pending:` lease or the orphan ledger still names;
++//! * the create commit requires the inode key absent ([`crate::metadata::create_leased`]),
++//!   so of two writers sharing an id at most one commits and the other answers `Conflict`;
++//! * a reader or an overwriter that resolved a name acts on the record only while the name
++//!   still binds the id ([`crate::read::committed_inode`],
++//!   [`crate::write::commit_overwrite_bound`]), so an id re-issued after its name was deleted
++//!   never reaches that name's callers.
++//!
++//! What damage to the counter can still cost is a spurious `Conflict` for one of two writers
++//! handed the same id. That write is not acknowledged, so nothing acknowledged is lost. A
++//! writer that never reads this counter at all (a pre-#477 binary) is outside this module:
++//! fencing stale writers is ADR-0050 decision 2.
++
++use std::future::Future;
++
++use bytes::Bytes;
++use wyrd_traits::{CommitOutcome, MetadataStore, Result, WriteBatch};
++
++use crate::metadata::{inode_key, InodeId};
++
++/// The persisted counter both writers here share: the id the next allocation starts from.
++pub const NEXT_INODE_KEY: &[u8] = b"meta:next_inode";
++
++/// The lowest id an allocation hands out. `0` is the root inode, which no allocation may
++/// return.
++pub const FIRST_ID: InodeId = 1;
++
++/// The counter value that marks the id space as spent. It is never handed out: an allocation
++/// of it would have to store `u64::MAX + 1` as the next counter, which does not exist.
++pub const SPENT: InodeId = InodeId::MAX;
++
++/// How long one [`allocate`] may take, in milliseconds of the caller's clock, before it gives
++/// up with [`AllocError::Contended`].
++///
++/// A **wall-clock budget, not an attempt count** (#427): the counter is a single hot key, so a
++/// normal burst of N concurrent creates serialises one per round against it, and a fixed count
++/// would reject the (count + 1)-th writer as a "persistent conflict" though the backend is
++/// healthy. A time budget retries a contended allocation until it wins and keeps the error for
++/// a backend that cannot make progress. Over TiKV or FoundationDB every attempt is a network
++/// round trip (proposal 0015 §"Composition, not refactor" item 3).
++pub const ALLOC_BUDGET_MILLIS: u64 = 2_000;
++/// The first backoff after a lost compare-and-set.
++const BASE_BACKOFF_MILLIS: u64 = 2;
++/// The longest backoff between two attempts.
++const MAX_BACKOFF_MILLIS: u64 = 64;
++/// Cap on the backoff shift, so `1 << attempt` cannot overflow once the loop is bounded by
++/// time (2 ms << 5 is 64 ms, which already reaches [`MAX_BACKOFF_MILLIS`]).
++const MAX_BACKOFF_SHIFT: u32 = 5;
++
++/// How many compare-and-set attempts [`seed_floor`] makes before it gives up and leaves the
++/// counter to the allocator.
++const SEED_ATTEMPTS: u32 = 8;
++
++/// The caller's runtime, which core does not have (ADR-0009): the clock the allocation budget
++/// is measured on, and the wait between attempts.
++///
++/// **One clock per lifecycle.** The budget of one allocation is that allocation's whole
++/// lifecycle: it is read once to set the deadline and then compared against the same source.
++/// Nothing the allocation writes is stamped with it. A production caller passes its runtime's
++/// monotonic clock (tokio's, which madsim virtualises under the simulator); the simulator
++/// passes madsim's.
++pub trait AllocRuntime {
++    /// Milliseconds on the caller's monotonic clock. Only differences between two readings
++    /// are used, so the origin is the caller's choice.
++    fn now_millis(&mut self) -> u64;
++
++    /// Wait `millis` milliseconds before the next attempt.
++    fn wait(&mut self, millis: u64) -> impl Future<Output = ()> + Send;
++}
++
++/// An [`allocate`] that handed out no id.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum AllocError {
++    /// Every id up to `u64::MAX - 1` is spent: the counter is at [`SPENT`], or every id from
++    /// the counter up to the end of the space has a record. The id space never wraps, so this
++    /// is permanent for the store.
++    Exhausted,
++    /// The allocation did not commit within its budget: the counter kept moving under it, or
++    /// the walk past occupied ids took the whole budget. What the walk passed is kept in the
++    /// counter, so the next allocation starts past it.
++    Contended {
++        /// The budget that was spent, in milliseconds.
++        budget_millis: u64,
++    },
++}
++
++impl std::fmt::Display for AllocError {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            AllocError::Exhausted => write!(
++                f,
++                "alloc_inode: the inode id space is exhausted (every id below {SPENT} is spent); \
++                 it never wraps, so no new object can be created in this store"
++            ),
++            AllocError::Contended { budget_millis } => write!(
++                f,
++                "alloc_inode: could not allocate an inode within {budget_millis} ms of \
++                 contention (persistent metadata conflict)"
++            ),
++        }
++    }
++}
++
++impl std::error::Error for AllocError {}
++
++/// The counter's value when it is a number this module wrote: ASCII digits only, read as a
++/// `u64`. Anything else (absent bytes aside) states nothing.
++///
++/// One grammar for both writers, so the allocator and the seed can never disagree about
++/// whether the same bytes are a number. It is stricter than `str::parse::<u64>`, which also
++/// takes a leading `+`: no writer of this key emits one, so such bytes are damage, and
++/// treating them as unreadable only costs a walk from [`FIRST_ID`].
++fn parse_counter(bytes: &[u8]) -> Option<InodeId> {
++    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
++        return None;
++    }
++    std::str::from_utf8(bytes).ok()?.parse().ok()
++}
++
++/// Allocate an inode id from the persisted counter (see the module docs for what it
++/// guarantees whatever the counter holds).
++///
++/// Each attempt reads the counter, walks from where it points (or from [`FIRST_ID`] when it
++/// holds no number) to the first id whose `inode:` record is absent, and commits, in one
++/// batch, the counter's compare-and-set on the bytes it read, `require_absent` on that id's
++/// record, and the counter just past it. A lost compare-and-set backs off (capped
++/// exponential) and retries until [`ALLOC_BUDGET_MILLIS`] is spent.
++///
++/// # Errors
++///
++/// [`AllocError::Exhausted`] at the end of the id space, [`AllocError::Contended`] when the
++/// budget ran out, and any store error as the store raised it. A commit whose result is
++/// unknown is returned as it is, never retried: the id it would have handed out is simply
++/// not used, which costs nothing.
++pub async fn allocate(
++    meta: &impl MetadataStore,
++    runtime: &mut impl AllocRuntime,
++) -> Result<InodeId> {
++    let deadline = runtime.now_millis().saturating_add(ALLOC_BUDGET_MILLIS);
++    let mut witness = DamageWitness::new(CounterWriter::Allocation);
++    let mut attempt: u32 = 0;
++    loop {
++        let current = meta.get(NEXT_INODE_KEY).await?;
++        witness.observe(current.as_ref());
++        let start = match current.as_deref() {
++            Some(bytes) => parse_counter(bytes).map_or(FIRST_ID, |next| next.max(FIRST_ID)),
++            None => FIRST_ID,
++        };
++        let id = match first_free(meta, runtime, start, deadline).await? {
++            Probe::Free(id) => id,
++            Probe::Exhausted { walked } => {
++                // Keep what the walk learned, so the next allocation fails at once instead of
++                // walking the same occupied ids. A counter already at the end is left as it is.
++                if walked {
++                    advance(meta, &current, &mut witness, None, SPENT).await?;
++                }
++                witness.finish();
++                return Err(AllocError::Exhausted.into());
++            }
++            Probe::OutOfTime { next } => {
++                advance(meta, &current, &mut witness, None, next).await?;
++                witness.finish();
++                return Err(AllocError::Contended {
++                    budget_millis: ALLOC_BUDGET_MILLIS,
++                }
++                .into());
++            }
++        };
++        // `first_free` never answers `SPENT`, so the successor exists.
++        let next = id + 1;
++        if advance(meta, &current, &mut witness, Some(id), next).await? == CommitOutcome::Committed
++        {
++            return Ok(id);
++        }
++        // Lost the compare-and-set, or the id's record appeared: back off (capped), but give
++        // up once a backoff would run past the budget. That is a backend that cannot make
++        // progress, not ordinary contention.
++        let backoff = BASE_BACKOFF_MILLIS
++            .saturating_mul(1u64 << attempt.min(MAX_BACKOFF_SHIFT))
++            .min(MAX_BACKOFF_MILLIS);
++        if runtime.now_millis().saturating_add(backoff) >= deadline {
++            break;
++        }
++        runtime.wait(backoff).await;
++        attempt = attempt.saturating_add(1);
++    }
++    witness.finish();
++    Err(AllocError::Contended {
++        budget_millis: ALLOC_BUDGET_MILLIS,
++    }
++    .into())
++}
++
++/// Where the walk from the counter ended.
++enum Probe {
++    /// The first id at or above the start whose record is absent.
++    Free(InodeId),
++    /// The walk reached [`SPENT`]. `walked` is whether it passed any occupied id on the way.
++    Exhausted { walked: bool },
++    /// The budget ran out mid-walk; every id below `next` (from the start) has a record.
++    OutOfTime { next: InodeId },
++}
++
++/// Walk from `start` to the first id whose `inode:` record is absent, checking the budget
++/// after every occupied id.
++async fn first_free(
++    meta: &impl MetadataStore,
++    runtime: &mut impl AllocRuntime,
++    start: InodeId,
++    deadline: u64,
++) -> Result<Probe> {
++    let mut id = start;
++    loop {
++        if id == SPENT {
++            return Ok(Probe::Exhausted { walked: id > start });
++        }
++        if meta.get(&inode_key(id)).await?.is_none() {
++            return Ok(Probe::Free(id));
++        }
++        id += 1;
++        if runtime.now_millis() >= deadline {
++            return Ok(Probe::OutOfTime { next: id });
++        }
++    }
++}
++
++/// Move the counter from `current` (the bytes read, or absent) to `next`, under a
++/// compare-and-set on exactly what was read, and, when `claim` names an id, with that id's
++/// `inode:` record required absent in the same batch. Reports an unreadable `current` on the
++/// audit seam with what happened to it.
++async fn advance(
++    meta: &impl MetadataStore,
++    current: &Option<Bytes>,
++    witness: &mut DamageWitness,
++    claim: Option<InodeId>,
++    next: InodeId,
++) -> Result<CommitOutcome> {
++    let mut batch = guarded(current);
++    if let Some(id) = claim {
++        batch = batch.require_absent(inode_key(id));
++    }
++    let batch = batch.put(NEXT_INODE_KEY.to_vec(), next.to_string().into_bytes());
++    let outcome = meta.commit(batch).await?;
++    witness.resolved(current.as_ref(), next, outcome);
++    Ok(outcome)
++}
++
++/// A batch that lands only while the counter still holds exactly `current`.
++fn guarded(current: &Option<Bytes>) -> WriteBatch {
++    match current {
++        Some(bytes) => WriteBatch::new().require(NEXT_INODE_KEY.to_vec(), bytes.clone()),
++        None => WriteBatch::new().require_absent(NEXT_INODE_KEY.to_vec()),
++    }
++}
++
++/// Raise the persisted counter so the next [`allocate`] starts at or above `floor`: the seed
++/// `Gateway::recover` runs at startup, with `floor` one past the highest id the `inode:`
++/// records name (`metadata::high_water_marks`).
++///
++/// Monotone: it only ever raises a readable counter, under a compare-and-set on the bytes it
++/// read, so a concurrent allocator already past `floor` wins and is left alone. An absent
++/// counter is set to `floor`. An unreadable one is replaced with `floor` and attributed on the
++/// audit seam (`wyrd.metadata.recovery.audit`) with the bytes it held and what happened to
++/// them, because a repair that destroys evidence without recording it is not attributable.
++///
++/// **Bounded.** It makes at most [`SEED_ATTEMPTS`] compare-and-set attempts, with no wait
++/// between them, and then returns `Ok(())` with the counter as the last read left it. Giving
++/// up costs nothing an allocation relies on: the allocator neither trusts the counter nor
++/// fails on bytes it cannot read, so the first allocation once the contention ends walks past
++/// every occupied id and repairs the counter itself. The seed is a starting point that saves
++/// that walk, not a safety property. It is total over the counter's bytes for the same reason
++/// recovery is total over the `inode:` records (issue #652): an `Err` here would stop the
++/// gateway from starting, which costs every healthy object its availability.
++///
++/// # Errors
++///
++/// Only a store error, as the store raised it.
++pub async fn seed_floor(meta: &impl MetadataStore, floor: InodeId) -> Result<()> {
++    // Never persist a counter below the first id: `0` is the root, which no allocation hands
++    // out. `floor` is `max_inode + 1` (>= 1) from every caller in the tree, so this only binds
++    // a hypothetical `floor == 0`.
++    let repair_to = floor.max(FIRST_ID);
++    let mut witness = DamageWitness::new(CounterWriter::Recovery);
++    for _ in 0..SEED_ATTEMPTS {
++        let current = meta.get(NEXT_INODE_KEY).await?;
++        witness.observe(current.as_ref());
++        // An absent counter means "start at the first id", the allocator's own reading. Bytes
++        // that do not parse state nothing, so they never satisfy the floor and are replaced.
++        let have = match current.as_deref() {
++            Some(bytes) => parse_counter(bytes),
++            None => Some(FIRST_ID),
++        };
++        if have.is_some_and(|have| have >= floor) {
++            return Ok(());
++        }
++        let batch = guarded(&current).put(NEXT_INODE_KEY.to_vec(), repair_to.to_string());
++        let outcome = meta.commit(batch).await?;
++        witness.resolved(current.as_ref(), repair_to, outcome);
++        if outcome == CommitOutcome::Committed {
++            return Ok(());
++        }
++        // Lost the race with a concurrent writer of the counter: re-read and re-check the
++        // floor. The writer that won wrote a value, so the next pass either clears the floor
++        // or compare-and-sets against those bytes.
++    }
++    witness.finish();
++    tracing::warn!(
++        target: "wyrd.metadata.recovery",
++        action = "next-inode-seed-gave-up",
++        floor,
++        attempts = SEED_ATTEMPTS,
++        "startup recovery could not raise the inode counter to its floor within its attempts: \
++         the counter keeps moving under it. The gateway starts anyway; the allocator does not \
++         trust the counter and repairs it on first use",
++    );
++    Ok(())
++}
++
++/// How many bytes of an unreadable counter the audit event quotes.
++///
++/// A repair records what it replaced, but the seam imposes no ceiling on a value's size
++/// (`crates/traits/src/lib.rs`, `MetadataStore`), so the quote is bounded: enough to
++/// recognise a torn counter, never enough for a damaged value to become a log flood. The full
++/// length is reported beside it.
++const DAMAGED_COUNTER_QUOTE_BYTES: usize = 64;
++
++/// The `outcome` when startup recovery's compare-and-set replaced the unreadable bytes.
++const COUNTER_REPLACED: &str = "replaced-by-this-recovery";
++/// The `outcome` when an allocation's compare-and-set replaced the unreadable bytes.
++const COUNTER_REPLACED_BY_ALLOCATION: &str = "replaced-by-this-allocation";
++/// The `outcome` when the bytes were gone at the writer's next read: another writer replaced
++/// them first, so this writer named what it read and changed nothing. Reported distinctly
++/// because an audit record claiming a destructive repair that did not happen sends an
++/// operator looking for a write no one made.
++const COUNTER_SUPERSEDED: &str = "superseded-by-a-concurrent-writer";
++/// The `outcome` when the writer gave up with the bytes still in place: its compare-and-sets
++/// kept losing and the bytes were still there at its last read. The next allocation repairs
++/// them.
++const COUNTER_LEFT_IN_PLACE: &str = "left-in-place-under-contention";
++
++/// Which of the two counter writers met an unreadable value.
++#[derive(Debug, Clone, Copy)]
++enum CounterWriter {
++    Recovery,
++    Allocation,
++}
++
++impl CounterWriter {
++    fn name(self) -> &'static str {
++        match self {
++            CounterWriter::Recovery => "recovery",
++            CounterWriter::Allocation => "allocation",
++        }
++    }
++
++    fn replaced(self) -> &'static str {
++        match self {
++            CounterWriter::Recovery => COUNTER_REPLACED,
++            CounterWriter::Allocation => COUNTER_REPLACED_BY_ALLOCATION,
++        }
++    }
++}
++
++/// Attributes each unreadable counter value a writer reads **once**, with what actually
++/// happened to it, after it is known: replaced by this writer's own compare-and-set, gone by
++/// the writer's next read (another writer replaced it), or still there when the writer gave
++/// up. Attributing before the commit resolves would have a losing writer claim a repair it
++/// never made, and attributing every lost attempt would hand an operator several repair
++/// obligations for one stored value.
++struct DamageWitness {
++    writer: CounterWriter,
++    /// An unreadable value this writer tried to replace and lost, with the value it tried to
++    /// write, until its fate is known.
++    pending: Option<(Bytes, InodeId)>,
++}
++
++impl DamageWitness {
++    fn new(writer: CounterWriter) -> Self {
++        Self {
++            writer,
++            pending: None,
++        }
++    }
++
++    /// Record a fresh read of the counter: a pending value that is no longer there was
++    /// replaced by someone else.
++    fn observe(&mut self, current: Option<&Bytes>) {
++        if let Some((bytes, repair_to)) = self.pending.take() {
++            if current == Some(&bytes) {
++                self.pending = Some((bytes, repair_to));
++            } else {
++                attribute_unreadable_next_inode(&bytes, repair_to, self.writer, COUNTER_SUPERSEDED);
++            }
++        }
++    }
++
++    /// Record how a compare-and-set over `current` resolved.
++    fn resolved(&mut self, current: Option<&Bytes>, repair_to: InodeId, outcome: CommitOutcome) {
++        let Some(bytes) = current.filter(|bytes| parse_counter(bytes).is_none()) else {
++            return;
++        };
++        match outcome {
++            CommitOutcome::Committed => {
++                self.pending = None;
++                attribute_unreadable_next_inode(
++                    bytes,
++                    repair_to,
++                    self.writer,
++                    self.writer.replaced(),
++                );
++            }
++            CommitOutcome::Conflict => self.pending = Some((bytes.clone(), repair_to)),
++        }
++    }
++
++    /// The writer is done: a value still pending was left where it was.
++    fn finish(&mut self) {
++        if let Some((bytes, repair_to)) = self.pending.take() {
++            attribute_unreadable_next_inode(&bytes, repair_to, self.writer, COUNTER_LEFT_IN_PLACE);
++        }
++    }
++}
++
++/// Attribute a `meta:next_inode` value that does not parse, on the durability plane's audit
++/// seam: the seam and shape the recovery walk of the `inode:` namespace uses for a row it
++/// cannot account for (`metadata::high_water_marks`).
++///
++/// The key and the quoted bytes are rendered with [`slice::escape_ascii`] rather than
++/// `String::from_utf8_lossy`: lossy rendering maps every invalid byte onto one replacement
++/// character, so two different damaged values print the same and the operator cannot tell
++/// which store state the event describes. Escaping is injective.
++fn attribute_unreadable_next_inode(
++    value: &[u8],
++    repair_to: InodeId,
++    writer: CounterWriter,
++    outcome: &str,
++) {
++    let quote = &value[..value.len().min(DAMAGED_COUNTER_QUOTE_BYTES)];
++    tracing::warn!(monotonic_counter.recovery_unreadable_inode_counter = 1_u64);
++    tracing::warn!(
++        target: "wyrd.metadata.recovery.audit",
++        action = "unreadable-next-inode-counter",
++        key = %NEXT_INODE_KEY.escape_ascii(),
++        unreadable = %quote.escape_ascii(),
++        unreadable_len = value.len(),
++        repair_to,
++        writer = writer.name(),
++        outcome,
++        "the persisted inode counter does not parse as a u64: it is attributed here with the \
++         bytes it held and the value that replaces them, and `outcome` says whether this \
++         writer replaced them, a concurrent writer got there first, or they were left for the \
++         next allocation. One damaged key neither stops the gateway from starting nor leaves \
++         it write-dead",
++    );
++}
+diff --git a/crates/core/src/lib.rs b/crates/core/src/lib.rs
+index 36ee10e..c0efcc9 100644
+--- a/crates/core/src/lib.rs
++++ b/crates/core/src/lib.rs
+@@ -9,6 +9,7 @@
+ #![forbid(unsafe_code)]
+ 
+ pub mod erasure;
++pub mod inode_alloc;
+ pub mod metadata;
+ pub mod multipart;
+ pub mod placement;
+diff --git a/crates/core/src/metadata/inode.rs b/crates/core/src/metadata/inode.rs
+index 4e516e4..a269adc 100644
+--- a/crates/core/src/metadata/inode.rs
++++ b/crates/core/src/metadata/inode.rs
+@@ -255,3 +255,42 @@ pub struct DirentRecord {
+     /// The inode this name resolves to.
+     pub inode: InodeId,
+ }
++
++/// A name's binding to an inode id, as a commit that acts on the id the name resolved to pins
++/// it (issue #687): the commit requires the dirent's exact bytes ([`NamePin::require`]), so it
++/// lands only while the name still binds that id. The staged publication's supersede flip pins
++/// the dirent the same way (`staged_publication.rs`, `RootTarget::Supersede`), and [`unlink`]
++/// pins the dirent bytes it read.
++///
++/// Without it, a commit that requires only the record it read under the id can land on another
++/// object: the name is deleted, the id is handed out again (a counter at or below a deleted id
++/// re-issues it), and the record read under the old name is the new object's. The dirent's
++/// bytes carry nothing but the id, so this pin says only that the name binds the id now. The
++/// commit pairs it with the exact bytes of the record it read, and the two together say the
++/// name binds the id **and** the id holds that record, at the commit.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct NamePin {
++    key: Vec<u8>,
++    id: InodeId,
++}
++
++impl NamePin {
++    /// The pin of `name` under `parent` binding `id`.
++    pub fn new(parent: InodeId, name: &str, id: InodeId) -> Self {
++        Self {
++            key: dirent_key(parent, name),
++            id,
++        }
++    }
++
++    /// The inode id the name is pinned to.
++    pub fn id(&self) -> InodeId {
++        self.id
++    }
++
++    /// `batch` requiring the dirent to bind exactly [`id`](Self::id): the bytes every writer of
++    /// a dirent stores for it ([`create`], [`create_leased`]).
++    pub fn require(&self, batch: WriteBatch) -> WriteBatch {
++        batch.require(self.key.clone(), encode(&DirentRecord { inode: self.id }))
++    }
++}
+diff --git a/crates/core/src/metadata/ops.rs b/crates/core/src/metadata/ops.rs
+index e03800d..8b457cd 100644
+--- a/crates/core/src/metadata/ops.rs
++++ b/crates/core/src/metadata/ops.rs
+@@ -1,4 +1,5 @@
+ use super::*;
++use wyrd_traits::ScanPage;
+ 
+ /// Atomically create an inode and the dirent that names it. Fails with
+ /// [`CommitOutcome::Conflict`] if the name (or the inode id) already exists, so a
+@@ -498,10 +499,21 @@ pub fn overwrite_modified(
+ /// the lease guards toward the batch budget, so an overwrite whose bucket record is gone by the
+ /// commit answers `Conflict` and writes nothing — no new chunk map, no grace record, no
+ /// obligation. `None` for an overwrite made in no bucket.
++///
++/// **The name.** `binding` is the name the overwrite resolved `id` from, as read (issue #687):
++/// the dirent's exact binding is required in the same batch ([`NamePin::require`]), beside the
++/// exact `prior` bytes and counted with them toward the batch budget, so an overwrite whose name
++/// no longer binds `id` by the commit answers `Conflict` and writes nothing. That is what keeps
++/// an overwrite off another object when the name was deleted and `id` handed out again between
++/// the resolve and the read of `prior`: `prior` is then the new object's record, and its exact
++/// bytes alone would let the commit land on it. The staged supersede flip pins both the same
++/// way (`staged_publication.rs`). `None` for a caller that holds `id` by some other means than
++/// resolving a name. A pin naming another id than `id` is refused before anything is read.
+ #[allow(clippy::too_many_arguments)]
+ pub async fn commit_chunk_map_superseding_leased(
+     store: &impl MetadataStore,
+     bucket: Option<&BucketPin>,
++    binding: Option<&NamePin>,
+     id: InodeId,
+     prior: &InodeRecord,
+     chunk_map: Vec<ChunkRef>,
+@@ -512,6 +524,12 @@ pub async fn commit_chunk_map_superseding_leased(
+     meta: &ObjectMeta,
+ ) -> Result<CommitOutcome> {
+     const OPERATION: &str = "commit_chunk_map_superseding_leased";
++    if let Some(pinned) = binding.map(NamePin::id).filter(|pinned| *pinned != id) {
++        return Err(format!(
++            "{OPERATION}: the name pin binds inode {pinned}, but the overwrite names inode {id}"
++        )
++        .into());
++    }
+     let retirement = retirement::judge(store, OPERATION, id, prior).await?;
+     let modified = overwrite_modified(id, prior.modified, meta.modified)?;
+     let Some(guards) = live_lease_guards(store, pending_chunks, now_millis).await? else {
+@@ -530,7 +548,11 @@ pub async fn commit_chunk_map_superseding_leased(
+         modified,
+     };
+     let key = inode_key(id);
+-    let mut batch = in_bucket(bucket, WriteBatch::new())
++    let pinned = match binding {
++        Some(binding) => binding.require(in_bucket(bucket, WriteBatch::new())),
++        None => in_bucket(bucket, WriteBatch::new()),
++    };
++    let mut batch = pinned
+         .require(key.clone(), encode(prior))
+         .put(key, encode(&next));
+     for (pk, pv) in guards {
+@@ -561,6 +583,9 @@ fn in_bucket(bucket: Option<&BucketPin>, batch: WriteBatch) -> WriteBatch {
+     }
+ }
+ 
++/// The prefix every [`inode_key`] starts with.
++const INODE_PREFIX: &[u8] = b"inode:";
++
+ /// Parse the inode id out of an `inode:<id>` key (the inverse of [`inode_key`]).
+ fn parse_inode_key(key: &[u8]) -> Option<InodeId> {
+     std::str::from_utf8(key)
+@@ -626,18 +651,37 @@ fn attribute_unaccounted_inode_row(action: &str, key: &[u8], detail: impl std::f
+     );
+ }
+ 
++/// How many `inode:` rows one page of [`high_water_marks`]'s walk asks for. The store clamps
++/// a page to its own cap, so a store whose cap is lower gets smaller pages, never a refusal.
++const INODE_PAGE_LIMIT: usize = 1024;
++
+ /// The high-water mark of the persisted **inode allocator** over the stored metadata: the
+ /// largest inode id the `inode:` namespace still names.
+ ///
+ /// A gateway allocates inode ids from the shared, persisted `meta:next_inode` counter
+-/// (`server::cli::alloc_inode`); on a restart over a **non-empty** store — or an in-place
+-/// upgrade from a store an older single-process gateway wrote with no such counter — that
+-/// counter must resume *above* everything already on disk. Otherwise a new-key PUT reuses a
+-/// committed inode id, which [`create`]'s `require_absent` on the inode key turns into a
+-/// bogus "concurrent writer won" conflict (issue #364 durability finding 1). This walk
+-/// supplies the mark so `Gateway::recover` can seed the counter
+-/// (`crates/server/src/lib.rs:133-141`). An empty store yields `0` and allocation starts at
+-/// 1, unchanged.
++/// ([`crate::inode_alloc::allocate`]). On a restart over a **non-empty** store, or an in-place
++/// upgrade from a store an older single-process gateway wrote with no such counter, that counter
++/// should resume *above* everything already on disk. This walk supplies the mark, and
++/// `Gateway::recover` seeds the counter one past it ([`crate::inode_alloc::seed_floor`]). An
++/// empty store yields `0` and allocation starts at 1, unchanged.
++///
++/// **The mark is a starting point, not a safety property** (issue #687). The allocator never
++/// hands out an id whose `inode:` record exists, whatever the counter holds: it walks past
++/// occupied ids and requires the record absent in the commit that hands the id out. A mark
++/// that is too low therefore costs the first allocations a walk past the ids it missed, never a
++/// collision with a live object. That is what lets this walk read the namespace in bounded
++/// pages instead of one complete `scan`.
++///
++/// **Paged** ([`MetadataStore::scan_page`], [`INODE_PAGE_LIMIT`] rows a page). `scan` is
++/// complete-or-fail-loud at the store's cap ([`wyrd_traits::SCAN_CAP`], 2^20 rows), so a store
++/// with more objects than that could not finish recovery at all, and a gateway that cannot
++/// finish recovery never starts. Pages give no snapshot: a key inserted behind the cursor while
++/// the walk runs may be missed (the paging contract's clause 4). Such a key was written by a
++/// live writer that took its id from the counter as it then stood, and the allocator's own
++/// checks keep every later allocation off it, so missing it is harmless. Every page is checked
++/// before it is used ([`checked_inode_page`]): no longer than asked for, and advancing the walk,
++/// so a store that broke either promise fails the walk rather than reading past its budget or
++/// looping forever.
+ ///
+ /// **It is total over the content it walks: no arrangement of stored records makes it
+ /// refuse** (issue #652). `Gateway::recover` runs it *before the gateway serves anything*,
+@@ -648,8 +692,7 @@ fn attribute_unaccounted_inode_row(action: &str, key: &[u8], detail: impl std::f
+ /// * The mark comes from each row's **key**, read *before* the value beside it is looked at,
+ ///   so a record this walk cannot read **still contributes its own floor**. The two legal
+ ///   answers for an unreadable record are *fail closed for that record* or *contribute its
+-///   true floor* — never a quiet zero, which is the one answer an allocator would trust and
+-///   act on.
++///   true floor* — never a quiet zero.
+ /// * A value this walk cannot account for is **attributed**
+ ///   ([`attribute_unaccounted_inode_row`], above) and the walk **continues**, instead of
+ ///   `?`-propagating: bytes that do not decode at all, and a structurally valid **segmented**
+@@ -660,74 +703,128 @@ fn attribute_unaccounted_inode_row(action: &str, key: &[u8], detail: impl std::f
+ ///   (`crates/custodian/src/gc.rs:378-382`), for the reason its module doc gives at
+ ///   `gc.rs:22-31`: "the one object's fault is contained: it is attributed, and the walk —
+ ///   and every other object's protection — continues".
+-/// * A fault that is **not** a record's own — the `scan` itself failing — still propagates
+-///   (`?`). A walk that cannot read the metadata store has no mark at all, and containing
+-///   that as "one record is unreadable" would be the wrong answer for every record in it
+-///   (the split `gc.rs:355-359` already draws).
+-///
+-/// One residual is **not** this walk's to close, and predates it: a store that already holds
+-/// `inode:<u64::MAX>` names an id with **no successor**, so the floor its caller derives
+-/// (`mark + 1`, `crates/server/src/lib.rs:141`) saturates and the allocator is left at the
+-/// ceiling with `alloc_inode`'s `id + 1` unguarded (`crates/server/src/cli.rs:1662`). That is
+-/// the *exhausted allocator*, not an unreadable record: the mark has always come from the key
+-/// ([`parse_inode_key`]), so a perfectly decodable record at that key reaches the identical
+-/// state on this tree today. Making the allocator fail closed there rather than wrap is
+-/// allocator safety and belongs to the function that hands ids out —
+-/// deferred: getwyrd/wyrd#687.
++/// * A fault that is **not** a record's own — a page read failing, or a page that breaks the
++///   paging contract — still propagates (`?`). A walk that cannot read the metadata store has
++///   no mark at all, and containing that as "one record is unreadable" would be the wrong
++///   answer for every record in it (the split `gc.rs:355-359` already draws).
++///
++/// A store that holds `inode:<u64::MAX>` names an id with **no successor**. The floor its
++/// caller derives (`mark + 1`, saturating) is then `u64::MAX`, the allocator's
++/// [`crate::inode_alloc::SPENT`], and the next allocation answers
++/// [`crate::inode_alloc::AllocError::Exhausted`] instead of wrapping to the root inode. The mark
++/// has always come from the key ([`parse_inode_key`]), so a decodable record at that key
++/// reaches the same state as an unreadable one.
+ ///
+ /// **There is no chunk-id mark, deliberately — it is not to be restored, re-derived or
+ /// wired** (issue #652). This function used to return one beside the inode mark, and
+ /// `Gateway::recover` bound it to a discarded, unused name. Both halves were written by the
+ /// *same* commit, `fdd34f1` (#487, 2026-07-08): before it, `mint_chunk_id` was a plain
+-/// counter from 0 and `recover` genuinely consumed the floor; after it, chunk ids are
+-/// `(epoch << 64) | seq` over a per-gateway random epoch whose top bit is set, so every
++/// counter from 0 and `recover` genuinely consumed the floor; after it, the gateway's chunk ids
++/// are `(epoch << 64) | seq` over a per-process random epoch whose top bit is set, so every
+ /// minted id is ≥ 2^127, two processes draw disjoint ranges with no shared counter, and the
+-/// sequence is seeded from nothing (`crates/server/src/lib.rs`, `ChunkIds`, ADR-0019).
+-/// The cluster path never needed it either: `server::cli::chunk_id_minter` mints
+-/// `(inode_id << 64) | seq` with `inode_id ≥ 1`, so every id it produces is ≥ 2^64
+-/// (`crates/server/src/cli.rs:1809-1816`). Nothing in the tree mints into the `< 2^64` space
+-/// the old mark recovered, so there is no consumer to wire it to — and a number nobody reads
+-/// is not a safety property. Removing it also removes the two further complete scans
+-/// (`pending:`, `orphan:`) whose only product was that discarded value, and with them the
+-/// last reason for this walk to resolve any record's chunk map at all.
++/// sequence is seeded from nothing (`crates/server/src/lib.rs`, `ChunkIds`, ADR-0019). Since
++/// #687 the CLI's `put` paths mint under the same scheme instead of deriving ids from the inode,
++/// so nothing in the tree mints into the `< 2^64` space the old mark recovered, and there is no
++/// consumer to wire it to — a number nobody reads is not a safety property. Removing it also
++/// removed the two further complete scans (`pending:`, `orphan:`) whose only product was that
++/// discarded value, and with them the last reason for this walk to resolve any record's chunk
++/// map at all.
+ pub async fn high_water_marks(store: &impl MetadataStore) -> Result<InodeId> {
+     let mut max_inode: InodeId = 0;
+-    for (key, value) in store.scan(b"inode:").await? {
+-        // The KEY first and unconditionally: the mark must never depend on anything this
+-        // walk might fail to read out of the value beside it.
+-        let Some(id) = parse_inode_key(&key) else {
+-            // A row under this prefix that is not `inode:<id>` names no id the allocator
+-            // can mint ([`inode_key`] is the sole writer of the prefix and ids are `u64`),
+-            // so skipping it cannot put the mark below a live id — but it is still a row
+-            // this walk cannot account for, so it is named rather than dropped in silence.
+-            //
+-            // Named ONCE, then the row is done: whatever its value holds, no id inside it
+-            // could raise the mark, so reading it further could only add a second event and
+-            // a second counter tick for one stored row — one repair obligation per row.
+-            attribute_unaccounted_inode_row(
+-                UNPARSABLE_INODE_KEY,
+-                &key,
+-                "not an `inode:<id>` key, so it names no recoverable id",
+-            );
+-            continue;
++    let mut after: Option<Vec<u8>> = None;
++    loop {
++        let (page, next) = checked_inode_page(store, after.as_deref()).await?;
++        let resume = match (&next, page.last()) {
++            (Some(_), Some((last, _))) => Some(last.clone()),
++            _ => None,
+         };
+-        max_inode = max_inode.max(id);
+-        // The VALUE is read ONLY to attribute what this walk cannot account for — never to
+-        // derive the mark. Startup is the one pass that sees every record, so a record no
+-        // reader can decode, and one whose chunk map this build has no resolver for, are
+-        // both named here instead of surfacing later as one object's unexplained failure.
+-        // Failing on either, as this walk used to, is what let one record stop the gateway.
+-        match decode::<InodeRecord>(&value) {
+-            Ok(record) if record.chunk_map.as_flat().is_none() => attribute_unaccounted_inode_row(
+-                UNRESOLVED_SEGMENTED_ROOT,
+-                &key,
+-                ChunkMapError::SegmentedMapUnsupported {
+-                    operation: "high_water_marks",
+-                },
+-            ),
+-            Ok(_) => {}
+-            Err(fault) => attribute_unaccounted_inode_row(UNDECODABLE_INODE_RECORD, &key, fault),
++        for (key, value) in page {
++            // The KEY first and unconditionally: the mark must never depend on anything this
++            // walk might fail to read out of the value beside it.
++            let Some(id) = parse_inode_key(&key) else {
++                // A row under this prefix that is not `inode:<id>` names no id the allocator
++                // can mint ([`inode_key`] is the sole writer of the prefix and ids are `u64`),
++                // so skipping it cannot put the mark below a live id — but it is still a row
++                // this walk cannot account for, so it is named rather than dropped in silence.
++                //
++                // Named ONCE, then the row is done: whatever its value holds, no id inside it
++                // could raise the mark, so reading it further could only add a second event and
++                // a second counter tick for one stored row — one repair obligation per row.
++                attribute_unaccounted_inode_row(
++                    UNPARSABLE_INODE_KEY,
++                    &key,
++                    "not an `inode:<id>` key, so it names no recoverable id",
++                );
++                continue;
++            };
++            max_inode = max_inode.max(id);
++            // The VALUE is read ONLY to attribute what this walk cannot account for — never to
++            // derive the mark. Startup is the one pass that sees every record, so a record no
++            // reader can decode, and one whose chunk map this build has no resolver for, are
++            // both named here instead of surfacing later as one object's unexplained failure.
++            // Failing on either, as this walk used to, is what let one record stop the gateway.
++            match decode::<InodeRecord>(&value) {
++                Ok(record) if record.chunk_map.as_flat().is_none() => {
++                    attribute_unaccounted_inode_row(
++                        UNRESOLVED_SEGMENTED_ROOT,
++                        &key,
++                        ChunkMapError::SegmentedMapUnsupported {
++                            operation: "high_water_marks",
++                        },
++                    )
++                }
++                Ok(_) => {}
++                Err(fault) => {
++                    attribute_unaccounted_inode_row(UNDECODABLE_INODE_RECORD, &key, fault)
++                }
++            }
++        }
++        // Resume strictly after the last row this page returned: the exclusive cursor of
++        // `scan_page`'s clause 2, and the one [`checked_inode_page`] checks the next page
++        // against.
++        match resume {
++            Some(last) => after = Some(last),
++            None => break,
+         }
+     }
+     Ok(max_inode)
+ }
++
++/// One page of the `inode:` namespace after `after`, refused unless the two things the walk's
++/// bound and termination rest on hold: the page is no longer than [`INODE_PAGE_LIMIT`], and it
++/// either ends the walk or carries it past `after`. `scan_page`'s contract promises both, but a
++/// walk that trusted it blindly would read past its budget on a store that broke the bound and
++/// loop forever on one that broke the cursor. The custodian applies the same check to every
++/// paged walk it makes (`crates/custodian/src/gc.rs`, `checked_page`); core cannot call it, so
++/// this mirrors it.
++async fn checked_inode_page(store: &impl MetadataStore, after: Option<&[u8]>) -> Result<ScanPage> {
++    const WALK: &str = "high_water_marks";
++    let (page, next) = store
++        .scan_page(INODE_PREFIX, after, INODE_PAGE_LIMIT)
++        .await?;
++    if page.len() > INODE_PAGE_LIMIT {
++        return Err(format!(
++            "{WALK}: scan_page after {:?} returned {} entries for a limit of \
++             {INODE_PAGE_LIMIT}, refused rather than read past the walk's budget",
++            after.map(|key| key.escape_ascii().to_string()),
++            page.len(),
++        )
++        .into());
++    }
++    let advances = match (page.last(), after) {
++        (Some((last, _)), Some(after)) => last.as_slice() > after,
++        (Some(_), None) => true,
++        (None, _) => next.is_none(),
++    };
++    if !advances {
++        return Err(format!(
++            "{WALK}: scan_page after {:?} returned a page that does not advance the walk \
++             ({} entries, next {:?}), refused rather than walked forever",
++            after.map(|key| key.escape_ascii().to_string()),
++            page.len(),
++            next.as_deref().map(|key| key.escape_ascii().to_string()),
++        )
++        .into());
++    }
++    Ok((page, next))
++}
+diff --git a/crates/core/src/metadata/overwrite_modified_rule.rs b/crates/core/src/metadata/overwrite_modified_rule.rs
+index 811bc87..3a6a30c 100644
+--- a/crates/core/src/metadata/overwrite_modified_rule.rs
++++ b/crates/core/src/metadata/overwrite_modified_rule.rs
+@@ -114,6 +114,7 @@ fn both_commits_refuse_an_unstamped_overwrite_with_a_typed_error_and_write_nothi
+         refusal(pollster::block_on(commit_chunk_map_superseding_leased(
+             &store,
+             None,
++            None,
+             2,
+             &prior,
+             vec![],
+@@ -172,6 +173,7 @@ fn the_segmented_refusal_outranks_the_stamp_refusal() {
+         shape(pollster::block_on(commit_chunk_map_superseding_leased(
+             &store,
+             None,
++            None,
+             2,
+             &prior,
+             vec![],
+@@ -198,6 +200,7 @@ fn the_leased_commit_judges_the_stamp_before_the_leases() {
+         refusal(pollster::block_on(commit_chunk_map_superseding_leased(
+             &store,
+             None,
++            None,
+             2,
+             &prior,
+             vec![],
+@@ -224,6 +227,7 @@ fn the_leased_commit_judges_the_stamp_before_the_leases() {
+         pollster::block_on(commit_chunk_map_superseding_leased(
+             &store,
+             None,
++            None,
+             2,
+             &prior,
+             vec![],
+diff --git a/crates/core/src/metadata/retirement/tests.rs b/crates/core/src/metadata/retirement/tests.rs
+index 8426387..5cda9b6 100644
+--- a/crates/core/src/metadata/retirement/tests.rs
++++ b/crates/core/src/metadata/retirement/tests.rs
+@@ -610,6 +610,7 @@ fn remove(
+             pollster::block_on(commit_chunk_map_superseding_leased(
+                 store,
+                 None,
++                None,
+                 id,
+                 prior,
+                 next,
+diff --git a/crates/core/src/metadata/segmented_shape_invariants.rs b/crates/core/src/metadata/segmented_shape_invariants.rs
+index 3816053..178a079 100644
+--- a/crates/core/src/metadata/segmented_shape_invariants.rs
++++ b/crates/core/src/metadata/segmented_shape_invariants.rs
+@@ -625,6 +625,7 @@ fn a_segmented_prior_outranks_the_lease_state_it_is_committed_under() {
+             chunk_map_error(pollster::block_on(commit_chunk_map_superseding_leased(
+                 &store,
+                 None,
++                None,
+                 2,
+                 &prior,
+                 next_map,
+@@ -741,9 +742,9 @@ fn unlink_refuses_a_segmented_inode_rather_than_unbind_fragments_it_cannot_orpha
+ /// `max_chunk`, letting the next PUT mint an id the root's fragments already occupy. The
+ /// premise expired with #487 (`fdd34f1`, 2026-07-08, merged): the hazard needs a minter
+ /// allocating in the `< 2^64` space that scan recovered, and #487 removed the last one —
+-/// `mint_chunk_id` now mints ≥ 2^127 (`crates/server/src/lib.rs:246-258`) and the cluster
+-/// path's `chunk_id_minter` ≥ 2^64 (`crates/server/src/cli.rs:1809-1816`), while the same
+-/// commit rewrote `recover` to discard the floor. The chunk mark itself is now gone
++/// the gateway's minter mints ≥ 2^127 (`crates/server/src/lib.rs`, `ChunkIds`), and since
++/// #687 the CLI's `put` paths mint from the same coordination-free scheme rather than from the
++/// inode id, while #487 also rewrote `recover` to discard the floor. The chunk mark itself is now gone
+ /// (issue #652) — a number nobody reads is not a safety property. Its live half is kept
+ /// here, inverted to what totality requires: the segmented root must be **contained**,
+ /// contributing its key-derived id rather than ending the walk.
+diff --git a/crates/core/src/read.rs b/crates/core/src/read.rs
+index 2e8694f..bf5aacc 100644
+--- a/crates/core/src/read.rs
++++ b/crates/core/src/read.rs
+@@ -18,7 +18,9 @@
+ use bytes::Bytes;
+ use futures_util::stream::{FuturesUnordered, StreamExt};
+ use wyrd_chunk_format::decode;
+-use wyrd_traits::{ChunkId, DServerId, FragmentId, MetadataStore, PlacementChunkStore, Result};
++use wyrd_traits::{
++    ChunkId, DServerId, FragmentId, MetadataStore, PlacementChunkStore, Result, TransientFault,
++};
+ 
+ use crate::erasure;
+ use crate::metadata::{
+@@ -507,6 +509,10 @@ async fn read_chunk(
+ 
+ /// Read a committed object by inode id. `None` if the inode is absent or not yet
+ /// `COMMITTED`.
++///
++/// The id is taken as given: nothing here checks which name binds it. A caller that holds a
++/// **name** reads through [`read_path`], which serves the record only while the name binds its
++/// id.
+ pub async fn read_object(
+     meta: &impl MetadataStore,
+     chunks: &impl PlacementChunkStore,
+@@ -518,6 +524,17 @@ pub async fn read_object(
+     if inode.state != InodeState::Committed {
+         return Ok(None);
+     }
++    read_committed(meta, chunks, inode_id, &inode).await
++}
++
++/// Reassemble the committed object `inode` (the record under `inode_id`, already read and
++/// found `COMMITTED`).
++async fn read_committed(
++    meta: &impl MetadataStore,
++    chunks: &impl PlacementChunkStore,
++    inode_id: InodeId,
++    inode: &InodeRecord,
++) -> Result<Option<Vec<u8>>> {
+     // Resolve the map through the ONE resolver every store-holding consumer shares
+     // (proposal 0016 decision 7(e)): a flat map is borrowed as-is and costs no extra
+     // read, a segmented one is read from its bounded `seg:` range. A generation retired
+@@ -525,7 +542,7 @@ pub async fn read_object(
+     // not a deletion, and answering `None` for one would 404 an object that never
+     // stopped existing. `None` here means no live committed generation.
+     let Some(resolved) =
+-        metadata::resolve_chunk_map(meta, &metadata::inode_key(inode_id), &inode).await?
++        metadata::resolve_chunk_map(meta, &metadata::inode_key(inode_id), inode).await?
+     else {
+         return Ok(None);
+     };
+@@ -575,15 +592,23 @@ pub async fn read_object(
+ /// [`metadata::resolve_chunk_map`] (or [`metadata::resolve_chunk_map_owned`], for a caller
+ /// that hands the list on), which needs the root's own key to settle a generation retired
+ /// mid-resolve (decision 7(h)).
++///
++/// **The record is `name`'s** (issue #687). The name and the record are two reads, and an id
++/// can be handed out again once its object is deleted (`inode_alloc`), so a record read under
++/// the id a name resolved to a moment earlier can be another object's. This returns a record
++/// only when the name bound its id around the read ([`bound_inode`]): GET, ranged GET and HEAD
++/// never answer for a name with another object's bytes, size or ETag.
++///
++/// # Errors
++///
++/// Beyond the store's own: a [`TransientFault`] over [`ReadError::BindingUnsettled`] when the
++/// name's binding or its record moved under every one of [`BINDING_READ_ATTEMPTS`] lookups.
+ pub async fn committed_inode(
+     meta: &impl MetadataStore,
+     parent: InodeId,
+     name: &str,
+ ) -> Result<Option<(InodeId, InodeRecord)>> {
+-    let Some(inode_id) = resolve(meta, parent, name).await? else {
+-        return Ok(None);
+-    };
+-    let Some(inode) = read_inode(meta, inode_id).await? else {
++    let Some((inode_id, inode)) = bound_inode(meta, parent, name).await? else {
+         return Ok(None);
+     };
+     if inode.state != InodeState::Committed {
+@@ -592,6 +617,67 @@ pub async fn committed_inode(
+     Ok(Some((inode_id, inode)))
+ }
+ 
++/// How many times [`bound_inode`] looks a name up before it gives up on a binding that keeps
++/// moving.
++pub const BINDING_READ_ATTEMPTS: u32 = 4;
++
++/// Resolve `name` under `parent` to its id and the record under it, **holding the binding
++/// across the read** (issue #687): the record is returned only if the name was bound to its id
++/// at the time the record was read. `None` if the name is unbound, or bound to an id with no
++/// record.
++///
++/// One lookup is four reads: the dirent (the id), the record, the dirent again, the record
++/// again. The answer stands only if both pairs match byte for byte; otherwise the lookup starts
++/// over, at most [`BINDING_READ_ATTEMPTS`] times.
++///
++/// Why four. The second dirent read alone is not enough: the dirent's bytes carry nothing but
++/// the id, so a name deleted, its id handed to another object (whose record the first record
++/// read returned), that object deleted, and the id handed back to the same name, reads the
++/// same bytes before and after. Such a rebind is a fresh create between the record read and
++/// the second dirent read, and every record the id holds from that create on is written by
++/// later writes, whose chunk ids are freshly minted (ADR-0019, coordination-free) — so none of
++/// them equals the record read before it, and the second record read sees the difference. When
++/// both pairs match, the name bound the id throughout from before the record read to after it.
++///
++/// The one record two writes can produce byte for byte is an object with no chunks, published
++/// at the same millisecond with the same content type: serving one for the other serves the
++/// same empty body and the same metadata.
++///
++/// A record that is absent needs no re-read: creates write the dirent and the record together
++/// and every removal takes both, so a name whose id holds no record at that instant is unbound
++/// or dangling, and either way has no object to serve.
++async fn bound_inode(
++    meta: &impl MetadataStore,
++    parent: InodeId,
++    name: &str,
++) -> Result<Option<(InodeId, InodeRecord)>> {
++    let dirent = metadata::dirent_key(parent, name);
++    for _ in 0..BINDING_READ_ATTEMPTS {
++        let Some(binding) = meta.get(&dirent).await? else {
++            return Ok(None);
++        };
++        let inode_id = metadata::decode::<DirentRecord>(&binding)?.inode;
++        let inode = metadata::inode_key(inode_id);
++        let Some(record) = meta.get(&inode).await? else {
++            return Ok(None);
++        };
++        if meta.get(&dirent).await?.as_ref() != Some(&binding) {
++            continue;
++        }
++        if meta.get(&inode).await?.as_ref() != Some(&record) {
++            continue;
++        }
++        return Ok(Some((inode_id, metadata::decode(&record)?)));
++    }
++    Err(TransientFault::with_source(
++        format!("the name `{name}` kept moving while it was read"),
++        ReadError::BindingUnsettled {
++            attempts: BINDING_READ_ATTEMPTS,
++        },
++    )
++    .into())
++}
++
+ /// Read and verify a **single** chunk of a committed object, enqueuing any chunk
+ /// whose read had to exclude a checksum-failing fragment onto the shared repair
+ /// queue (`0005:174-176`) — exactly as the whole-object [`read_object`] does, but for
+@@ -622,14 +708,18 @@ pub async fn read_chunk_verified(
+ 
+ /// Read a committed object by path. `None` if the name is unbound or its inode is
+ /// not committed.
++///
++/// The record is looked up through [`committed_inode`], so it is served only if the name bound
++/// its id when it was read (issue #687): an id handed out again after the name was deleted
++/// never answers for the name.
+ pub async fn read_path(
+     meta: &impl MetadataStore,
+     chunks: &impl PlacementChunkStore,
+     parent: InodeId,
+     name: &str,
+ ) -> Result<Option<Vec<u8>>> {
+-    match resolve(meta, parent, name).await? {
+-        Some(inode_id) => read_object(meta, chunks, inode_id).await,
++    match committed_inode(meta, parent, name).await? {
++        Some((inode_id, inode)) => read_committed(meta, chunks, inode_id, &inode).await,
+         None => Ok(None),
+     }
+ }
+@@ -674,6 +764,14 @@ pub enum ReadError {
+         /// The parity-fragment count that accompanied it.
+         m: u8,
+     },
++    /// A name's binding or the record under its id changed during every lookup a read made
++    /// ([`committed_inode`]), so the read could not tell which record was the name's. Nothing
++    /// was served. Raised inside a [`TransientFault`]: the name is being written to, and a
++    /// retry may succeed.
++    BindingUnsettled {
++        /// How many lookups were made.
++        attempts: u32,
++    },
+ }
+ 
+ impl std::fmt::Display for ReadError {
+@@ -709,6 +807,13 @@ impl std::fmt::Display for ReadError {
+                      unsupported by the erasure coder"
+                 )
+             }
++            ReadError::BindingUnsettled { attempts } => {
++                write!(
++                    f,
++                    "the name's binding or its record changed during each of {attempts} \
++                     lookups; nothing was served"
++                )
++            }
+         }
+     }
+ }
+diff --git a/crates/core/src/write.rs b/crates/core/src/write.rs
+index 8499a09..0ff61ba 100644
+--- a/crates/core/src/write.rs
++++ b/crates/core/src/write.rs
+@@ -27,7 +27,8 @@ use wyrd_traits::{
+ 
+ use crate::erasure;
+ use crate::metadata::{
+-    self, BucketPin, ChunkRef, EcScheme, InodeId, InodeRecord, InodeState, ObjectMeta, PendingEntry,
++    self, BucketPin, ChunkRef, EcScheme, InodeId, InodeRecord, InodeState, NamePin, ObjectMeta,
++    PendingEntry,
+ };
+ use crate::placement::{select_distinct_domains, SelectorError, Topology};
+ 
+@@ -330,6 +331,10 @@ pub async fn commit_create(
+ /// `bucket` is the bucket the object is overwritten in, as read: the overwrite carries its
+ /// existence precondition (ADR-0046 §4), so it lands only while the bucket's record holds those
+ /// bytes. `None` for a write made in no bucket.
++///
++/// This overwrite pins no name: it is for a caller that holds `inode_id` by some other means
++/// than resolving a name. A caller that resolved `inode_id` from a name commits through
++/// [`commit_overwrite_bound`], which also requires the name to still bind it.
+ pub async fn commit_overwrite(
+     meta: &impl MetadataStore,
+     bucket: Option<&BucketPin>,
+@@ -337,10 +342,62 @@ pub async fn commit_overwrite(
+     prior: &InodeRecord,
+     plan: &WritePlan,
+     orphaned_at_millis: u64,
++) -> Result<CommitOutcome> {
++    supersede(
++        meta,
++        bucket,
++        None,
++        inode_id,
++        prior,
++        plan,
++        orphaned_at_millis,
++    )
++    .await
++}
++
++/// [`commit_overwrite`] of the object a **name** resolved to: the commit also requires the
++/// name's dirent to still bind `binding`'s id ([`NamePin::require`], issue #687), beside the
++/// exact bytes of `prior`. So it lands only if, at the commit, the name binds the id **and** the
++/// id holds `prior`. That is what keeps the overwrite off another object when the name was
++/// deleted and its id handed out again between the resolve and the read of `prior`: `prior`
++/// is then the new object's record, its exact bytes match, and without the pin the commit would
++/// replace that object's content under the old name's write. The staged supersede flip pins
++/// both the same way (`staged_publication.rs`, `RootTarget::Supersede`). A name that moved
++/// answers `Conflict` and nothing is written.
++pub async fn commit_overwrite_bound(
++    meta: &impl MetadataStore,
++    bucket: Option<&BucketPin>,
++    binding: &NamePin,
++    prior: &InodeRecord,
++    plan: &WritePlan,
++    orphaned_at_millis: u64,
++) -> Result<CommitOutcome> {
++    supersede(
++        meta,
++        bucket,
++        Some(binding),
++        binding.id(),
++        prior,
++        plan,
++        orphaned_at_millis,
++    )
++    .await
++}
++
++/// The overwrite commit both [`commit_overwrite`] and [`commit_overwrite_bound`] make.
++async fn supersede(
++    meta: &impl MetadataStore,
++    bucket: Option<&BucketPin>,
++    binding: Option<&NamePin>,
++    inode_id: InodeId,
++    prior: &InodeRecord,
++    plan: &WritePlan,
++    orphaned_at_millis: u64,
+ ) -> Result<CommitOutcome> {
+     metadata::commit_chunk_map_superseding_leased(
+         meta,
+         bucket,
++        binding,
+         inode_id,
+         prior,
+         plan.chunk_refs(),
+diff --git a/crates/core/tests/mutation_regressions.rs b/crates/core/tests/mutation_regressions.rs
+index fc2c763..1d181aa 100644
+--- a/crates/core/tests/mutation_regressions.rs
++++ b/crates/core/tests/mutation_regressions.rs
+@@ -591,6 +591,7 @@ async fn commit_chunk_map_superseding_leased_stamps_a_fresh_modified() {
+     let outcome = metadata::commit_chunk_map_superseding_leased(
+         &meta,
+         None,
++        None,
+         id,
+         &prior,
+         vec![],
+@@ -811,6 +812,7 @@ async fn an_overwrite_whose_bucket_record_is_gone_keeps_the_prior_object() {
+             metadata::commit_chunk_map_superseding_leased(
+                 meta,
+                 Some(&bucket),
++                None,
+                 id,
+                 prior,
+                 vec![],
+diff --git a/crates/dst/tests/concurrency.rs b/crates/dst/tests/concurrency.rs
+index 1863260..044320b 100644
+--- a/crates/dst/tests/concurrency.rs
++++ b/crates/dst/tests/concurrency.rs
+@@ -35,17 +35,23 @@
+ #![forbid(unsafe_code)]
+ #![cfg(madsim)]
+ 
+-use std::sync::Arc;
++use std::collections::{BTreeMap, BTreeSet};
++use std::future::Future;
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
+ 
++use async_trait::async_trait;
++use bytes::Bytes;
+ use wyrd_chunkstore_fs::FsChunkStore;
+-use wyrd_core::metadata::EcScheme;
++use wyrd_core::inode_alloc::{self, AllocError, AllocRuntime};
++use wyrd_core::metadata::{EcScheme, InodeId};
+ use wyrd_core::{read, write};
+ use wyrd_metadata_redb::RedbMetadataStore;
+-use wyrd_traits::{CommitOutcome, MetadataStore, WriteBatch};
++use wyrd_traits::{CommitOutcome, MetadataStore, Result as StoreResult, ScanPage, WriteBatch};
+ 
+ #[path = "support/mod.rs"]
+ mod support;
+-use support::{Fidelity, Observations, SimTikvMetadataStore};
++use support::{FdbFidelity, Fidelity, Observations, SimFdbMetadataStore, SimTikvMetadataStore};
+ 
+ const CHUNK: usize = 4;
+ const LEASE_EXPIRY: u64 = 6_000;
+@@ -278,3 +284,692 @@ fn blind_batch_lost_lock_race_is_err_never_conflict() {
+          the regression assertion would be vacuous",
+     );
+ }
++
++// ───────────── the inode allocator under counter damage and commit ambiguity (#687) ─────────────
++//
++// Concurrent allocate-then-create writers over the core allocator (`inode_alloc::allocate`), on
++// the simulated-FoundationDB store with the commit-ambiguity nemesis armed, while the persisted
++// counter is **damaged directly** at a seed-chosen point with a writer in flight: deleted,
++// rewound to an id already handed out, or overwritten with bytes that are not a number. After
++// every seed:
++//
++// * (a) no two writers both commit under one inode id, and no allocation returns an id whose
++//   `inode:` record was committed before that allocation's own commit;
++// * (b) no allocation returns `0` or `u64::MAX`, including at the end of the id space, which
++//   each seed also drives;
++// * (c) every allocation returns within its budget on the simulated clock;
++// * (d) every acknowledged object reads back intact, a writer that lost left no dirent, and a
++//   writer whose create was in doubt left either nothing or its own intact object.
++//
++// Each seed must also reach the state the damage exists to create: at least one damage event
++// with a writer in flight, and after it an id already handed out or committed put in an
++// allocator's way (a counter read that offers one, or a compare-and-set that lands on counter
++// bytes a rewind restored). The nemesis must strike at least once. A seed that misses any of
++// these fails, so the sweep cannot pass vacuously.
++
++/// Writers in the allocator leg, each making [`ALLOC_ROUNDS`] allocate-then-create rounds.
++const ALLOC_WRITERS: usize = 4;
++/// Rounds per writer.
++const ALLOC_ROUNDS: usize = 3;
++/// Commits the ambiguity nemesis strikes per seed in the allocator leg.
++const ALLOC_STRIKES: usize = 6;
++/// The strikes are armed at seed-chosen positions among the first this-many commits of the
++/// concurrent phase. A round that is not struck makes at least five commits (its allocation,
++/// a lease per chunk of its three-chunk object, its create); a struck round makes at least
++/// one. So even with every strike cutting a round short at its first commit the phase makes
++/// `6 × 1 + 6 × 5 = 36` commits, and every position is reached.
++const ALLOC_STRIKE_WINDOW: u64 = 36;
++/// How far past [`inode_alloc::ALLOC_BUDGET_MILLIS`] one allocation may run on the simulated
++/// clock: the tail of the attempt running when the budget ran out (a counter read, a probe
++/// read and one commit, a few one-millisecond network hops in the model).
++const ALLOC_BUDGET_SLACK_MILLIS: u64 = 100;
++/// RS(2,1): every object here is several chunks of three fragments.
++const ALLOC_SCHEME: EcScheme = EcScheme::ReedSolomon { k: 2, m: 1 };
++
++/// The allocator's runtime in the simulator: madsim's virtual clock, the one clock each
++/// allocation's budget is measured on (ADR-0009), and madsim's sleep.
++struct SimAllocRuntime {
++    origin: madsim::time::Instant,
++}
++
++impl SimAllocRuntime {
++    fn new() -> Self {
++        Self {
++            origin: madsim::time::Instant::now(),
++        }
++    }
++}
++
++impl AllocRuntime for SimAllocRuntime {
++    fn now_millis(&mut self) -> u64 {
++        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
++    }
++
++    fn wait(&mut self, millis: u64) -> impl Future<Output = ()> + Send {
++        madsim::time::sleep(Duration::from_millis(millis))
++    }
++}
++
++/// How a seed damages the counter.
++#[derive(Debug, Clone, Copy)]
++enum Damage {
++    /// Delete it.
++    Delete,
++    /// Write it back to an id already handed out.
++    Rewind,
++    /// Write bytes that are not a number.
++    Unparsable,
++}
++
++/// What the leg observed, shared by the writers and the recording stores. Instance state, never
++/// a `static` (ADR-0035).
++#[derive(Default)]
++struct AllocLedger {
++    /// A logical clock over completed store operations, in completion order.
++    seq: u64,
++    /// Allocations made so far (the damage point counts them).
++    allocations: usize,
++    /// Commits made through the recording stores in the concurrent phase.
++    commits: u64,
++    /// The commit positions (by `commits`) at which the nemesis is armed for one strike.
++    strike_at: BTreeSet<u64>,
++    /// Strikes armed so far.
++    armed: u64,
++    /// Ids an allocation returned.
++    handed_out: BTreeSet<InodeId>,
++    /// Create commits that answered `Committed`: (inode id, seq).
++    created: Vec<(InodeId, u64)>,
++    /// Counter commits that answered `Committed`, by writer: (writer, seq).
++    counter_commits: Vec<(usize, u64)>,
++    /// Writers between their allocation and the end of their create commit.
++    in_flight: usize,
++    /// When the damage landed.
++    damaged_at: Option<u64>,
++    /// Damage events that landed with a writer in flight.
++    damage_in_flight: u32,
++    /// Whether the damage put an id already handed out or committed in an allocator's way: a
++    /// counter read after the damage offered one, or an allocation's compare-and-set on counter
++    /// bytes that offered one was accepted (a claim that read the value a rewind restored). An
++    /// accepted claim whose reply the nemesis struck counts too: the allocator made its
++    /// decision against the damage, and only the answer was lost.
++    reuse_reached: bool,
++}
++
++impl AllocLedger {
++    fn tick(&mut self) -> u64 {
++        self.seq += 1;
++        self.seq
++    }
++
++    /// Whether `offered` is an id already handed out or committed.
++    fn is_used(&self, offered: InodeId) -> bool {
++        self.handed_out.contains(&offered) || self.created.iter().any(|(id, _)| *id == offered)
++    }
++}
++
++/// One writer's view of the simulated store: every call forwarded, and what the leg's
++/// assertions need recorded in the shared [`AllocLedger`] at the instant the call completed.
++struct Recorded {
++    inner: Arc<SimFdbMetadataStore>,
++    ledger: Arc<Mutex<AllocLedger>>,
++    writer: usize,
++}
++
++/// The id an allocator that trusted the counter would hand out next: its number, or `1` when
++/// it holds none. Only the leg's reach check reads it.
++fn offered_by(counter: Option<&Bytes>) -> InodeId {
++    counter
++        .and_then(|bytes| std::str::from_utf8(bytes).ok()?.parse::<InodeId>().ok())
++        .unwrap_or(1)
++        .max(1)
++}
++
++/// The inode id a create batch publishes: the `inode:` key it puts beside a dirent.
++fn created_id(batch: &WriteBatch) -> Option<InodeId> {
++    if !batch
++        .puts
++        .iter()
++        .any(|(key, _)| key.starts_with(b"dirent:"))
++    {
++        return None;
++    }
++    batch.puts.iter().find_map(|(key, _)| {
++        std::str::from_utf8(key)
++            .ok()?
++            .strip_prefix("inode:")?
++            .parse()
++            .ok()
++    })
++}
++
++#[async_trait]
++impl MetadataStore for Recorded {
++    async fn get(&self, key: &[u8]) -> StoreResult<Option<Bytes>> {
++        let value = self.inner.get(key).await?;
++        let mut ledger = self.ledger.lock().unwrap();
++        ledger.tick();
++        if key == inode_alloc::NEXT_INODE_KEY
++            && ledger.damaged_at.is_some()
++            && ledger.is_used(offered_by(value.as_ref()))
++        {
++            ledger.reuse_reached = true;
++        }
++        Ok(value)
++    }
++
++    async fn scan(&self, prefix: &[u8]) -> StoreResult<Vec<(Vec<u8>, Bytes)>> {
++        self.inner.scan(prefix).await
++    }
++
++    async fn scan_page(
++        &self,
++        prefix: &[u8],
++        after: Option<&[u8]>,
++        limit: usize,
++    ) -> StoreResult<ScanPage> {
++        self.inner.scan_page(prefix, after, limit).await
++    }
++
++    async fn commit(&self, batch: WriteBatch) -> StoreResult<CommitOutcome> {
++        // Arm one strike when this commit is at a seed-chosen position. The nemesis strikes
++        // the next commits the resolver accepts, so it is armed with every strike not yet
++        // spent: two positions armed before either commit resolves still strike twice.
++        let armed = {
++            let mut ledger = self.ledger.lock().unwrap();
++            ledger.commits += 1;
++            let position = ledger.commits;
++            ledger.strike_at.remove(&position).then(|| {
++                ledger.armed += 1;
++                ledger.armed
++            })
++        };
++        if let Some(armed) = armed {
++            let spent = self.inner.observations().ambiguous_commits;
++            self.inner.arm_mixed_commit_ambiguity(armed - spent);
++        }
++        let creates = created_id(&batch);
++        let counter = batch
++            .puts
++            .iter()
++            .any(|(key, _)| key == inode_alloc::NEXT_INODE_KEY);
++        // What the counter held when this writer read it, if the batch is guarded on it.
++        let guarded_on = batch
++            .preconditions
++            .iter()
++            .find(|pre| pre.key == inode_alloc::NEXT_INODE_KEY)
++            .map(|pre| offered_by(pre.expected.as_ref()));
++        let outcome = self.inner.commit(batch).await;
++        let mut ledger = self.ledger.lock().unwrap();
++        let at = ledger.tick();
++        if !matches!(outcome, Ok(CommitOutcome::Conflict))
++            && ledger.damaged_at.is_some()
++            && guarded_on.is_some_and(|offered| ledger.is_used(offered))
++        {
++            ledger.reuse_reached = true;
++        }
++        if matches!(outcome, Ok(CommitOutcome::Committed)) {
++            if let Some(id) = creates {
++                ledger.created.push((id, at));
++            }
++            if counter {
++                ledger.counter_commits.push((self.writer, at));
++            }
++        }
++        outcome
++    }
++}
++
++/// How one round ended.
++#[derive(Debug)]
++enum RoundEnd {
++    /// The allocation handed out no id.
++    NoId(String),
++    /// The lease intent failed (an ambiguous blind commit); no create was attempted.
++    NoIntent,
++    /// The create commit answered.
++    Created(CommitOutcome),
++    /// The create commit's result is unknown.
++    InDoubt,
++}
++
++/// One allocate-then-create round.
++#[derive(Debug)]
++struct Round {
++    key: String,
++    body: Vec<u8>,
++    /// The id handed out and the seq of the allocation's own commit.
++    allocated: Option<(InodeId, u64)>,
++    /// Simulated milliseconds the allocation took.
++    alloc_millis: u64,
++    end: RoundEnd,
++}
++
++/// The seed's damage plan: at which allocation (by count) and how.
++#[derive(Debug, Clone, Copy)]
++struct DamagePlan {
++    at: usize,
++    how: Damage,
++}
++
++/// Apply `damage` directly to the counter, retrying a struck (ambiguous) blind write until one
++/// is acknowledged.
++///
++/// Batches still in flight are settled first. One of them can be a claim that read the very
++/// value a rewind restores; landing just after the rewind, it would move the counter on before
++/// any allocator read the damage, and the seed would never reach the reuse it exists for.
++/// Landing now, before the damage, is one of the instants FoundationDB allows.
++async fn damage_counter(
++    inner: &SimFdbMetadataStore,
++    ledger: &Mutex<AllocLedger>,
++    how: Damage,
++    rng: &Mutex<rand_chacha::ChaCha8Rng>,
++) {
++    let batch = match how {
++        Damage::Delete => WriteBatch::new().delete(inode_alloc::NEXT_INODE_KEY.to_vec()),
++        Damage::Unparsable => WriteBatch::new().put(
++            inode_alloc::NEXT_INODE_KEY.to_vec(),
++            Bytes::from_static(b"\x00torn counter"),
++        ),
++        Damage::Rewind => {
++            let handed: Vec<InodeId> = ledger.lock().unwrap().handed_out.iter().copied().collect();
++            let pick = handed[(next_u64(rng) % handed.len() as u64) as usize];
++            WriteBatch::new().put(
++                inode_alloc::NEXT_INODE_KEY.to_vec(),
++                pick.to_string().into_bytes(),
++            )
++        }
++    };
++    inner.quiesce();
++    while !matches!(
++        inner.commit(batch.clone()).await,
++        Ok(CommitOutcome::Committed)
++    ) {}
++    let mut ledger = ledger.lock().unwrap();
++    let at = ledger.tick();
++    ledger.damaged_at = Some(at);
++    if ledger.in_flight > 0 {
++        ledger.damage_in_flight += 1;
++    }
++}
++
++fn next_u64(rng: &Mutex<rand_chacha::ChaCha8Rng>) -> u64 {
++    use rand::Rng;
++    rng.lock().unwrap().next_u64()
++}
++
++/// A fresh coordination-free chunk-id minter for one object (ADR-0019's shape: a random epoch
++/// with the top bit set over a sequence), drawn from the seed's stream.
++fn object_minter(rng: &Mutex<rand_chacha::ChaCha8Rng>) -> impl FnMut() -> u128 {
++    let epoch = next_u64(rng) | (1 << 63);
++    let mut seq: u128 = 0;
++    move || {
++        let id = (u128::from(epoch) << 64) | seq;
++        seq += 1;
++        id
++    }
++}
++
++/// The seq of `writer`'s last acknowledged counter commit at or before `until`: for an
++/// allocation that returned an id, its own commit (the allocator returns right after it).
++fn alloc_commit_seq(ledger: &AllocLedger, writer: usize, until: u64) -> u64 {
++    ledger
++        .counter_commits
++        .iter()
++        .filter(|(w, at)| *w == writer && *at <= until)
++        .map(|(_, at)| *at)
++        .max()
++        .expect("an allocation that returned an id committed the counter")
++}
++
++/// Run one allocation through `store` and record it.
++async fn timed_alloc(store: &Recorded) -> (Result<InodeId, String>, u64, Option<u64>) {
++    let started = madsim::time::Instant::now();
++    let answer = inode_alloc::allocate(store, &mut SimAllocRuntime::new())
++        .await
++        .map_err(|e| e.to_string());
++    let millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
++    let commit_seq = answer.as_ref().ok().map(|_| {
++        let ledger = store.ledger.lock().unwrap();
++        alloc_commit_seq(&ledger, store.writer, ledger.seq)
++    });
++    (answer, millis, commit_seq)
++}
++
++/// One writer: [`ALLOC_ROUNDS`] allocate-then-create rounds, damaging the counter itself when
++/// its allocation is the seed's damage point (so a writer is in flight when it lands).
++async fn alloc_writer(
++    store: Recorded,
++    chunks: Arc<FsChunkStore>,
++    plan: DamagePlan,
++    rng: Arc<Mutex<rand_chacha::ChaCha8Rng>>,
++) -> Vec<Round> {
++    let mut rounds = Vec::new();
++    for round in 0..ALLOC_ROUNDS {
++        let key = format!("alloc-w{}-r{round}", store.writer);
++        // Three chunks of `CHUNK` bytes.
++        let body = format!("w{}r{round}:payload", store.writer).into_bytes();
++        let (answer, alloc_millis, commit_seq) = timed_alloc(&store).await;
++        let id = match answer {
++            Ok(id) => id,
++            Err(reason) => {
++                rounds.push(Round {
++                    key,
++                    body,
++                    allocated: None,
++                    alloc_millis,
++                    end: RoundEnd::NoId(reason),
++                });
++                continue;
++            }
++        };
++        let index = {
++            let mut ledger = store.ledger.lock().unwrap();
++            ledger.handed_out.insert(id);
++            ledger.in_flight += 1;
++            ledger.allocations += 1;
++            ledger.allocations
++        };
++        if index == plan.at {
++            damage_counter(&store.inner, &store.ledger, plan.how, &rng).await;
++        }
++        let written = write::plan_write(&body, CHUNK, ALLOC_SCHEME, object_minter(&rng)).unwrap();
++        let end = match write::intent(&store, &written, LEASE_EXPIRY).await {
++            Err(_) => RoundEnd::NoIntent,
++            Ok(()) => {
++                write::write_fragments(&*chunks, &written).await.unwrap();
++                match write::commit_create(&store, None, 0, &key, id, &written, 0).await {
++                    Ok(outcome) => {
++                        if outcome == CommitOutcome::Committed {
++                            // A struck release leaves leases for the sweep; nothing to assert.
++                            let _ = write::release(&store, &written).await;
++                        }
++                        RoundEnd::Created(outcome)
++                    }
++                    Err(_) => RoundEnd::InDoubt,
++                }
++            }
++        };
++        store.ledger.lock().unwrap().in_flight -= 1;
++        rounds.push(Round {
++            key,
++            body,
++            allocated: Some((id, commit_seq.expect("an id was handed out"))),
++            alloc_millis,
++            end,
++        });
++    }
++    rounds
++}
++
++/// The allocator leg's body for the current seed.
++async fn allocator_survives_counter_damage() {
++    use rand::SeedableRng;
++    let seed = madsim::runtime::Handle::current().seed();
++    let rng = Arc::new(Mutex::new(rand_chacha::ChaCha8Rng::seed_from_u64(seed)));
++    let plan = DamagePlan {
++        // Early, so later allocations read what the damage left even when the nemesis
++        // refuses several rounds an id.
++        at: 1 + (next_u64(&rng) % 3) as usize,
++        how: match next_u64(&rng) % 3 {
++            0 => Damage::Delete,
++            1 => Damage::Rewind,
++            _ => Damage::Unparsable,
++        },
++    };
++
++    let dir = tempfile::tempdir().expect("temp dir");
++    let chunks = Arc::new(FsChunkStore::open(dir.path()).expect("fs store"));
++    let inner = Arc::new(SimFdbMetadataStore::with_fidelity(
++        FdbFidelity::CommitUnknownResult,
++    ));
++    let ledger = Arc::new(Mutex::new(AllocLedger::default()));
++    let store = |writer: usize| Recorded {
++        inner: Arc::clone(&inner),
++        ledger: Arc::clone(&ledger),
++        writer,
++    };
++
++    // The fixture, before the nemesis is armed: one committed object, so id 1 is live and a
++    // counter that is deleted or unreadable offers an id that is already committed.
++    let fixture = store(usize::MAX);
++    let (first, _, _) = timed_alloc(&fixture).await;
++    let first = first.expect("the fixture allocation");
++    let seeded = write::plan_write(
++        b"the fixture object",
++        CHUNK,
++        ALLOC_SCHEME,
++        object_minter(&rng),
++    )
++    .unwrap();
++    write::intent(&fixture, &seeded, LEASE_EXPIRY)
++        .await
++        .unwrap();
++    write::write_fragments(&*chunks, &seeded).await.unwrap();
++    assert_eq!(
++        write::commit_create(&fixture, None, 0, "fixture", first, &seeded, 0)
++            .await
++            .unwrap(),
++        CommitOutcome::Committed
++    );
++    ledger.lock().unwrap().handed_out.insert(first);
++
++    {
++        let mut ledger = ledger.lock().unwrap();
++        ledger.commits = 0;
++        while ledger.strike_at.len() < ALLOC_STRIKES {
++            let position = 1 + next_u64(&rng) % ALLOC_STRIKE_WINDOW;
++            ledger.strike_at.insert(position);
++        }
++    }
++    let mut handles = Vec::new();
++    for writer in 0..ALLOC_WRITERS {
++        handles.push(madsim::task::spawn(alloc_writer(
++            store(writer),
++            Arc::clone(&chunks),
++            plan,
++            Arc::clone(&rng),
++        )));
++    }
++    let mut rounds = Vec::new();
++    for handle in handles {
++        rounds.extend(handle.await.unwrap());
++    }
++
++    // The end of the id space: two allocators race over a counter one id short of the end.
++    // Settle every batch still in flight first, and again after the counter is set, so no
++    // late landing moves the counter under the race.
++    inner.quiesce();
++    while !matches!(
++        inner
++            .commit(WriteBatch::new().put(
++                inode_alloc::NEXT_INODE_KEY.to_vec(),
++                (inode_alloc::SPENT - 1).to_string().into_bytes(),
++            ))
++            .await,
++        Ok(CommitOutcome::Committed)
++    ) {}
++    inner.quiesce();
++    let mut racers = Vec::new();
++    for writer in 0..2 {
++        let racer = store(ALLOC_WRITERS + writer);
++        racers.push(madsim::task::spawn(async move {
++            let (answer, millis, _) = timed_alloc(&racer).await;
++            (answer, millis)
++        }));
++    }
++    let mut at_the_end = Vec::new();
++    for racer in racers {
++        at_the_end.push(racer.await.unwrap());
++    }
++
++    inner.quiesce();
++    let context = format!("seed {seed}, damage {plan:?}");
++    let struck = inner.observations().ambiguous_commits;
++    assert!(struck >= 1, "{context}: the nemesis never struck a commit");
++    check_allocations(&ledger.lock().unwrap(), &rounds, &at_the_end, &context);
++    check_what_was_left(&inner, &chunks, &rounds, &context).await;
++}
++
++/// Assertions (a)–(c), and the reach check, over what the ledger recorded.
++fn check_allocations(
++    ledger: &AllocLedger,
++    rounds: &[Round],
++    at_the_end: &[(Result<InodeId, String>, u64)],
++    context: &str,
++) {
++    // The leg reached what it exists to test.
++    assert!(
++        ledger.damage_in_flight >= 1,
++        "{context}: the counter was never damaged while a writer was in flight"
++    );
++    assert!(
++        ledger.reuse_reached,
++        "{context}: the damage never put an id already handed out or committed in an \
++         allocator's way, so the reuse case was never reached ({} allocations, damage at seq \
++         {:?} of {})",
++        ledger.allocations, ledger.damaged_at, ledger.seq
++    );
++
++    // (a) One committer per id, and no allocation over a record committed before it.
++    let mut committed_per_id: BTreeMap<InodeId, usize> = BTreeMap::new();
++    for (id, _) in &ledger.created {
++        *committed_per_id.entry(*id).or_default() += 1;
++    }
++    for (id, count) in &committed_per_id {
++        assert!(
++            *count <= 1,
++            "{context}: {count} writers committed a create under inode {id}"
++        );
++    }
++    for round in rounds {
++        if let Some((id, alloc_seq)) = round.allocated {
++            if let Some((_, created_seq)) =
++                ledger.created.iter().find(|(created, _)| *created == id)
++            {
++                assert!(
++                    *created_seq > alloc_seq,
++                    "{context}: {} was handed inode {id} at seq {alloc_seq}, but that id's \
++                     record was committed at seq {created_seq}, before the allocation",
++                    round.key
++                );
++            }
++        }
++    }
++
++    // (b) Never 0, never the end of the space, at most one winner of the last id; and a
++    // damaged counter far from the end is never reported as an exhausted id space.
++    for round in rounds {
++        if let Some((id, _)) = round.allocated {
++            assert!(
++                id != 0 && id < inode_alloc::SPENT,
++                "{context}: {} was handed id {id}",
++                round.key
++            );
++        }
++        if let RoundEnd::NoId(reason) = &round.end {
++            assert_ne!(
++                reason,
++                &AllocError::Exhausted.to_string(),
++                "{context}: {} was refused as if the id space were spent",
++                round.key
++            );
++        }
++    }
++    let last = at_the_end
++        .iter()
++        .filter_map(|(answer, _)| answer.as_ref().ok())
++        .collect::<Vec<_>>();
++    assert!(
++        last.len() <= 1 && last.iter().all(|id| **id == inode_alloc::SPENT - 1),
++        "{context}: at the end of the id space the allocators answered {at_the_end:?}"
++    );
++    for (answer, _) in at_the_end {
++        if let Err(reason) = answer {
++            assert!(
++                reason == &AllocError::Exhausted.to_string()
++                    || reason.contains("contention")
++                    || reason.contains("simulated FoundationDB"),
++                "{context}: an unexpected refusal at the end of the id space: {reason}"
++            );
++        }
++    }
++
++    // (c) Every allocation within its budget.
++    let budget = inode_alloc::ALLOC_BUDGET_MILLIS + ALLOC_BUDGET_SLACK_MILLIS;
++    for (key, millis) in rounds
++        .iter()
++        .map(|round| (round.key.as_str(), round.alloc_millis))
++        .chain(
++            at_the_end
++                .iter()
++                .map(|(_, millis)| ("end-of-space", *millis)),
++        )
++    {
++        assert!(
++            millis <= budget,
++            "{context}: the allocation for {key} took {millis} ms, past its {budget} ms budget"
++        );
++    }
++}
++
++/// Assertion (d): what every writer left behind, read once the store has settled.
++async fn check_what_was_left(
++    inner: &SimFdbMetadataStore,
++    chunks: &FsChunkStore,
++    rounds: &[Round],
++    context: &str,
++) {
++    let mut bound: BTreeMap<InodeId, String> = BTreeMap::new();
++    for round in rounds {
++        let resolved = read::resolve(inner, 0, &round.key).await.unwrap();
++        match (&round.end, resolved) {
++            (RoundEnd::Created(CommitOutcome::Committed), None) => {
++                panic!("{context}: {} committed but is not bound", round.key)
++            }
++            (RoundEnd::Created(CommitOutcome::Conflict), Some(id)) => panic!(
++                "{context}: {} lost its create but left a dirent (inode {id})",
++                round.key
++            ),
++            (RoundEnd::NoId(_) | RoundEnd::NoIntent, Some(id)) => panic!(
++                "{context}: {} never attempted a create but is bound (inode {id}): {:?}",
++                round.key, round.end
++            ),
++            (_, Some(id)) => {
++                if let Some(other) = bound.insert(id, round.key.clone()) {
++                    panic!(
++                        "{context}: {} and {other} are both bound to inode {id}",
++                        round.key
++                    );
++                }
++                assert_eq!(
++                    read::read_path(inner, chunks, 0, &round.key)
++                        .await
++                        .unwrap()
++                        .as_deref(),
++                    Some(round.body.as_slice()),
++                    "{context}: {} ({:?}) must read back its own bytes",
++                    round.key,
++                    round.end
++                );
++            }
++            (_, None) => {}
++        }
++    }
++    assert_eq!(
++        read::read_path(inner, chunks, 0, "fixture")
++            .await
++            .unwrap()
++            .as_deref(),
++        Some(&b"the fixture object"[..]),
++        "{context}: the fixture object survives"
++    );
++}
++
++/// **The inode allocator never hands out a live id, never wraps, stays within its budget, and
++/// no writer handed a shared id damages another's object** — under seed-chosen counter damage
++/// with a writer in flight and seed-chosen commit ambiguity (#687). `cargo xtask dst` sweeps
++/// it over its seeds.
++#[madsim::test]
++async fn inode_allocator_survives_counter_damage_under_commit_ambiguity() {
++    allocator_survives_counter_damage().await;
++}
+diff --git a/crates/server/src/cli.rs b/crates/server/src/cli.rs
+index 91a7622..52b57bf 100644
+--- a/crates/server/src/cli.rs
++++ b/crates/server/src/cli.rs
+@@ -25,6 +25,7 @@ use pollster::block_on;
+ use wyrd_chunkstore_fs::FsChunkStore;
+ use wyrd_chunkstore_grpc::{FanoutChunkStore, GrpcChunkStore};
+ use wyrd_coordination_mem::MemCoordination;
++use wyrd_core::inode_alloc;
+ use wyrd_core::metadata::EcScheme;
+ use wyrd_core::multipart::abort::{operator_abort, OperatorAbortOutcome};
+ use wyrd_core::multipart::expire::{operator_expire, OperatorExpireOutcome};
+@@ -33,9 +34,7 @@ use wyrd_core::{read, write};
+ use wyrd_custodian::{Custodian, ExpiredPendingPolicy, FencedZone, Reconciled};
+ use wyrd_metadata_redb::{NoExistingStore, RedbMetadataStore};
+ use wyrd_telemetry::{DurabilityTelemetry, ExporterConfig};
+-use wyrd_traits::{
+-    ChunkId, ChunkStore, CommitOutcome, MetadataStore, PlacementChunkStore, WriteBatch,
+-};
++use wyrd_traits::{ChunkId, ChunkStore, CommitOutcome, MetadataStore, PlacementChunkStore};
+ 
+ use crate::custodian::{connect_fleet, ConfiguredDServer, CustodianService, DServerConnector};
+ use crate::dserver::{self, DServer};
+@@ -94,9 +93,6 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
+ 
+ /// Every object key binds under the root inode (a flat namespace at M0).
+ const ROOT: u64 = 0;
+-/// The persisted, monotonic inode-id allocator, so `put` and `get` (separate
+-/// processes) agree on ids across invocations.
+-const NEXT_INODE_KEY: &[u8] = b"meta:next_inode";
+ const DEFAULT_DATA_DIR: &str = "wyrd-data";
+ const DEFAULT_CHUNK_SIZE: usize = 1 << 20;
+ // `wyrd put` itself runs no custodian sweep, so its OWN lease expiry is moot once the
+@@ -136,24 +132,6 @@ pub(crate) const LEASE_TTL_MILLIS: u64 = 60_000;
+ /// already relies on.
+ const RESTORE_GRACE_WINDOW_MILLIS: u64 = LEASE_TTL_MILLIS;
+ 
+-// Bounded retry-with-backoff for [`alloc_inode`] (proposal 0015 §"Composition,
+-// not refactor" item 3). Over embedded redb a conflicting commit is a sub-µs
+-// local retry, so the old unbounded spin was harmless; over distributed TiKV
+-// every attempt is a network round-trip, so the spin is a latency/load footgun.
+-// The retries are therefore spaced with capped exponential backoff and bounded by
+-// a WALL-CLOCK BUDGET rather than a fixed attempt count: the inode counter is a
+-// single hot key, so a normal burst of N concurrent creates serialises one-per-round
+-// against it, and a fixed count (say 8) would reject the (count+1)-th writer with a
+-// spurious "persistent conflict" though the backend is healthy (Codex P2, #427). A
+-// time budget instead retries a *contended* allocation until it succeeds and reserves
+-// the error for a backend that genuinely cannot make progress within the budget.
+-const ALLOC_INODE_BUDGET: Duration = Duration::from_secs(2);
+-const ALLOC_INODE_BASE_BACKOFF: Duration = Duration::from_millis(2);
+-const ALLOC_INODE_MAX_BACKOFF: Duration = Duration::from_millis(64);
+-// Cap the backoff-exponent shift so `1u32 << attempt` can't overflow once the loop is
+-// bounded by time (base 2ms << 5 == 64ms already saturates ALLOC_INODE_MAX_BACKOFF).
+-const ALLOC_INODE_MAX_SHIFT: u32 = 5;
+-
+ /// Parse `args` (including argv[0]) and run the requested command, returning the
+ /// process exit code.
+ pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
+diff --git a/crates/server/src/cli/put_get.rs b/crates/server/src/cli/put_get.rs
+index e7ed2c3..24ed15d 100644
+--- a/crates/server/src/cli/put_get.rs
++++ b/crates/server/src/cli/put_get.rs
+@@ -93,7 +93,9 @@ pub(super) fn cmd_put(args: &[String]) -> Result<ExitCode, BoxError> {
+ }
+ 
+ /// Store an object through the local-disk path, allocating the inode from the
+-/// persisted `meta:next_inode` counter and driving [`write::write_new_object`].
++/// persisted `meta:next_inode` counter, minting coordination-free chunk ids
++/// ([`chunk_id_minter`], the cluster path's minter too) and driving
++/// [`write::write_new_object`].
+ /// Generic over `M: MetadataStore` so the redb (dev) and TiKV (prod) backends run
+ /// the **identical** composition — the swap is selection, not a refactor.
+ async fn local_store_put<M: MetadataStore>(
+@@ -105,7 +107,7 @@ async fn local_store_put<M: MetadataStore>(
+     durability: EcScheme,
+ ) -> Result<ExitCode, BoxError> {
+     let inode_id = alloc_inode(meta).await?;
+-    let next_id = chunk_id_minter(inode_id);
++    let next_id = chunk_id_minter();
+     let outcome = write::write_new_object(
+         meta,
+         chunks,
+diff --git a/crates/server/src/cli/s3_role.rs b/crates/server/src/cli/s3_role.rs
+index 097c290..b003a2a 100644
+--- a/crates/server/src/cli/s3_role.rs
++++ b/crates/server/src/cli/s3_role.rs
+@@ -450,11 +450,13 @@ where
+     // `serve_s3_role` re-checks the chunk size): a value that is neither `true` nor `false`
+     // ends the role here, before a request can be answered under it.
+     let reaper_deployed = multipart_reaper_deployed()?;
+-    // Seed the shared, persisted `meta:next_inode` allocator above every inode already under
+-    // the data dir, so a RESTART over an existing store (or an in-place upgrade from a store an
+-    // older single-process gateway wrote with no counter) never reuses a committed inode id and
+-    // corrupts an existing object (issue #364 durability finding 1). Chunk ids are
+-    // coordination-free (a fresh random epoch, ADR-0019) and need no recovery.
++    // Seed the shared, persisted `meta:next_inode` counter above every inode already under the
++    // data dir, so allocation after a RESTART over an existing store (or an in-place upgrade
++    // from a store an older single-process gateway wrote with no counter) starts past the ids
++    // in use instead of walking them. The seed is a starting point, not the guarantee: the
++    // allocator itself never hands out an id whose `inode:` record exists (#687; issue #364
++    // durability finding 1). Chunk ids are coordination-free (a fresh random epoch,
++    // ADR-0019) and need no recovery.
+     gateway.recover().await?;
+     let mut config = s3::S3Config::new(credentials);
+     config.region = region;
+diff --git a/crates/server/src/cli/store.rs b/crates/server/src/cli/store.rs
+index ab047d8..ec2cbfe 100644
+--- a/crates/server/src/cli/store.rs
++++ b/crates/server/src/cli/store.rs
+@@ -68,243 +68,97 @@ pub(super) fn open_existing_local_meta_redb_for(
+     })
+ }
+ 
+-/// Atomically allocate the next inode id from the persisted `meta:next_inode`
+-/// counter (default 1). On a lost race the commit returns `Conflict`; this retries
+-/// with capped exponential backoff, bounded by a **wall-clock budget**
+-/// ([`ALLOC_INODE_BUDGET`]) rather than a fixed attempt count, and gives up with an
+-/// `Err` only once that budget is spent — over distributed TiKV every attempt is a
+-/// network round-trip (proposal 0015 §"Composition, not refactor" item 3). A budget
+-/// (not a count) means a *contended* allocation on the single hot counter key keeps
+-/// retrying until it wins, so a normal burst of N concurrent creates is never rejected
+-/// as a "persistent conflict" just for exceeding some fixed N (Codex P2, #427).
+-/// Generic over `M: MetadataStore` so the dev (redb) and prod (TiKV) backends share
+-/// the identical allocator.
++/// Allocate the next inode id from the persisted `meta:next_inode` counter: the allocator every
++/// write path shares (the CLI's local and cluster `put`, the gateway's PUT and multipart
++/// Complete). The allocator itself lives in core ([`inode_alloc::allocate`], issue #687) so the
++/// deterministic simulator drives the same code; this composes it with the role's runtime.
+ ///
+-/// Public so the backend-selection regression can drive this exact production
+-/// helper generically (the mock `MetadataStore` is only constructible because the
++/// Whatever the counter holds (absent, stale, low, unreadable), the id returned has no
++/// `inode:` record when the allocation commits, is never `0` (the root) and never wraps: at the
++/// end of the id space the answer is an `Err`. A contended allocation retries with capped
++/// exponential backoff, bounded by a wall-clock budget ([`inode_alloc::ALLOC_BUDGET_MILLIS`])
++/// rather than an attempt count, so a normal burst of concurrent creates on the one hot counter
++/// key is never rejected as a "persistent conflict" (Codex P2, #427).
++///
++/// Generic over `M: MetadataStore` so the dev (redb) and prod (TiKV) backends share the
++/// identical allocator. Public so the backend-selection regression can drive this exact
++/// production helper generically (the mock `MetadataStore` is only constructible because the
+ /// helper is parameterized over `M` — the test load-bears the seam).
+ pub async fn alloc_inode<M: MetadataStore>(meta: &M) -> Result<u64, BoxError> {
+-    let deadline = tokio::time::Instant::now() + ALLOC_INODE_BUDGET;
+-    let mut attempt: u32 = 0;
+-    loop {
+-        let current = meta.get(NEXT_INODE_KEY).await?;
+-        let id: u64 = match &current {
+-            Some(bytes) => std::str::from_utf8(bytes)?.parse()?,
+-            None => 1,
+-        };
+-        let guard = match &current {
+-            Some(bytes) => WriteBatch::new().require(NEXT_INODE_KEY.to_vec(), bytes.clone()),
+-            None => WriteBatch::new().require_absent(NEXT_INODE_KEY.to_vec()),
+-        };
+-        let batch = guard.put(NEXT_INODE_KEY.to_vec(), (id + 1).to_string().into_bytes());
+-        if meta.commit(batch).await? == CommitOutcome::Committed {
+-            return Ok(id);
+-        }
+-        // Lost the race — back off (capped), but give up once a backoff would run
+-        // past the budget: that is a backend that genuinely cannot make progress,
+-        // not ordinary contention.
+-        let backoff = ALLOC_INODE_BASE_BACKOFF
+-            .saturating_mul(1u32 << attempt.min(ALLOC_INODE_MAX_SHIFT))
+-            .min(ALLOC_INODE_MAX_BACKOFF);
+-        if tokio::time::Instant::now() + backoff >= deadline {
+-            break;
+-        }
+-        tokio::time::sleep(backoff).await;
+-        attempt = attempt.saturating_add(1);
+-    }
+-    Err(format!(
+-        "alloc_inode: could not allocate an inode within {ALLOC_INODE_BUDGET:?} of contention (persistent metadata conflict)"
+-    )
+-    .into())
++    inode_alloc::allocate(meta, &mut RoleAllocRuntime::new()).await
+ }
+ 
+-/// Raise the persisted `meta:next_inode` allocator so the next [`alloc_inode`] returns an id
+-/// **≥ `floor`**. This is the seed a gateway runs at startup ([`crate::Gateway::recover`]) so a
+-/// restart over a non-empty store — or an in-place upgrade from a store an older single-process
+-/// gateway wrote with no counter — resumes allocating strictly above every inode already
+-/// committed (issue #364 durability finding 1). Idempotent and monotone: it only ever *raises*
+-/// the counter, and a concurrent allocator already past `floor` leaves it untouched. Generic
+-/// over `M` so the redb and TiKV backends share it, exactly as [`alloc_inode`] does.
+-///
+-/// **Total over the persisted counter's bytes** (issue #652). This runs inside
+-/// [`crate::Gateway::recover`], before the gateway serves anything, so a counter value it
+-/// cannot read must not end recovery: that would cost every healthy object its availability
+-/// over one damaged key, and nothing but manual repair leaves that state
+-/// (`docs/principles.md` §5 C-1). An unreadable counter states no floor to compare against,
+-/// so it is attributed on the same audit seam the `inode:` walk uses
+-/// (`wyrd.metadata.recovery.audit`, `crates/core/src/metadata.rs:2069-2083`) — quoting the
+-/// bytes it read, bounded and escaped, because a repair that destroys evidence without
+-/// recording it is not attributable — and **repaired** to `floor` under a compare-and-set on
+-/// those exact bytes. That guard is what keeps the repair monotone under contention: an
+-/// allocator that wrote a *readable* counter between this read and this commit wins, and the
+-/// retry then finds its value at or above the floor and leaves it alone, so the repair can
+-/// never rewind a live allocator.
++/// The allocator's runtime on every role that writes (ADR-0009): tokio's monotonic clock for
++/// the allocation budget and tokio's sleep for the backoff.
+ ///
+-/// The attribution is emitted **after** that compare-and-set resolves, and reports which way it
+-/// resolved ([`COUNTER_REPLACED`] / [`COUNTER_SUPERSEDED`]). Emitting it before the commit would
+-/// make the losing path claim a destructive repair that never happened — an audit record that
+-/// over-states what the store did is worse than none, because containment here *is* the
+-/// attribution.
+-///
+-/// "Readable" means **exactly** what [`alloc_inode`] means by it — the same
+-/// `from_utf8(…).parse::<u64>()` (`cli.rs:1655`), deliberately not a stricter or more liberal
+-/// grammar of its own. The two functions read one key, so a value only one of them accepts
+-/// would have this one repairing a counter the allocator is about to hand ids out of, or
+-/// leaving one the allocator will fail on — the split-brain reading of a single number.
+-///
+-/// `floor` is the one number in hand that is ≥ every inode id whose record is still on disk
+-/// (`metadata::high_water_marks`), which is what keeps the repair an over-, never an
+-/// under-approximation of the *stored* content. What no floor derived from stored records can
+-/// witness is an id that is **no longer stored**: one whose object was deleted
+-/// (`metadata::unlink` removes the inode key) or that was handed out and has committed
+-/// nothing yet. So this is the best answer available over bytes nobody can read, not a
+-/// reconstruction of the lost counter — and that residual is not new: since #364 finding 1
+-/// the absent-counter path below has seeded exactly this floor over a store with no counter
+-/// at all. Two facts bound it. Re-issuing such an id cannot re-mint a *chunk* id on the path
+-/// that calls this: the gateway's minter is a per-process random epoch and never derives an id
+-/// from the inode (`crate::Gateway::mint_chunk_id`, `lib.rs:246-258`, ADR-0019), and this
+-/// function's only production caller is `Gateway::recover` (`lib.rs:141`). The path that
+-/// *does* derive chunk ids from the inode ([`chunk_id_minter`], below) allocates through
+-/// [`alloc_inode`], which only ever reads-and-increments a readable counter and never seeds
+-/// one, so it cannot be rewound by this repair — only by an operator pointing both
+-/// compositions at one store, which is the pre-existing #364 residual and not this call's to
+-/// close.
+-///
+-/// Closing that residual is **allocator-side** work rather than recovery's, and it is tracked
+-/// as such. The two answers are a reservation the hand-out path honours, or an allocation that
+-/// fails closed over an id whose inode key still exists (`require_absent(inode_key(…))`); and
+-/// if a re-issued id must additionally never re-address a deleted object's still-live orphan
+-/// fragments, that check belongs to the minter that derives chunk ids from the inode
+-/// ([`chunk_id_minter`]), which allocates through [`alloc_inode`] and never reads this seed.
+-/// All of it lives where ids are handed out, not where a floor is recovered —
+-/// deferred: getwyrd/wyrd#687.
+-///
+-/// Leaving the bytes in place instead is the quiet failure and a larger one: [`alloc_inode`]
+-/// parses this same key (`cli.rs:1653-1657`), so every subsequent new-key PUT would fail on
+-/// it and the started gateway would be permanently write-dead until a human invents a
+-/// counter — the number the store's own `inode:` records already prove.
+-pub async fn seed_next_inode_floor<M: MetadataStore>(meta: &M, floor: u64) -> Result<(), BoxError> {
+-    // Never persist a counter below `alloc_inode`'s own first id: id 0 is `ROOT`, which no
+-    // allocation may hand out. `floor` is `max_inode + 1` (>= 1) from every caller in the
+-    // tree, so this only binds a hypothetical `floor == 0` on the repair path below.
+-    let repair_to = floor.max(1);
+-    loop {
+-        let current = meta.get(NEXT_INODE_KEY).await?;
+-        // An absent counter means "the next id is 1" — `alloc_inode`'s own default. Bytes
+-        // that do not parse mean the persisted counter states NOTHING: `None` here, which
+-        // never satisfies the floor test below, so the compare-and-set always runs and
+-        // repairs it.
+-        let mut unreadable: Option<&[u8]> = None;
+-        let have: Option<u64> = match &current {
+-            Some(bytes) => match std::str::from_utf8(bytes).ok().and_then(|s| s.parse().ok()) {
+-                Some(id) => Some(id),
+-                None => {
+-                    unreadable = Some(bytes);
+-                    None
+-                }
+-            },
+-            None => Some(1),
+-        };
+-        if have.is_some_and(|have| have >= floor) {
+-            return Ok(());
+-        }
+-        let guard = match &current {
+-            Some(bytes) => WriteBatch::new().require(NEXT_INODE_KEY.to_vec(), bytes.clone()),
+-            None => WriteBatch::new().require_absent(NEXT_INODE_KEY.to_vec()),
+-        };
+-        let batch = guard.put(NEXT_INODE_KEY.to_vec(), repair_to.to_string().into_bytes());
+-        let replaced = meta.commit(batch).await? == CommitOutcome::Committed;
+-        // Attribute AFTER the compare-and-set, reporting which way it went. Naming the bytes
+-        // before the commit would have the losing path assert a destructive repair that never
+-        // happened — the peer's value stands and this recovery changed nothing.
+-        if let Some(bytes) = unreadable {
+-            attribute_unreadable_next_inode(
+-                bytes,
+-                repair_to,
+-                if replaced {
+-                    COUNTER_REPLACED
+-                } else {
+-                    COUNTER_SUPERSEDED
+-                },
+-            );
+-        }
+-        if replaced {
+-            return Ok(());
++/// The budget is one allocation's whole lifecycle and this clock is its only source: read once
++/// for the deadline, then compared against the same source. Nothing durable is stamped with it.
++/// Under the simulator madsim virtualises tokio's time, and a test on tokio's paused clock
++/// (`start_paused`) advances it through the backoff. The clock alone is read without a running
++/// runtime (it falls back to the system's monotonic clock), so an allocation that never has to
++/// back off also completes under `pollster`.
++struct RoleAllocRuntime {
++    origin: tokio::time::Instant,
++}
++
++impl RoleAllocRuntime {
++    fn new() -> Self {
++        Self {
++            origin: tokio::time::Instant::now(),
+         }
+-        // Lost the race with a concurrent allocator/seed — re-read and re-check the floor.
+-        // The re-read is what makes progress: whoever won wrote a value, so the next pass
+-        // either clears the floor test or compare-and-sets against those bytes. Every
+-        // writer of this key in the tree ([`alloc_inode`] and this function) only ever
+-        // raises a numeric counter, so the sequence of winning values strictly increases
+-        // and the loop cannot cycle.
+-        //
+-        // What it deliberately does not carry is an attempt budget or a backoff. Each await
+-        // above is bounded by the `MetadataStore` implementation that owns the network, not
+-        // by this caller (`crates/traits/src/lib.rs:1000-1012`), and how long *startup*
+-        // should keep re-trying a contended counter — plus what giving up would mean, since
+-        // a budgeted give-up must return either `Err` (ending the totality this function
+-        // restores) or `Ok` below the floor (ending the floor invariant) — is
+-        // allocator-contention policy rather than recovery totality —
+-        // deferred: getwyrd/wyrd#687.
+     }
+ }
+ 
+-/// How many bytes of an unreadable `meta:next_inode` value the audit event quotes.
+-///
+-/// A destructive repair records what it replaced, but the seam imposes no ceiling on a
+-/// value's size (`crates/traits/src/lib.rs:995-999` leaves that to the backend), so the
+-/// quote is bounded: enough to recognise a torn counter, never enough for a damaged value to
+-/// become a log flood. The full length is reported beside it.
+-const DAMAGED_COUNTER_QUOTE_BYTES: usize = 64;
++impl inode_alloc::AllocRuntime for RoleAllocRuntime {
++    fn now_millis(&mut self) -> u64 {
++        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
++    }
+ 
+-/// The `outcome` of an [`attribute_unreadable_next_inode`] event when **this** recovery's
+-/// compare-and-set replaced the unreadable bytes it names with `repair_to`.
+-const COUNTER_REPLACED: &str = "replaced-by-this-recovery";
+-/// The `outcome` when the compare-and-set was **lost**: a concurrent writer replaced those
+-/// bytes first, so this recovery names what it read and changed nothing. Reported distinctly
+-/// because an audit record that claims a destructive repair which did not happen is worse than
+-/// no record at all — it sends an operator looking for a write no one made.
+-const COUNTER_SUPERSEDED: &str = "superseded-by-a-concurrent-writer";
++    fn wait(&mut self, millis: u64) -> impl Future<Output = ()> + Send {
++        tokio::time::sleep(Duration::from_millis(millis))
++    }
++}
+ 
+-/// Attribute a `meta:next_inode` value startup recovery could not read, on the durability
+-/// plane's audit seam — the same seam and shape the `inode:` walk uses for a row it cannot
+-/// account for (`crates/core/src/metadata.rs:2069-2083`).
++/// Raise the persisted `meta:next_inode` allocator so the next [`alloc_inode`] starts at or
++/// above `floor`. This is the seed a gateway runs at startup ([`crate::Gateway::recover`]), with
++/// `floor` one past the highest id the `inode:` records name, so a restart over a non-empty
++/// store, or an in-place upgrade from a store an older single-process gateway wrote with no
++/// counter, resumes allocating above every inode already committed instead of walking past them
++/// (issue #364 durability finding 1). The seed lives in core beside the allocator
++/// ([`inode_alloc::seed_floor`], issue #687); this keeps the role's entry point.
+ ///
+-/// Called **after** the compare-and-set resolves, with `outcome` saying which way it went
+-/// ([`COUNTER_REPLACED`] / [`COUNTER_SUPERSEDED`]), so the event states what the store actually
+-/// did rather than what the caller was about to attempt.
++/// Monotone: it only ever raises a readable counter, under a compare-and-set on the bytes it
++/// read, so a concurrent allocator already past `floor` is never rewound. **Total over the
++/// counter's bytes** (issue #652): an unreadable counter is replaced with `floor` and attributed
++/// on the `wyrd.metadata.recovery.audit` seam, quoting the bytes, rather than ending recovery.
+ ///
+-/// The key and the quoted bytes are rendered with [`slice::escape_ascii`] rather than
+-/// `String::from_utf8_lossy`: lossy rendering maps every invalid byte onto one replacement
+-/// character, so two different damaged values print the same and the operator cannot tell
+-/// which store state the event describes. Escaping is injective.
+-fn attribute_unreadable_next_inode(value: &[u8], repair_to: u64, outcome: &str) {
+-    let quote = &value[..value.len().min(DAMAGED_COUNTER_QUOTE_BYTES)];
+-    tracing::warn!(monotonic_counter.recovery_unreadable_inode_counter = 1_u64);
+-    tracing::warn!(
+-        target: "wyrd.metadata.recovery.audit",
+-        action = "unreadable-next-inode-counter",
+-        key = %NEXT_INODE_KEY.escape_ascii(),
+-        unreadable = %quote.escape_ascii(),
+-        unreadable_len = value.len(),
+-        repair_to,
+-        outcome,
+-        "the persisted inode counter does not parse as a u64: it is attributed here with the \
+-         bytes it held and the floor recovered from the `inode:` records, and `outcome` says \
+-         whether this recovery replaced them or a concurrent writer got there first — so one \
+-         damaged key neither stops the gateway from starting nor leaves it write-dead",
+-    );
++/// **Bounded, and safe to give up** (issue #687). It makes a fixed number of compare-and-set
++/// attempts and then returns `Ok(())` with the counter as it was. Recovery still starts, and
++/// nothing is left write-dead: the allocator does not trust the counter, replaces an unreadable
++/// one itself under the same compare-and-set and attribution, and walks past every id whose
++/// record exists. So when this seed gives up, the first allocation after the contention ends
++/// carries out the repair this seed could not. The seed is no longer the only repairer of the
++/// counter; it saves the first allocations that walk.
++pub async fn seed_next_inode_floor<M: MetadataStore>(meta: &M, floor: u64) -> Result<(), BoxError> {
++    inode_alloc::seed_floor(meta, floor).await
+ }
+ 
+-/// Mint chunk ids `inode_id << 64 | seq` — unique across objects and stable
+-/// across processes.
+-pub(super) fn chunk_id_minter(inode_id: u64) -> impl FnMut() -> ChunkId {
+-    let mut seq: u128 = 0;
+-    move || {
+-        let id = ((inode_id as u128) << 64) | seq;
+-        seq += 1;
+-        id
+-    }
++/// A fresh **coordination-free** chunk-id minter for one object (ADR-0019, issue #687): the
++/// gateway's own scheme ([`crate::ChunkIds`]), a random 63-bit epoch with the top bit set over a
++/// sequence from 0. Both `wyrd put` paths mint from it ([`cluster_store_put`] and
++/// `put_get::local_store_put`).
++///
++/// They used to mint `(inode_id << 64) | seq`, which made the chunk ids a function of the inode
++/// id. A write handed an id that already addressed another object (a counter that was absent,
++/// stale or rewound, or a deleted object's id handed out again) then minted that object's chunk
++/// ids, and since fragments are written before the create commit, it wrote over that object's
++/// fragment files before its own commit lost, or re-minted ids the orphan ledger had queued
++/// for reclaim. With ids drawn independently of the inode, two writers that share an inode id
++/// write disjoint fragments: one create commits, the other answers `Conflict`, and nothing
++/// another object owns is touched.
++pub(super) fn chunk_id_minter() -> impl FnMut() -> ChunkId {
++    let ids = crate::ChunkIds::new();
++    move || ids.mint()
+ }
+ 
+ // --- Static-endpoints gateway client mode (M2.8, issue #155, proposal 0004) ---
+@@ -317,12 +171,13 @@ pub(super) fn chunk_id_minter(inode_id: u64) -> impl FnMut() -> ChunkId {
+ //
+ // It deliberately reuses the SAME id machinery as the local-disk path
+ // (`alloc_inode` + `chunk_id_minter`, above): the inode comes from the persisted
+-// `meta:next_inode` counter and the chunk ids are derived from it. That is what
+-// lets several distinct objects PUT across *separate* invocations over one
+-// `--data-dir` each get a distinct, persisted inode and non-colliding chunk ids —
+-// an in-process counter (reset every process) would re-allocate inode 1 on the
+-// second PUT (a bogus "concurrent writer won" conflict) and reuse chunk id 1,
+-// clobbering the first object's fragments on the shared chunk store.
++// `meta:next_inode` counter, and the chunk ids from a fresh random epoch per object
++// (ADR-0019), never from the inode. That is what lets several distinct objects PUT
++// across *separate* invocations over one `--data-dir` each get a distinct, persisted
++// inode and non-colliding chunk ids — an in-process counter (reset every process)
++// would re-allocate inode 1 on the second PUT, and a chunk id derived from the inode
++// would let any inode handed out twice clobber another object's fragments on the
++// shared chunk store.
+ 
+ /// The chunk plane of the static-endpoints gateway client mode: the M2 fan-out
+ /// placement store ([`FanoutChunkStore`]) over one gRPC [`GrpcChunkStore`] client
+@@ -379,11 +234,12 @@ pub fn open_cluster_meta(data_dir: &str) -> Result<RedbMetadataStore, BoxError>
+ }
+ 
+ /// Store an object through the gateway client mode over `chunks`, allocating the
+-/// inode from the persisted `meta:next_inode` counter and deriving chunk ids from
+-/// it — exactly the local-disk path's [`write::write_new_object`] composition,
+-/// with the on-disk chunk store swapped for the gRPC fan-out. Persisting the ids
+-/// is what makes storing several distinct objects across separate invocations
+-/// (fresh process / new composition over the same `data_dir`) work.
++/// inode from the persisted `meta:next_inode` counter ([`alloc_inode`]) and minting
++/// coordination-free chunk ids ([`chunk_id_minter`]) — exactly the local-disk path's
++/// [`write::write_new_object`] composition, with the on-disk chunk store swapped for the
++/// gRPC fan-out. Persisting the inode counter is what makes storing several distinct
++/// objects across separate invocations (fresh process / new composition over the same
++/// `data_dir`) work.
+ pub async fn cluster_store_put<M: MetadataStore, C: PlacementChunkStore>(
+     meta: &M,
+     chunks: &C,
+@@ -393,7 +249,7 @@ pub async fn cluster_store_put<M: MetadataStore, C: PlacementChunkStore>(
+     durability: EcScheme,
+ ) -> Result<CommitOutcome, BoxError> {
+     let inode_id = alloc_inode(meta).await?;
+-    let next_id = chunk_id_minter(inode_id);
++    let next_id = chunk_id_minter();
+     let outcome = write::write_new_object(
+         meta,
+         chunks,
+diff --git a/crates/server/src/cli/tests.rs b/crates/server/src/cli/tests.rs
+index e1f2578..d967c8a 100644
+--- a/crates/server/src/cli/tests.rs
++++ b/crates/server/src/cli/tests.rs
+@@ -1,4 +1,5 @@
+ use super::*;
++use wyrd_traits::WriteBatch;
+ 
+ /// The probe's default bind follows `--bind`'s interface at the stable probe port:
+ /// a wildcard data bind must yield a wildcard probe (a container-loopback probe is
+@@ -456,19 +457,25 @@ fn parsed_args_consumes_flag_value_pairs() {
+     assert_eq!(parsed.flag("k"), Some("v"));
+ }
+ 
+-/// `chunk_id_minter` — `:375` `<<`. The id packs the inode into the high 64
+-/// bits with the sequence in the low bits; `>>` drops the inode entirely.
+-/// (The sibling `| -> ^` is an equivalent mutant — non-overlapping bit ranges
+-/// — handled in the equivalent-mutant declaration.)
++/// `chunk_id_minter` (issue #687): the CLI's `put` paths mint chunk ids from the gateway's
++/// coordination-free scheme (ADR-0019), not from the inode. Every id carries the epoch's top
++/// bit (≥ 2^127), one minter's ids share an epoch and count up from sequence 0, and two
++/// minters draw different epochs — so two objects handed the same inode id still write
++/// disjoint fragments.
+ #[test]
+-fn chunk_id_minter_packs_inode_in_the_high_bits() {
+-    let mut mint = chunk_id_minter(5);
+-    assert_eq!(
+-        mint(),
+-        5u128 << 64,
+-        "first id: inode in the high bits, seq 0"
++fn chunk_id_minter_is_coordination_free() {
++    let mut first = chunk_id_minter();
++    let a = first();
++    let b = first();
++    assert!(a >= 1u128 << 127, "the epoch's top bit is set: {a:#x}");
++    assert_eq!(a as u64, 0, "a fresh minter starts at sequence 0: {a:#x}");
++    assert_eq!(b, a + 1, "one minter counts up in the low bits");
++    let mut second = chunk_id_minter();
++    assert_ne!(
++        second() >> 64,
++        a >> 64,
++        "a second minter draws its own epoch, independent of any inode id"
+     );
+-    assert_eq!(mint(), (5u128 << 64) | 1, "seq increments in the low bits");
+ }
+ 
+ /// `:46` `<<` — the default chunk size is 1 MiB; `>>` collapses it to 0.
+diff --git a/crates/server/src/lib.rs b/crates/server/src/lib.rs
+index bcf5a96..502fc00 100644
+--- a/crates/server/src/lib.rs
++++ b/crates/server/src/lib.rs
+@@ -145,8 +145,9 @@ pub struct Gateway<M, C, Co> {
+     // Id allocation is cluster-safe: several gateway processes may run active-active over one
+     // shared fleet (M4, "one shared front door, N gateways", #465), so no id may be minted
+     // from per-process state that two processes seeded identically. Inodes come from the
+-    // SHARED store's `meta:next_inode` CAS allocator (`cli::alloc_inode`, the CLI cluster
+-    // path's scheme), so two gateways never mint the same inode. Chunk ids are
++    // SHARED store's `meta:next_inode` CAS allocator (`wyrd_core::inode_alloc`, through
++    // `cli::alloc_inode`, the CLI paths' allocator too), which never hands out an id whose
++    // record exists. Chunk ids are
+     // **coordination-free** (ADR-0019): a per-gateway random epoch (the high 64 bits) makes
+     // two processes draw disjoint id ranges without any shared counter, and a per-gateway
+     // monotonic sequence (the low 64 bits) never repeats within a process — so an
+@@ -217,15 +218,22 @@ where
+     /// record [`metadata::high_water_marks`] cannot read nor a `meta:next_inode` counter
+     /// [`seed_next_inode_floor`](crate::cli::seed_next_inode_floor) cannot read ends it —
+     /// each is attributed on the `wyrd.metadata.recovery.audit` seam and recovery continues,
+-    /// still seeding the allocator above every inode id whose bytes are on disk.
++    /// still seeding the allocator above every inode id whose bytes are on disk. Nor does a
++    /// store too large for one `scan`: the walk reads the `inode:` namespace in bounded pages.
++    ///
++    /// **The floor is a starting point, not a safety property** (issue #687). The allocator
++    /// never hands out an id whose record exists, whatever the counter holds, and repairs a
++    /// counter that is absent, low or unreadable on first use. So a floor that misses a key
++    /// inserted behind the paged walk's cursor, or a seed that gives up under contention
++    /// (it leaves the counter as it was and still returns `Ok`), costs the first allocations a
++    /// walk past occupied ids, never a collision.
+     pub async fn recover(&self) -> Result<()> {
+         let max_inode = metadata::high_water_marks(&*self.meta).await?;
+-        // `saturating_add` only binds when the mark is already `u64::MAX` — an id space with
+-        // no successor to seed, which is the exhausted allocator rather than an unreadable
+-        // record, and is reachable on this tree today through an ordinary decodable record at
+-        // that key (the mark has always come from the key). Making the hand-out side fail
+-        // closed there instead of computing `id + 1` (`cli.rs:1662`) is allocator safety —
+-        // deferred: getwyrd/wyrd#687.
++        // `saturating_add` only binds when the mark is already `u64::MAX`, an id with no
++        // successor. The floor is then the allocator's `SPENT` mark, and the next allocation
++        // answers `AllocError::Exhausted` instead of wrapping to the root inode: the allocator
++        // fails closed at the end of the id space (`wyrd_core::inode_alloc::allocate`), so
++        // seeding the spent mark is safe and recovery still returns `Ok`.
+         crate::cli::seed_next_inode_floor(&*self.meta, max_inode.saturating_add(1)).await
+     }
+ 
+@@ -359,6 +367,12 @@ where
+     /// [`GatewayError::NoSuchContainer`] when the container has no record by then or a delete
+     /// holds it ([`container_lost`](Self::container_lost)), and [`GatewayError::Conflict`]
+     /// otherwise. `None` for a key in no container.
++    ///
++    /// The overwrite also pins `key`'s binding to the id it resolved
++    /// ([`write::commit_overwrite_bound`], issue #687): the commit requires the dirent to still
++    /// bind that id beside the prior record's exact bytes, so if `key` was deleted and its id
++    /// handed to another object between the resolve and the read of the prior, the commit
++    /// answers [`GatewayError::Conflict`] instead of replacing that object's content.
+     async fn commit_written(
+         &self,
+         key: &str,
+@@ -370,15 +384,23 @@ where
+                 let prior = read::read_inode(&*self.meta, inode_id)
+                     .await?
+                     .ok_or(GatewayError::DanglingDirent)?;
+-                write::commit_overwrite(&*self.meta, bucket, inode_id, &prior, plan, now_millis())
+-                    .await?
++                let binding = metadata::NamePin::new(ROOT, key, inode_id);
++                write::commit_overwrite_bound(
++                    &*self.meta,
++                    bucket,
++                    &binding,
++                    &prior,
++                    plan,
++                    now_millis(),
++                )
++                .await?
+             }
+             None => {
+                 // Allocate the inode from the SHARED store's `meta:next_inode` CAS allocator,
+-                // exactly as the CLI cluster path does (`cli::cluster_store_put`,
+-                // `cli.rs:1158`; allocator body `cli.rs:1027`) — never a per-process counter,
+-                // so two active-active gateways seeded from the same baseline mint DISTINCT
+-                // inodes and the create CAS resolves any dirent race cleanly (issue #477).
++                // exactly as the CLI paths do (`cli::alloc_inode`, delegating to
++                // `wyrd_core::inode_alloc::allocate`) — never a per-process counter, so two
++                // active-active gateways seeded from the same baseline mint DISTINCT inodes and
++                // the create CAS resolves any dirent race cleanly (issue #477).
+                 let inode_id = crate::cli::alloc_inode(&*self.meta).await?;
+                 write::commit_create(&*self.meta, bucket, ROOT, key, inode_id, plan, now_millis())
+                     .await?
+@@ -466,7 +488,9 @@ where
+     }
+ 
+     /// S3 GET: read the object stored under `key`, or `None` if there is none.
+-    /// Fragment checksums are verified on the way out (never returns bad data).
++    /// Fragment checksums are verified on the way out (never returns bad data). The record is
++    /// served only while `key` binds its id ([`read::read_path`], issue #687), so an id handed
++    /// to another object after `key` was deleted never answers for `key`.
+     pub async fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>> {
+         read::read_path(&*self.meta, &*self.chunks, ROOT, key).await
+     }
+@@ -485,20 +509,25 @@ where
+ /// reuses the inode but stores a new version's fragments) mints fresh ids rather than
+ /// re-minting the prior version's. The epoch's top bit is set, so every id is ≥ 2^127 — clear
+ /// of the `< 2^64` space no minter in this tree allocates from (which is why recovery computes
+-/// no chunk-id floor at all, issue #652) and of the cluster path's `(inode << 64) | seq` ids.
++/// no chunk-id floor at all, issue #652).
++///
++/// The CLI's `put` paths mint from it too (`cli::store::chunk_id_minter`, issue #687): one
++/// fresh minter per object, so their chunk ids no longer derive from the inode id. An inode id
++/// handed out twice (a damaged counter, a deleted object's id re-issued) therefore never
++/// re-mints a chunk id another object's fragments, `pending:` leases or orphan records hold.
+ ///
+ /// A clone shares the sequence, so a multipart part staged on a task of its own (#1194,
+ /// `multipart::upload_part`) mints from the same sequence as the PUT paths, and the
+ /// within-process uniqueness above still holds.
+ #[derive(Clone)]
+-struct ChunkIds {
++pub(crate) struct ChunkIds {
+     epoch: u64,
+     next_seq: Arc<AtomicU64>,
+ }
+ 
+ impl ChunkIds {
+     /// A fresh minter: a new random epoch, its sequence at 0.
+-    fn new() -> Self {
++    pub(crate) fn new() -> Self {
+         Self {
+             epoch: random_chunk_epoch(),
+             next_seq: Arc::new(AtomicU64::new(0)),
+@@ -506,7 +535,7 @@ impl ChunkIds {
+     }
+ 
+     /// The next chunk id: the epoch over the next sequence number.
+-    fn mint(&self) -> ChunkId {
++    pub(crate) fn mint(&self) -> ChunkId {
+         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+         (u128::from(self.epoch) << 64) | u128::from(seq)
+     }
+@@ -519,7 +548,7 @@ impl ChunkIds {
+ /// their chunk-id ranges are disjoint and neither can overwrite a chunk the other committed —
+ /// the multi-writer invariant (issue #477), without a shared allocator. Setting the top bit
+ /// keeps every minted id ≥ 2^127, clear of the `< 2^64` space no minter in this tree
+-/// allocates from (issue #652) and of the cluster path's `(inode << 64) | seq` ids.
++/// allocates from (issue #652).
+ ///
+ /// The entropy is [`random_u64`]'s.
+ fn random_chunk_epoch() -> u64 {
+@@ -845,8 +874,9 @@ where
+     /// fragment (issue #506). This is exactly the metadata-resolution half of
+     /// [`get_object_streaming`](Self::get_object_streaming) (the shared
+     /// [`read::committed_inode`] lookup above) with the fragment-streaming half
+-    /// (channel + spawned reader task) omitted, so a HEAD of a large object costs one
+-    /// metadata round-trip, not a chunk read.
++    /// (channel + spawned reader task) omitted, so a HEAD of a large object costs metadata
++    /// point reads, not a chunk read. The lookup re-reads the dirent and the record once so it
++    /// answers only with the record `key` binds (issue #687).
+     async fn head_object(&self, key: &str) -> Result<Option<ObjectMeta>> {
+         // The inode id is not needed here: HEAD never resolves the chunk map (a segmented
+         // root's own fields answer it), which is what keeps it one metadata round-trip beside the
+diff --git a/crates/server/tests/gateway_cluster.rs b/crates/server/tests/gateway_cluster.rs
+index 1c3ba09..53565e0 100644
+--- a/crates/server/tests/gateway_cluster.rs
++++ b/crates/server/tests/gateway_cluster.rs
+@@ -18,9 +18,9 @@
+ //! per-process inode counter (reset every invocation) would re-allocate inode 1
+ //! on the second PUT and fail it as a bogus `Conflict`, and would reuse chunk id
+ //! 1 — clobbering the first object's fragments on the shared chunk store. Routing
+-//! the cluster path through the persisted `meta:next_inode` allocator (and
+-//! inode-derived chunk ids), exactly as the local-disk path does, is what makes
+-//! both objects survive and round-trip byte-identically.
++//! the cluster path through the persisted `meta:next_inode` allocator (and the
++//! coordination-free chunk-id minter, ADR-0019; #687), exactly as the local-disk
++//! path does, is what makes both objects survive and round-trip byte-identically.
+ 
+ #![forbid(unsafe_code)]
+ 
+diff --git a/crates/server/tests/gateway_lease_expiry.rs b/crates/server/tests/gateway_lease_expiry.rs
+index 0dd684a..5972108 100644
+--- a/crates/server/tests/gateway_lease_expiry.rs
++++ b/crates/server/tests/gateway_lease_expiry.rs
+@@ -3,8 +3,10 @@
+ //! `Gateway::put_object`, where the pending lease is stamped at `now + ttl`.
+ //!
+ //! The expiry is only observable when a PUT LOSES its commit (a winning PUT
+-//! releases the lease), so we pre-occupy the inode the create will allocate to
+-//! force a conflict, then read the leftover lease. The gateway reads the real wall
++//! releases the lease), so the store refuses the create commit (the batch that binds
++//! the key) to force a conflict, then the test reads the leftover lease. (It used to
++//! pre-occupy the inode the create would allocate; since #687 the allocator never hands
++//! out an id whose record exists, so that no longer loses the PUT.) The gateway reads the real wall
+ //! clock, so we pin the boundary by direction: `now + ttl` is in the FUTURE, while
+ //! `now - ttl` lands in the PAST — asserting the lease expires no earlier than the
+ //! instant the PUT started kills the mutant.
+@@ -34,6 +36,9 @@ use wyrd_traits::{
+ #[derive(Clone, Default)]
+ struct MemMeta {
+     kv: Arc<Mutex<HashMap<Vec<u8>, Bytes>>>,
++    /// A key whose put makes a conditional commit answer `Conflict`, as if a racing writer had
++    /// moved one of its preconditions first.
++    refuse: Arc<Mutex<Option<Vec<u8>>>>,
+ }
+ 
+ #[async_trait]
+@@ -64,6 +69,12 @@ impl MetadataStore for MemMeta {
+     }
+ 
+     async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
++        let refused = self.refuse.lock().unwrap().clone();
++        if !batch.preconditions.is_empty()
++            && batch.puts.iter().any(|(k, _)| Some(k) == refused.as_ref())
++        {
++            return Ok(CommitOutcome::Conflict);
++        }
+         let mut kv = self.kv.lock().unwrap();
+         for pre in &batch.preconditions {
+             if kv.get(&pre.key).cloned() != pre.expected {
+@@ -121,7 +132,7 @@ fn now_millis() -> u64 {
+ }
+ 
+ /// `lib.rs:118` `+ -> -`/`*` — `put_object` stamps its pending lease at `now + ttl`,
+-/// a FUTURE instant. Force a losing PUT (pre-occupy the inode the create allocates)
++/// a FUTURE instant. Force a losing PUT (the store refuses the commit that binds the key)
+ /// and assert the leftover lease expires no earlier than the moment the PUT began;
+ /// `now - ttl` lands in the past and `now * ttl` overshoots wildly, so both fail.
+ #[tokio::test]
+@@ -130,18 +141,14 @@ async fn losing_put_leaves_a_future_dated_lease() {
+     let probe = meta.clone();
+     let gw = Gateway::new(meta, MemChunks::default(), MemCoordination::new());
+ 
+-    // Inode 1 is the id the first create allocates; occupying it forces a conflict.
+-    probe
+-        .kv
+-        .lock()
+-        .unwrap()
+-        .insert(metadata::inode_key(1), Bytes::from_static(b"occupied"));
++    // The create commit binds `obj`; refusing it loses the PUT as a racing writer would.
++    *probe.refuse.lock().unwrap() = Some(metadata::dirent_key(0, "obj"));
+ 
+     let started = now_millis();
+     let err = gw.put_object("obj", b"a losing put").await.unwrap_err();
+     assert!(
+         err.to_string().contains("concurrent writer"),
+-        "the pre-occupied inode makes the PUT lose: {err}"
++        "the refused create commit makes the PUT lose: {err}"
+     );
+ 
+     let finished = now_millis();
+diff --git a/crates/server/tests/inode_allocator_safety.rs b/crates/server/tests/inode_allocator_safety.rs
+new file mode 100644
+index 0000000..a2c5084
+--- /dev/null
++++ b/crates/server/tests/inode_allocator_safety.rs
+@@ -0,0 +1,955 @@
++//! **An identity handed to a writer, or obtained by resolving a name, never addresses durable
++//! state that caller does not own, however stale, low, absent or damaged the persisted
++//! `meta:next_inode` counter is** (issue #687).
++//!
++//! On `origin/main` the counter was trusted: `cli::alloc_inode` handed out whatever it said,
++//! the CLI's `put` paths minted chunk ids as `(inode_id << 64) | seq`, and fragments are written
++//! before the create commit. So a write handed a live object's id wrote over that object's
++//! fragment files before its own commit lost, a write handed a deleted object's id re-minted
++//! the chunk ids the orphan ledger had queued for reclaim, and an overwrite or a read that
++//! resolved a name acted on whatever record the id held a moment later. Each leg below drives
++//! one of those through the production paths over the real backends (redb on disk,
++//! `FsChunkStore`, `MemCoordination`) and asserts the harm, not the mechanism:
++//!
++//! 1. **absent counter** — a second object's PUT commits and both read back;
++//! 2. **stale counter** (set to a live object's id) — the same;
++//! 3. **deleted id** re-issued — no chunk id of the new object equals one the deleted object
++//!    had (those are the orphan ledger's);
++//! 4. **exhausted id space** — `alloc_inode` answers `Err` (no panic, no `Ok(0)`) and changes
++//!    nothing; recovery over an `inode:<u64::MAX>` record still starts;
++//! 5. **bounded seed** — recovery over a perpetually conflicting store and an unreadable counter
++//!    returns in bounded time, and once the contention ends a new-key PUT commits and leaves a
++//!    readable counter above every committed id;
++//! 6. **recovery past the scan cap** — the `inode:` walk pages, so a store with more records
++//!    than one `scan` may return still recovers, to the exact floor;
++//! 7. **two writers share an id across the fragment-write window** — every acknowledged PUT
++//!    reads back intact, at most one binds the id, and the loser leaves no dirent;
++//! 8. **an overwrite in flight across delete-and-reuse** — it never lands on the object that
++//!    took the deleted name's id;
++//! 9. **a read in flight across delete-and-reuse** — GET and HEAD never answer for the deleted
++//!    name with the other object's bytes, size or ETag.
++//!
++//! Only API that is public on `origin/main` is named here, so the test builds against the
++//! base tree and goes red there on its assertions, not on compilation.
++
++#![forbid(unsafe_code)]
++
++use std::path::PathBuf;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::mpsc::{self, RecvTimeoutError};
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use bytes::Bytes;
++use wyrd_chunkstore_fs::FsChunkStore;
++use wyrd_coordination_mem::MemCoordination;
++use wyrd_core::metadata::{
++    self, dirent_key, inode_key, ChunkMap, EcScheme, InodeId, InodeRecord, InodeState,
++};
++use wyrd_gateway_core::{ContainerCreateAnswer, ContainerGateway, ObjectGateway};
++use wyrd_metadata_redb::RedbMetadataStore;
++use wyrd_server::cli::{alloc_inode, cluster_store_get, cluster_store_put, seed_next_inode_floor};
++use wyrd_server::Gateway;
++use wyrd_traits::{ChunkId, CommitOutcome, MetadataStore, ScanPage, WriteBatch};
++
++/// `cli::NEXT_INODE_KEY` is crate-private; the on-disk key is `meta:next_inode`.
++const NEXT_INODE_KEY: &[u8] = b"meta:next_inode";
++/// Every object key binds under the root inode (`lib::ROOT`, crate-private).
++const ROOT: InodeId = 0;
++/// A small chunk so every object here is several chunks.
++const CHUNK: usize = 4;
++/// RS(2,1): three fragments per chunk, so an object is more than one fragment.
++const RS: EcScheme = EcScheme::ReedSolomon { k: 2, m: 1 };
++/// How long a leg waits on a call that could hang before it calls it hung.
++///
++/// A **harness deadline, not a lifecycle clock** (ADR-0009): nothing under test is stamped or
++/// compared against it; it only decides when this test stops waiting.
++const HANG: Duration = Duration::from_secs(30);
++
++/// A tempdir holding a redb file and a fragment directory.
++struct Fixture {
++    _dir: tempfile::TempDir,
++    db: PathBuf,
++    frags: PathBuf,
++}
++
++impl Fixture {
++    fn new() -> Self {
++        let dir = tempfile::tempdir().expect("temp dir");
++        let db = dir.path().join("meta.redb");
++        let frags = dir.path().join("frags");
++        Self {
++            _dir: dir,
++            db,
++            frags,
++        }
++    }
++
++    fn meta(&self) -> RedbMetadataStore {
++        RedbMetadataStore::open(&self.db).expect("open redb")
++    }
++
++    fn chunks(&self) -> FsChunkStore {
++        FsChunkStore::open(&self.frags).expect("open fs chunk store")
++    }
++}
++
++/// `cluster_store_put` with this file's chunking, answering the commit outcome.
++async fn put(
++    meta: &impl MetadataStore,
++    chunks: &FsChunkStore,
++    key: &str,
++    data: &[u8],
++) -> CommitOutcome {
++    cluster_store_put(meta, chunks, key, data, CHUNK, RS)
++        .await
++        .unwrap_or_else(|e| panic!("cluster_store_put `{key}`: {e}"))
++}
++
++/// `cluster_store_get`, failing the test on a read error.
++async fn get(meta: &impl MetadataStore, chunks: &FsChunkStore, key: &str) -> Option<Vec<u8>> {
++    cluster_store_get(meta, chunks, key)
++        .await
++        .unwrap_or_else(|e| panic!("cluster_store_get `{key}`: {e}"))
++}
++
++/// The inode id `key` resolves to.
++async fn id_of(meta: &impl MetadataStore, key: &str) -> Option<InodeId> {
++    wyrd_core::read::resolve(meta, ROOT, key)
++        .await
++        .expect("resolve the key")
++}
++
++/// The chunk ids of the committed record under `id`.
++async fn chunk_ids(meta: &impl MetadataStore, id: InodeId) -> Vec<ChunkId> {
++    let bytes = meta
++        .get(&inode_key(id))
++        .await
++        .expect("get the inode record")
++        .expect("the inode record exists");
++    let record: InodeRecord = metadata::decode(&bytes).expect("decode the inode record");
++    record
++        .chunk_map
++        .as_flat()
++        .expect("a flat chunk map")
++        .iter()
++        .map(|chunk| chunk.id)
++        .collect()
++}
++
++/// Set the counter to `value` (blind), or delete it.
++async fn set_counter(meta: &impl MetadataStore, value: Option<&[u8]>) {
++    let batch = match value {
++        Some(value) => {
++            WriteBatch::new().put(NEXT_INODE_KEY.to_vec(), Bytes::copy_from_slice(value))
++        }
++        None => WriteBatch::new().delete(NEXT_INODE_KEY.to_vec()),
++    };
++    meta.commit(batch).await.expect("write the counter");
++}
++
++/// The counter's raw bytes.
++async fn counter(meta: &impl MetadataStore) -> Option<Bytes> {
++    meta.get(NEXT_INODE_KEY).await.expect("get the counter")
++}
++
++/// The counter as a number, if it is one.
++async fn counter_number(meta: &impl MetadataStore) -> Option<u64> {
++    let bytes = counter(meta).await?;
++    std::str::from_utf8(&bytes).ok()?.parse().ok()
++}
++
++/// Run `job` on its own thread and fail, rather than hang, if it has not returned within
++/// [`HANG`]. Mirrors `within` in `gateway_recover_totality.rs`: a call that never returns is
++/// an assertion failure, not a stalled suite.
++fn within<T: Send + 'static>(what: &str, job: impl FnOnce() -> T + Send + 'static) -> T {
++    let (tx, rx) = mpsc::channel();
++    let worker = std::thread::spawn(move || {
++        let _ = tx.send(job());
++    });
++    let outcome = match rx.recv_timeout(HANG) {
++        Ok(outcome) => outcome,
++        Err(RecvTimeoutError::Timeout) => {
++            panic!("{what} did not return within {HANG:?}: it must finish in bounded time")
++        }
++        Err(RecvTimeoutError::Disconnected) => panic!("{what}: the worker thread panicked"),
++    };
++    worker.join().expect("join the worker thread");
++    outcome
++}
++
++/// Legs 1 and 2: object A is stored, the counter is damaged by `damage`, object B is stored.
++async fn second_object_survives(damage: impl AsyncFnOnce(&RedbMetadataStore, InodeId)) {
++    let fx = Fixture::new();
++    let meta = fx.meta();
++    let chunks = fx.chunks();
++    const A: &[u8] = b"object A: twelve chunks of bytes!!!!";
++    const B: &[u8] = b"object B: the same length, other..!!";
++
++    assert_eq!(put(&meta, &chunks, "a", A).await, CommitOutcome::Committed);
++    let a_id = id_of(&meta, "a").await.expect("a is bound");
++    damage(&meta, a_id).await;
++
++    assert_eq!(
++        put(&meta, &chunks, "b", B).await,
++        CommitOutcome::Committed,
++        "B's PUT must commit: the allocator must not hand B the id A's record holds"
++    );
++    assert_eq!(
++        get(&meta, &chunks, "a").await.as_deref(),
++        Some(A),
++        "A must read back byte-identical after B was written: B must not have written over \
++         A's fragment files"
++    );
++    assert_eq!(get(&meta, &chunks, "b").await.as_deref(), Some(B));
++    assert_ne!(
++        id_of(&meta, "b").await,
++        Some(a_id),
++        "B has its own inode id"
++    );
++}
++
++/// **Leg 1 — absent counter.**
++#[tokio::test]
++async fn absent_counter_never_hands_out_a_live_id() {
++    second_object_survives(async |meta: &RedbMetadataStore, _a_id: InodeId| {
++        set_counter(meta, None).await;
++        assert_eq!(counter(meta).await, None, "fixture: the counter is absent");
++    })
++    .await;
++}
++
++/// **Leg 2 — stale counter**, set to A's own id.
++#[tokio::test]
++async fn stale_counter_never_hands_out_a_live_id() {
++    second_object_survives(async |meta: &RedbMetadataStore, a_id: InodeId| {
++        set_counter(meta, Some(a_id.to_string().as_bytes())).await;
++        assert_eq!(
++            counter_number(meta).await,
++            Some(a_id),
++            "fixture: the counter points at A's id"
++        );
++    })
++    .await;
++}
++
++/// **Leg 3 — deleted id.** A is removed with `metadata::unlink`, which hands its fragments to
++/// the GC orphan ledger; the counter is set back to A's former id, which has no record now, so
++/// B may be handed it. No chunk id of B's may equal one of A's: those still belong to the
++/// ledger, and GC would reclaim B's fragments under them.
++#[tokio::test]
++async fn a_reissued_deleted_id_never_remints_its_chunk_ids() {
++    let fx = Fixture::new();
++    let meta = fx.meta();
++    let chunks = fx.chunks();
++
++    assert_eq!(
++        put(&meta, &chunks, "a", b"the deleted object").await,
++        CommitOutcome::Committed
++    );
++    let a_id = id_of(&meta, "a").await.expect("a is bound");
++    let a_chunks = chunk_ids(&meta, a_id).await;
++    assert!(!a_chunks.is_empty(), "fixture: A has chunks");
++
++    let removed = metadata::unlink(&meta, None, ROOT, "a", 0)
++        .await
++        .expect("unlink a")
++        .expect("a was bound");
++    assert_eq!(
++        removed.outcome,
++        CommitOutcome::Committed,
++        "fixture: A is removed"
++    );
++    assert!(
++        !meta
++            .scan(metadata::ORPHAN_PREFIX)
++            .await
++            .expect("scan the orphan ledger")
++            .is_empty(),
++        "fixture: the unlink queued A's fragments on the orphan ledger"
++    );
++    set_counter(&meta, Some(a_id.to_string().as_bytes())).await;
++
++    assert_eq!(
++        put(&meta, &chunks, "b", b"the new object, other bytes").await,
++        CommitOutcome::Committed
++    );
++    let b_id = id_of(&meta, "b").await.expect("b is bound");
++    let b_chunks = chunk_ids(&meta, b_id).await;
++    let reminted: Vec<String> = b_chunks
++        .iter()
++        .filter(|id| a_chunks.contains(id))
++        .map(|id| format!("{id:#x}"))
++        .collect();
++    assert!(
++        reminted.is_empty(),
++        "B (inode {b_id}) re-minted chunk ids the deleted A (inode {a_id}) had, which the \
++         orphan ledger still names: {reminted:?}"
++    );
++    assert_eq!(
++        get(&meta, &chunks, "b").await.as_deref(),
++        Some(&b"the new object, other bytes"[..])
++    );
++}
++
++/// **Leg 4 — exhausted id space.** A counter at `u64::MAX` has no successor: the allocator
++/// must refuse (no panic, no `Ok(0)`, no wrap) and leave it as it is. And a store holding an
++/// `inode:<u64::MAX>` record still recovers, after which the allocator refuses too.
++#[tokio::test]
++async fn the_id_space_fails_closed_at_its_end() {
++    let max = u64::MAX.to_string();
++
++    let meta = Arc::new(RedbMetadataStore::in_memory().expect("redb"));
++    set_counter(&*meta, Some(max.as_bytes())).await;
++    let allocating = Arc::clone(&meta);
++    let answer =
++        tokio::spawn(async move { alloc_inode(&*allocating).await.map_err(|e| e.to_string()) })
++            .await
++            .expect("alloc_inode must not panic at the end of the id space");
++    assert!(
++        answer.is_err(),
++        "a counter at u64::MAX has no successor: alloc_inode must answer Err, got {answer:?}"
++    );
++    assert_eq!(
++        counter(&*meta).await.as_deref(),
++        Some(max.as_bytes()),
++        "the refused allocation leaves the counter unchanged"
++    );
++
++    let fx = Fixture::new();
++    {
++        let meta = fx.meta();
++        let record = InodeRecord {
++            size: 0,
++            chunk_map: ChunkMap::default(),
++            state: InodeState::Committed,
++            version: 1,
++            ..InodeRecord::default()
++        };
++        meta.commit(WriteBatch::new().put(inode_key(u64::MAX), metadata::encode(&record)))
++            .await
++            .expect("store the inode:u64::MAX record");
++    }
++    let gateway = Gateway::new(fx.meta(), fx.chunks(), MemCoordination::new());
++    gateway
++        .recover()
++        .await
++        .expect("recovery over an inode:u64::MAX record must still start the gateway");
++    drop(gateway);
++    let meta = Arc::new(fx.meta());
++    let allocating = Arc::clone(&meta);
++    let answer =
++        tokio::spawn(async move { alloc_inode(&*allocating).await.map_err(|e| e.to_string()) })
++            .await
++            .expect("alloc_inode must not panic after recovering over inode:u64::MAX");
++    assert!(
++        answer.is_err(),
++        "after recovering over inode:u64::MAX the id space is spent: alloc_inode must answer \
++         Err, not an id; got {answer:?}"
++    );
++}
++
++/// A `MetadataStore` over a real redb store whose every `commit` answers `Conflict` while
++/// `conflicting` is set: perpetual contention on demand. Reads and, with the switch off,
++/// commits are the real store's.
++#[derive(Clone)]
++struct Contended {
++    inner: Arc<RedbMetadataStore>,
++    conflicting: Arc<AtomicBool>,
++}
++
++#[async_trait::async_trait]
++impl MetadataStore for Contended {
++    async fn get(&self, key: &[u8]) -> wyrd_traits::Result<Option<Bytes>> {
++        self.inner.get(key).await
++    }
++
++    async fn scan(&self, prefix: &[u8]) -> wyrd_traits::Result<Vec<(Vec<u8>, Bytes)>> {
++        self.inner.scan(prefix).await
++    }
++
++    async fn scan_page(
++        &self,
++        prefix: &[u8],
++        after: Option<&[u8]>,
++        limit: usize,
++    ) -> wyrd_traits::Result<ScanPage> {
++        self.inner.scan_page(prefix, after, limit).await
++    }
++
++    async fn commit(&self, batch: WriteBatch) -> wyrd_traits::Result<CommitOutcome> {
++        if self.conflicting.load(Ordering::SeqCst) {
++            return Ok(CommitOutcome::Conflict);
++        }
++        self.inner.commit(batch).await
++    }
++}
++
++/// **Leg 5 — a bounded seed, and the store still writes afterwards.** Recovery over a store
++/// whose every commit conflicts, with an unreadable counter, must return `Ok(())` in bounded
++/// time. Once the contention ends, a new-key PUT through the same store must commit, read back,
++/// and leave a readable counter above every committed id: a seed that gave up must not have
++/// left the store unable to allocate.
++#[tokio::test]
++async fn a_seed_that_gives_up_leaves_the_store_writable() {
++    let fx = Fixture::new();
++    let store = Contended {
++        inner: Arc::new(fx.meta()),
++        conflicting: Arc::new(AtomicBool::new(false)),
++    };
++    let chunks = fx.chunks();
++    assert_eq!(
++        put(&store, &chunks, "a", b"first object").await,
++        CommitOutcome::Committed
++    );
++    assert_eq!(
++        put(&store, &chunks, "b", b"second object").await,
++        CommitOutcome::Committed
++    );
++    set_counter(&*store.inner, Some(b"not-a-number")).await;
++    store.conflicting.store(true, Ordering::SeqCst);
++
++    let recovering = store.clone();
++    let frags = fx.frags.clone();
++    let recovered = within(
++        "Gateway::recover over a perpetually conflicting store",
++        move || {
++            let gateway = Gateway::new(
++                recovering,
++                FsChunkStore::open(&frags).expect("fs chunk store"),
++                MemCoordination::new(),
++            );
++            pollster::block_on(gateway.recover()).map_err(|e| e.to_string())
++        },
++    );
++    recovered.expect("recovery must return Ok(()) when its seed cannot commit");
++
++    store.conflicting.store(false, Ordering::SeqCst);
++    assert_eq!(
++        put(&store, &chunks, "c", b"written after the contention").await,
++        CommitOutcome::Committed,
++        "once the contention ends, a new-key PUT must commit over the counter the seed left"
++    );
++    assert_eq!(
++        get(&store, &chunks, "c").await.as_deref(),
++        Some(&b"written after the contention"[..])
++    );
++    assert_eq!(
++        get(&store, &chunks, "a").await.as_deref(),
++        Some(&b"first object"[..])
++    );
++    assert_eq!(
++        get(&store, &chunks, "b").await.as_deref(),
++        Some(&b"second object"[..])
++    );
++    let mut ids = Vec::new();
++    for key in ["a", "b", "c"] {
++        ids.push(id_of(&store, key).await.expect("bound"));
++    }
++    let highest = *ids.iter().max().expect("three ids");
++    let next = counter_number(&store).await;
++    assert!(
++        next.is_some_and(|next| next > highest),
++        "the counter must afterwards parse as a number above every committed inode id \
++         ({ids:?}); it holds {:?}",
++        counter(&store).await
++    );
++}
++
++/// **Leg 6 — recovery past the scan cap.** More committed `inode:` records than one `scan` of
++/// this store may return, the counter deleted before recovery, ids whose decimal order differs
++/// from their byte order, and a gap below the highest id: recovery must start, and the next
++/// allocation must be exactly one past the highest stored id, the floor an uncapped store
++/// seeds. A walk that dropped any page would seed below 20 and hand out an id in the gap.
++#[tokio::test]
++async fn recovery_pages_past_the_scan_cap_to_the_exact_floor() {
++    const CAP: usize = 2;
++    const IDS: [InodeId; 6] = [2, 3, 9, 10, 11, 20];
++    let fx = Fixture::new();
++    {
++        let meta = fx.meta();
++        let record = InodeRecord {
++            size: 0,
++            chunk_map: ChunkMap::default(),
++            state: InodeState::Committed,
++            version: 1,
++            ..InodeRecord::default()
++        };
++        for id in IDS {
++            meta.commit(WriteBatch::new().put(inode_key(id), metadata::encode(&record)))
++                .await
++                .expect("store an inode record");
++        }
++        set_counter(&meta, None).await;
++        drop(meta);
++        let capped = fx.meta().with_scan_cap(CAP);
++        assert!(
++            capped.scan(b"inode:").await.is_err(),
++            "fixture: one scan of the inode: namespace exceeds this store's cap"
++        );
++    }
++
++    let gateway = Gateway::new(
++        fx.meta().with_scan_cap(CAP),
++        fx.chunks(),
++        MemCoordination::new(),
++    );
++    gateway
++        .recover()
++        .await
++        .expect("recovery must page past the scan cap rather than refuse to start");
++    drop(gateway);
++
++    let meta = fx.meta();
++    assert_eq!(
++        alloc_inode(&meta).await.expect("allocate after recovery"),
++        21,
++        "the next id must be one past the highest stored inode id (20)"
++    );
++}
++
++/// Holds one writer at its **create** commit: the batch whose puts include `dirent`. That
++/// batch's `inode:` key is reported through `reached`, then the commit waits for `release`.
++/// Every other commit (the allocator's, the lease intents') passes straight through, which is
++/// why the commit is found by its content and not by counting.
++struct HoldAtCreate {
++    inner: Arc<RedbMetadataStore>,
++    dirent: Vec<u8>,
++    reached: Mutex<Option<tokio::sync::oneshot::Sender<InodeId>>>,
++    release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
++}
++
++#[async_trait::async_trait]
++impl MetadataStore for HoldAtCreate {
++    async fn get(&self, key: &[u8]) -> wyrd_traits::Result<Option<Bytes>> {
++        self.inner.get(key).await
++    }
++
++    async fn scan(&self, prefix: &[u8]) -> wyrd_traits::Result<Vec<(Vec<u8>, Bytes)>> {
++        self.inner.scan(prefix).await
++    }
++
++    async fn scan_page(
++        &self,
++        prefix: &[u8],
++        after: Option<&[u8]>,
++        limit: usize,
++    ) -> wyrd_traits::Result<ScanPage> {
++        self.inner.scan_page(prefix, after, limit).await
++    }
++
++    async fn commit(&self, batch: WriteBatch) -> wyrd_traits::Result<CommitOutcome> {
++        let creates = batch.puts.iter().any(|(key, _)| *key == self.dirent);
++        let reached = if creates {
++            self.reached.lock().unwrap().take()
++        } else {
++            None
++        };
++        if let Some(reached) = reached {
++            let id = batch
++                .puts
++                .iter()
++                .find_map(|(key, _)| {
++                    std::str::from_utf8(key)
++                        .ok()?
++                        .strip_prefix("inode:")?
++                        .parse::<InodeId>()
++                        .ok()
++                })
++                .expect("the create commit puts an inode: record");
++            let _ = reached.send(id);
++            let release = self.release.lock().unwrap().take().expect("released once");
++            release.await.expect("the test releases the held commit");
++        }
++        self.inner.commit(batch).await
++    }
++}
++
++/// One writer of leg 7: its held store, the receiver its stop reports on, and its release.
++struct Held {
++    store: Arc<HoldAtCreate>,
++    reached: tokio::sync::oneshot::Receiver<InodeId>,
++    release: tokio::sync::oneshot::Sender<()>,
++}
++
++fn held(inner: &Arc<RedbMetadataStore>, key: &str) -> Held {
++    let (reached_tx, reached) = tokio::sync::oneshot::channel();
++    let (release, release_rx) = tokio::sync::oneshot::channel();
++    Held {
++        store: Arc::new(HoldAtCreate {
++            inner: Arc::clone(inner),
++            dirent: dirent_key(ROOT, key),
++            reached: Mutex::new(Some(reached_tx)),
++            release: Mutex::new(Some(release_rx)),
++        }),
++        reached,
++        release,
++    }
++}
++
++/// Wait for a writer's stop, failing the leg if it is never reached.
++async fn stop(reached: tokio::sync::oneshot::Receiver<InodeId>, who: &str) -> InodeId {
++    tokio::time::timeout(HANG, reached)
++        .await
++        .unwrap_or_else(|_| panic!("{who} never reached its create commit"))
++        .unwrap_or_else(|_| panic!("{who} ended before reaching its create commit"))
++}
++
++/// **Leg 7 — two writers share an id across the fragment-write window.** W1 is stopped after
++/// writing its fragments, before its create commit. The counter is then set to W1's id and W2
++/// runs to the same point, so W2 is handed the id W1 holds (asserted). W1 commits, then W2.
++/// Every PUT that committed reads back byte-identical, at most one key binds the id, and a
++/// writer that did not commit left no dirent.
++#[tokio::test]
++async fn two_writers_sharing_an_id_never_damage_each_other() {
++    const P: &[u8] = b"PPPPPPPPPPPPPPPPPPPPPPPP";
++    const Q: &[u8] = b"QQQQQQQQQQQQQQQQQQQQQQQQ";
++    let fx = Fixture::new();
++    let inner = Arc::new(fx.meta());
++    let chunks = Arc::new(fx.chunks());
++
++    let w1 = held(&inner, "w1");
++    let task1 = {
++        let (store, chunks) = (Arc::clone(&w1.store), Arc::clone(&chunks));
++        tokio::spawn(async move {
++            cluster_store_put(&*store, &*chunks, "w1", P, CHUNK, RS)
++                .await
++                .map_err(|e| e.to_string())
++        })
++    };
++    let id1 = stop(w1.reached, "W1").await;
++
++    set_counter(&*inner, Some(id1.to_string().as_bytes())).await;
++    let w2 = held(&inner, "w2");
++    let task2 = {
++        let (store, chunks) = (Arc::clone(&w2.store), Arc::clone(&chunks));
++        tokio::spawn(async move {
++            cluster_store_put(&*store, &*chunks, "w2", Q, CHUNK, RS)
++                .await
++                .map_err(|e| e.to_string())
++        })
++    };
++    let id2 = stop(w2.reached, "W2").await;
++    assert_eq!(
++        id2, id1,
++        "fixture: W2 must be handed the id W1 holds while W1 has written fragments and not \
++         committed, or this leg tests nothing"
++    );
++
++    w1.release.send(()).expect("release W1");
++    let out1 = task1.await.expect("W1 task");
++    w2.release.send(()).expect("release W2");
++    let out2 = task2.await.expect("W2 task");
++
++    let mut bound = 0;
++    for (key, body, outcome) in [("w1", P, &out1), ("w2", Q, &out2)] {
++        if *outcome == Ok(CommitOutcome::Committed) {
++            assert_eq!(
++                get(&*inner, &chunks, key).await.as_deref(),
++                Some(body),
++                "{key} was acknowledged, so it must read back byte-identical: the other writer \
++                 handed the same inode id must not have written over its fragments"
++            );
++        } else {
++            assert_eq!(
++                id_of(&*inner, key).await,
++                None,
++                "{key} did not commit ({outcome:?}), so it must leave no dirent"
++            );
++        }
++        if id_of(&*inner, key).await == Some(id1) {
++            bound += 1;
++        }
++    }
++    assert!(
++        bound <= 1,
++        "at most one of w1/w2 may be bound to inode {id1}"
++    );
++    assert!(
++        out1 == Ok(CommitOutcome::Committed) || out2 == Ok(CommitOutcome::Committed),
++        "one of the two writers commits: W1 {out1:?}, W2 {out2:?}"
++    );
++}
++
++/// What the delete-and-reuse hook does when it fires: on the inner store, unlink `victim`, set
++/// the counter back to its id, and store `reuser` = `body` through the CLI path, so `reuser`
++/// takes the id `victim` had.
++struct Reuse {
++    chunks: FsChunkStore,
++    victim: &'static str,
++    reuser: &'static str,
++    body: &'static [u8],
++}
++
++/// A `MetadataStore` over a real redb store with a **one-shot delete-and-reuse hook**: armed on
++/// a name and its id, it fires on the first `get` of the id's `inode:` key that follows a `get`
++/// of the name's dirent, and runs [`Reuse`] on the inner store **before** answering that get.
++/// So the caller resolved the name to the id, and the record it then reads under the id is the
++/// object that took it. Clones share the hook, so the gateway owns one and the test arms and
++/// reads another.
++#[derive(Clone)]
++struct ReuseHook {
++    inner: Arc<RedbMetadataStore>,
++    hook: Arc<HookState>,
++}
++
++/// What the hook is armed with: the victim's dirent key, the id it resolves to, and the reuse
++/// to run.
++struct Armed {
++    dirent: Vec<u8>,
++    id: InodeId,
++    reuse: Reuse,
++}
++
++/// The hook's shared state: what it is armed with, and what it has seen.
++#[derive(Default)]
++struct HookState {
++    armed: Mutex<Option<Armed>>,
++    saw_dirent: AtomicBool,
++    fired: AtomicBool,
++}
++
++impl ReuseHook {
++    fn new(inner: Arc<RedbMetadataStore>) -> Self {
++        Self {
++            inner,
++            hook: Arc::default(),
++        }
++    }
++
++    fn arm(&self, id: InodeId, reuse: Reuse) {
++        self.hook.saw_dirent.store(false, Ordering::SeqCst);
++        self.hook.fired.store(false, Ordering::SeqCst);
++        *self.hook.armed.lock().unwrap() = Some(Armed {
++            dirent: dirent_key(ROOT, reuse.victim),
++            id,
++            reuse,
++        });
++    }
++
++    fn fired(&self) -> bool {
++        self.hook.fired.load(Ordering::SeqCst)
++    }
++}
++
++#[async_trait::async_trait]
++impl MetadataStore for ReuseHook {
++    async fn get(&self, key: &[u8]) -> wyrd_traits::Result<Option<Bytes>> {
++        let fire = {
++            let mut armed = self.hook.armed.lock().unwrap();
++            match armed.as_ref() {
++                Some(hook) if key == hook.dirent.as_slice() => {
++                    self.hook.saw_dirent.store(true, Ordering::SeqCst);
++                    None
++                }
++                Some(hook)
++                    if key == inode_key(hook.id).as_slice()
++                        && self.hook.saw_dirent.load(Ordering::SeqCst) =>
++                {
++                    armed.take()
++                }
++                _ => None,
++            }
++        };
++        if let Some(Armed { id, reuse, .. }) = fire {
++            let removed = metadata::unlink(&*self.inner, None, ROOT, reuse.victim, 0)
++                .await
++                .expect("hook: unlink the victim")
++                .expect("hook: the victim is bound");
++            assert_eq!(
++                removed.outcome,
++                CommitOutcome::Committed,
++                "hook: victim removed"
++            );
++            set_counter(&*self.inner, Some(id.to_string().as_bytes())).await;
++            assert_eq!(
++                put(&*self.inner, &reuse.chunks, reuse.reuser, reuse.body).await,
++                CommitOutcome::Committed,
++                "hook: the reuser is stored"
++            );
++            assert_eq!(
++                id_of(&*self.inner, reuse.reuser).await,
++                Some(id),
++                "fixture: the reuser took the deleted name's id, or this leg tests nothing"
++            );
++            self.hook.fired.store(true, Ordering::SeqCst);
++        }
++        self.inner.get(key).await
++    }
++
++    async fn scan(&self, prefix: &[u8]) -> wyrd_traits::Result<Vec<(Vec<u8>, Bytes)>> {
++        self.inner.scan(prefix).await
++    }
++
++    async fn scan_page(
++        &self,
++        prefix: &[u8],
++        after: Option<&[u8]>,
++        limit: usize,
++    ) -> wyrd_traits::Result<ScanPage> {
++        self.inner.scan_page(prefix, after, limit).await
++    }
++
++    async fn commit(&self, batch: WriteBatch) -> wyrd_traits::Result<CommitOutcome> {
++        self.inner.commit(batch).await
++    }
++}
++
++/// A gateway over the hook (mirrors `open_gateway`, `gateway_recover_totality.rs`), the inner
++/// store to verify against, and the hook's own handle.
++struct Hooked {
++    fx: Fixture,
++    inner: Arc<RedbMetadataStore>,
++    gateway: Gateway<ReuseHook, FsChunkStore, MemCoordination>,
++    hook: ReuseHook,
++}
++
++fn hooked() -> Hooked {
++    let fx = Fixture::new();
++    let inner = Arc::new(fx.meta());
++    let hook = ReuseHook::new(Arc::clone(&inner));
++    let gateway = Gateway::new(hook.clone(), fx.chunks(), MemCoordination::new());
++    Hooked {
++        fx,
++        inner,
++        gateway,
++        hook,
++    }
++}
++
++impl Hooked {
++    fn reuse(&self, victim: &'static str, reuser: &'static str, body: &'static [u8]) -> Reuse {
++        Reuse {
++            chunks: self.fx.chunks(),
++            victim,
++            reuser,
++            body,
++        }
++    }
++}
++
++/// **Leg 8 — an overwrite in flight across delete-and-reuse.** `k` = A is stored; the
++/// overwrite `k` = C resolves `k`, and before it reads the record, `k` is deleted and `j` = B
++/// takes its id. The overwrite must not land on `j`: `j` reads back B, and `k`'s PUT either
++/// fails or, if it commits, `k` reads back C.
++#[tokio::test]
++async fn an_overwrite_never_lands_on_the_object_that_took_the_id() {
++    const A: &[u8] = b"object k, version A";
++    const B: &[u8] = b"object j, which took k's id";
++    const C: &[u8] = b"object k, version C (the overwrite)";
++    let h = hooked();
++    h.gateway.put_object("k", A).await.expect("store k = A");
++    let a_id = id_of(&*h.inner, "k").await.expect("k is bound");
++
++    h.hook.arm(a_id, h.reuse("k", "j", B));
++    let overwrite = h.gateway.put_object("k", C).await;
++    assert!(
++        h.hook.fired(),
++        "the delete-and-reuse hook must fire inside the overwrite"
++    );
++
++    let chunks = h.fx.chunks();
++    assert_eq!(
++        get(&*h.inner, &chunks, "j").await.as_deref(),
++        Some(B),
++        "j took k's former id and must read back its own bytes: the overwrite of k must not \
++         land on j (k's PUT answered {overwrite:?})"
++    );
++    if overwrite.is_ok() {
++        assert_eq!(
++            get(&*h.inner, &chunks, "k").await.as_deref(),
++            Some(C),
++            "k's PUT committed, so k must read back C"
++        );
++    }
++}
++
++/// **Leg 9 — a read in flight across delete-and-reuse.** The same hook, driven by a GET of `k`
++/// and, re-armed, by a HEAD of `b/k`. Neither may answer with `j`'s bytes, size or ETag: the
++/// name was deleted and never bound again, so each answers `None` or an error.
++///
++/// HEAD is driven on a key in a container (`b/k`, container `b` created first) because the
++/// gateway's HEAD reads the container record before the object (ADR-0046 decision 4) and
++/// answers `NoSuchContainer` for a key with no `/` without looking the object up at all; the
++/// hook would never fire. GET is driven through `Gateway::get_object`, which has no such gate.
++#[tokio::test]
++async fn a_read_never_answers_with_the_object_that_took_the_id() {
++    const A: &[u8] = b"object k, version A, eight-and-twenty";
++    const B: &[u8] = b"j: other size";
++    let h = hooked();
++    let chunks = h.fx.chunks();
++
++    // GET.
++    h.gateway.put_object("k", A).await.expect("store k = A");
++    let a_id = id_of(&*h.inner, "k").await.expect("k is bound");
++    h.hook.arm(a_id, h.reuse("k", "j", B));
++    let read = h.gateway.get_object("k").await;
++    assert!(
++        h.hook.fired(),
++        "the delete-and-reuse hook must fire inside the GET"
++    );
++    assert!(
++        matches!(read, Ok(None) | Err(_)),
++        "GET of the deleted name k must answer None or an error, never the bytes of j, which \
++         took its id; got {:?}",
++        read.as_ref()
++            .map(|body| body.as_deref().map(String::from_utf8_lossy))
++    );
++    assert_eq!(
++        get(&*h.inner, &chunks, "j").await.as_deref(),
++        Some(B),
++        "j is intact"
++    );
++
++    // HEAD.
++    assert_eq!(
++        h.gateway
++            .create_container("b")
++            .await
++            .expect("create container b"),
++        ContainerCreateAnswer::Created
++    );
++    h.gateway.put_object("b/k", A).await.expect("store b/k = A");
++    let a_id = id_of(&*h.inner, "b/k").await.expect("b/k is bound");
++    h.hook.arm(a_id, h.reuse("b/k", "j2", B));
++    let head = ObjectGateway::head_object(&h.gateway, "b/k").await;
++    assert!(
++        h.hook.fired(),
++        "the delete-and-reuse hook must fire inside the HEAD"
++    );
++    match &head {
++        Ok(None) | Err(_) => {}
++        Ok(Some(meta)) => panic!(
++            "HEAD of the deleted name b/k must answer None or an error, never the metadata of \
++             j2, which took its id (size {}); got size {} etag {:?}",
++            B.len(),
++            meta.size,
++            meta.etag
++        ),
++    }
++    assert_eq!(
++        get(&*h.inner, &chunks, "j2").await.as_deref(),
++        Some(B),
++        "j2 is intact"
++    );
++}
++
++/// The seed through the public entry point is also bounded when every commit conflicts: the
++/// same property as leg 5, without the gateway around it, and with the counter it leaves
++/// unchanged (it gave up; it did not write).
++#[tokio::test]
++async fn the_seed_gives_up_without_writing() {
++    let store = Contended {
++        inner: Arc::new(RedbMetadataStore::in_memory().expect("redb")),
++        conflicting: Arc::new(AtomicBool::new(false)),
++    };
++    set_counter(&*store.inner, Some(b"3")).await;
++    store.conflicting.store(true, Ordering::SeqCst);
++    let seeding = store.clone();
++    within(
++        "seed_next_inode_floor over a perpetually conflicting store",
++        move || pollster::block_on(seed_next_inode_floor(&seeding, 50)).map_err(|e| e.to_string()),
++    )
++    .expect("the seed returns Ok(()) when it cannot commit");
++    assert_eq!(counter(&store).await.as_deref(), Some(&b"3"[..]));
++}
+diff --git a/crates/server/tests/last_modified_monotonic.rs b/crates/server/tests/last_modified_monotonic.rs
+index 2597854..ecd6ba7 100644
+--- a/crates/server/tests/last_modified_monotonic.rs
++++ b/crates/server/tests/last_modified_monotonic.rs
+@@ -429,6 +429,7 @@ async fn overwrite(
+                 metadata::commit_chunk_map_superseding_leased(
+                     store,
+                     None,
++                    None,
+                     ID,
+                     &prior,
+                     vec![],
+diff --git a/crates/server/tests/s3_http_wire.rs b/crates/server/tests/s3_http_wire.rs
+index 4f769a5..17c11e6 100644
+--- a/crates/server/tests/s3_http_wire.rs
++++ b/crates/server/tests/s3_http_wire.rs
+@@ -677,19 +677,20 @@ async fn restart_without_recover_is_safe_when_prior_process_persisted_the_alloca
+     );
+ }
+ 
+-/// `recover` is **load-bearing for the migration case it exists for** (issue #477, iteration-2
+-/// carry-forward). A store an *older single-process gateway* wrote carries committed objects
+-/// under `inode:` keys but **no** persisted `meta:next_inode` counter — that gateway minted
+-/// inodes from an in-process counter and never persisted one. A new gateway started over such a
+-/// legacy store:
++/// A gateway over a **legacy store** migrates whether or not `recover` ran (issue #477,
++/// iteration-2 carry-forward; issue #687). A store an *older single-process gateway* wrote
++/// carries committed objects under `inode:` keys but **no** persisted `meta:next_inode` counter
++/// — that gateway minted inodes from an in-process counter and never persisted one. A new
++/// gateway started over such a legacy store:
+ ///
+-/// * **WITHOUT `recover`** re-mints inode 1 for a new key and collides with the legacy inode
+-///   (`metadata::create` is `require_absent` on the inode key), so the new-key PUT is spuriously
+-///   rejected — exactly the corruption finding 1 closes, and precisely why the plain
+-///   restart-without-recover safety claim does *not* extend to a legacy store; but
++/// * **WITHOUT `recover`** used to re-mint inode 1 for a new key and collide with the legacy
++///   inode, so the new-key PUT was spuriously rejected. Since #687 the allocator never hands out
++///   an id whose `inode:` record exists, whatever the counter holds: it walks past the legacy
++///   inode and the migrating PUT commits, with the legacy object intact. And
+ /// * **WITH `recover`** (`seed_next_inode_floor` over `high_water_marks`) seeds the persisted
+-///   allocator strictly above every legacy inode, so the migrating PUT commits and both objects
+-///   round-trip byte-identical.
++///   allocator strictly above every legacy inode, so the migrating PUT commits without that
++///   walk and both objects round-trip byte-identical. The seed is now a starting point that
++///   saves the walk, not what keeps the PUT safe.
+ ///
+ /// The legacy on-disk shape is reproduced faithfully by storing an object through the current
+ /// gateway (which writes `inode:1` **and** advances `meta:next_inode`) and then deleting the
+@@ -731,8 +732,8 @@ async fn recover_seeds_the_allocator_over_a_legacy_store_without_meta_next_inode
+             .expect("strip meta:next_inode to model a legacy single-process store");
+     }
+ 
+-    // (1) Over a legacy store WITHOUT recover, the migrating new-key PUT collides — `recover` is
+-    //     load-bearing here (unlike the persisted-counter restart above).
++    // (1) Over a legacy store WITHOUT recover, the allocator walks past the legacy inode: the
++    //     migrating new-key PUT commits and the legacy object survives (issue #687).
+     {
+         let dir = tempfile::tempdir().expect("temp dir");
+         let db_path = dir.path().join("meta.redb");
+@@ -744,11 +745,19 @@ async fn recover_seeds_the_allocator_over_a_legacy_store_without_meta_next_inode
+             FsChunkStore::open(&frags).expect("fs reopen"),
+             MemCoordination::new(),
+         );
+-        let collided = g.put_object("bucket/b", b"second").await;
+-        assert!(
+-            collided.is_err(),
+-            "over a legacy store WITHOUT recover, a new-key PUT re-mints inode 1 and collides \
+-             with the legacy inode — recover is load-bearing for the migration finding 1 closes",
++        g.put_object("bucket/b", b"second").await.expect(
++            "over a legacy store WITHOUT recover, a new-key PUT must still commit: the allocator \
++             never hands out the legacy object's inode id, whatever the counter holds",
++        );
++        assert_eq!(
++            g.get_object("bucket/a").await.expect("get A").as_deref(),
++            Some(&b"first"[..]),
++            "legacy object A survives a PUT made without recover, byte-identical",
++        );
++        assert_eq!(
++            g.get_object("bucket/b").await.expect("get B").as_deref(),
++            Some(&b"second"[..]),
++            "object B stored under a fresh inode id without recover",
+         );
+     }
+ 
+diff --git a/docs/design/architecture/m4-first-deployment-blueprint.md b/docs/design/architecture/m4-first-deployment-blueprint.md
+index bd0ad42..3a149a4 100644
+--- a/docs/design/architecture/m4-first-deployment-blueprint.md
++++ b/docs/design/architecture/m4-first-deployment-blueprint.md
+@@ -219,14 +219,19 @@ Helsinki — pick one for M4; multi-location is M9). Within it:
+   state** — object metadata lives in TiKV, chunks fan out to the D servers over gRPC,
+   and coordination is in etcd (the gateway composes over the cluster backends, #454) —
+   so a restarted or replaced gateway migrates nothing: on startup `recover()` re-seeds the
+-  shared `meta:next_inode` allocator floor above the persisted high-water mark, and chunk
+-  ids need no recovery (a fresh random epoch per process).
++  shared `meta:next_inode` allocator floor above the persisted high-water mark (read page by
++  page over the whole `inode:` keyspace, so a store of any size recovers), and chunk ids need
++  no recovery (a fresh random epoch per process).
+   **Active/active is safe (#477).** The gateway allocates inodes from the shared
+-  `meta:next_inode` **CAS** allocator (`cli::alloc_inode`, the same cluster path the CLI
+-  uses) and mints chunk ids **coordination-free** — a per-process random 63-bit epoch as the
+-  high bits plus a monotonic sequence as the low bits (ADR-0019) — so two *active* gateways
+-  never mint a colliding inode, and collide on a chunk id only if they draw the same epoch
+-  (~2⁻⁶³ per gateway pair). The **one-shared-front-door / no-affinity / plain-round-robin**
++  `meta:next_inode` **CAS** allocator (`wyrd_core::inode_alloc`, reached through
++  `cli::alloc_inode`, the same cluster path the CLI uses) and mints chunk ids
++  **coordination-free** — a per-process random 63-bit epoch as the high bits plus a monotonic
++  sequence as the low bits (ADR-0019) — so two *active* gateways never commit a colliding
++  inode, and collide on a chunk id only if they draw the same epoch (~2⁻⁶³ per gateway pair).
++  The counter is a hint, not the authority (#687): the allocator hands out only an id whose
++  `inode:` record is absent, checked again in the commit that claims it, so a counter that is
++  missing, stale or unreadable costs a walk past the live ids, never a live id; at the end of
++  the id space it refuses rather than wrapping. The **one-shared-front-door / no-affinity / plain-round-robin**
+   property (#454) therefore holds: N active gateways behind a round-robin LB is supported.
+   (A deterministic upgrade that drops even the ~2⁻⁶³ chunk residual — CAS block-reservation
+   for chunk ids — is tracked as #478.) Wyrd still ships **no** load balancer of its own: the

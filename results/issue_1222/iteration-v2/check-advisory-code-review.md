@@ -1,0 +1,5 @@
+- NEEDS-HUMAN [impl] — `crates/server/tests/s3_bucket_list_location.rs:258`: **Bound the new SDK requests.** `sdk()` disables stalled-stream protection without configuring an operation timeout. The paginator's `pages.next().await` at `crates/server/tests/s3_bucket_list_location.rs:275` and the direct SDK sends can therefore wait indefinitely if a response stalls; `HTTP_TIMEOUT` only bounds the separate raw-HTTP helper. Configure the SDK operation timeout using the existing pattern at `crates/server/tests/s3_multipart_complete.rs:708`, or wrap every SDK exchange in a timeout. This confirms the frozen batch-review finding, counted once despite its three duplicate reports.
+
+No additional correctness defects or material reuse/simplification concerns found in this diff. Validation used the frozen evidence: CI passed; the new integration suite passed all 16 tests, with 15 assertion failures and one passing regression guard before the fix. No tests were rerun and the target was not modified.
+
+<!-- pdca:leaf-complete -->

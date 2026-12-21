@@ -1,0 +1,7 @@
+- NEEDS-HUMAN [impl] — `crates/gateway-s3/src/bucket.rs:248`: CreateBucket checks Object Lock but never checks `x-amz-bucket-namespace`. An otherwise valid create requesting `account-regional` reaches `create_container` and creates an ordinary bucket, silently ignoring the requested namespace. This confirms the duplicated namespace finding in the frozen `gate-logs/T4-batch-review.log`; the ACL/ownership deferral does not cover it. Refuse unsupported namespace selections before committing and add a regression asserting the refusal and absence of a bucket record.
+
+- NEEDS-HUMAN [human] — `crates/gateway-s3/src/bucket.rs:288` and `crates/server/tests/s3_bucket_create_head.rs:1038`: The frozen T4 review objects to accepting an explicit `LocationConstraint=us-east-1`, citing AWS's rejection of that value. However, brief criterion (E) requires a constraint matching the configured region to succeed, and this test explicitly pins that behavior with `REGION=us-east-1`. Resolve the compatibility contract: retain and document this deviation, or revise the criterion and tests to require the AWS refusal while using a non-default region for the matching-region success case. Changing only the handler would contradict the current acceptance test.
+
+No additional correctness or reuse/simplification findings. Validation evidence was read from the frozen logs: CI passed, all 14 integration tests passed post-fix and failed pre-fix, and diff coverage was 94.2%. No builds or tests were rerun; the target was only read.
+
+<!-- pdca:leaf-complete -->

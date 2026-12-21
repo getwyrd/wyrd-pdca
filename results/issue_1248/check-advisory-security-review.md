@@ -1,0 +1,11 @@
+Assets: inode metadata/namespace and recovery audit records (§14.1); boundary: gateway startup/core (L1) ↔ zonal metadata authority (L4) (§14.2).
+
+No security findings or weakened defences identified. The security effect is availability hardening through bounded recovery reads.
+
+- `crates/core/src/metadata/ops.rs:800` requests bounded pages; `crates/core/src/metadata/paging.rs:33` propagates store failures and validates row count, prefix, strict ordering and continuation before returning any rows. Invalid pages stop recovery before counter seeding. Existing damaged-record attribution remains intact at `crates/core/src/metadata/ops.rs:815`. This preserves the metadata boundary and improves resistance to resource exhaustion and non-progressing walks (§14.4 Denial of service; ADR-0045).
+- Paging's lack of a snapshot does not remove an identity defence: the recovered mark remains a hint, while allocation still commits with `require_absent(inode_key(id))` at `crates/core/src/inode_alloc.rs:218`. The changed walk processes the terminal page and takes the numeric maximum at `crates/core/src/metadata/ops.rs:831`. The architecture documents the concurrency assumption at `docs/design/architecture/m4-first-deployment-blueprint.md:225` (§14.5 “A name's id issued again under a read or write of that name”). No threat-model update is needed for this implementation change.
+- Abuse-case assertions cover malformed page contracts (`crates/core/src/metadata/paging.rs:117`), refusal without seeding (`crates/server/tests/recovery_pages_past_scan_cap.rs:344`), and attribution plus the maximum on the terminal page (`crates/server/tests/recovery_pages_past_scan_cap.rs:326`). Existing ID-reuse protection still explicitly rejects serving another object's bytes at `crates/server/tests/name_binding_across_id_reuse.rs:789` (§14.6–§14.7). No missing abuse-case test identified for the changed defence.
+
+Read-only review of the target and frozen evidence; no builds or tests run. Frozen C4-ci reports the page-validation test, all seven new recovery tests, four existing recovery-totality tests and 39 ID-reuse tests passing. C4-verify records all seven new tests failing before the fix and passing afterward. No dependency, feature, build-script or CI-action changes are present.
+
+<!-- pdca:leaf-complete -->

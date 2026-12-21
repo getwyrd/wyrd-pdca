@@ -1,0 +1,9 @@
+- NEEDS-HUMAN [impl] — `crates/core/src/metadata/resolve.rs:823`: The new validation treats repeated root bytes as proof of continuous generation identity, but empty objects have no unique chunk/group identity and can reproduce the same root after inode reuse (explicitly acknowledged at `crates/core/src/metadata/resolve.rs:770`). Separate name/root comparisons can therefore accept an unrelated empty generation and return its framing. Use a coherent, atomic validation of the name/root pair or an equivalent identity guarantee that covers empty objects. This corroborates the frozen T4 finding.
+
+- NEEDS-HUMAN [impl] — `crates/server/tests/name_binding_across_id_reuse.rs:939`: The size/ETag assertion does not distinguish ETags across the flat reuse fixtures. Their writes use `write_new_object` (`crates/server/tests/name_binding_across_id_reuse.rs:386`), whose plan leaves object metadata at its default, so both the intervening object and the replacement have `etag: None`. Returning the replacement's size with the intervening object's ETag would pass. Give the fixture generations distinct nonempty ETags and assert them in the flat HEAD, streamed, and ranged cases.
+
+- NEEDS-HUMAN [impl] — `crates/server/tests/name_binding_across_id_reuse.rs:579`: The new concurrent lookup and named-overwrite regressions run only as scripted Tokio/redb tests; the diff adds no seeded Tier-0 DST coverage. The standing test-fidelity rule explicitly requires that coverage for concurrent/destructive paths. Add seeded simulation coverage alongside these integration tests. This corroborates the frozen T4 finding.
+
+No additional reuse, simplification, or efficiency findings. Source review only; tests were not rerun. Frozen evidence reports 15/15 focused tests passing and 96.7% diff coverage; full CI timed out in `request_capacity_planes`, so it is not a verified pass.
+
+<!-- pdca:leaf-complete -->

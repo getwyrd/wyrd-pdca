@@ -1,0 +1,9 @@
+Assets: stored fragments and staging/orphan metadata; boundaries: D servers, custodian delete authority, and zonal metadata (§14.1–§14.2), through documentation and regression coverage only.
+
+No runtime security effect or weakened defence found. Two documentation findings:
+
+- Threat-model wording: `docs/design/architecture/10-quality-risks-glossary.md:45` now records indefinitely retained marks and uncollectable late fragments, owned by #1225. The threat model still describes failed-write chunks as collectable (§14.5 Torn write, `docs/design/architecture/14-threat-model.md:102`) and says interrupted writes' orphans are collected (§14.6, `docs/design/architecture/14-threat-model.md:128`), without recording these exceptions in §14.8/§14.9. Cross-reference the newly documented residuals and qualify the collection claim. This is model synchronization, not a request to implement the deferred reclamation work.
+- Mitigation references: `docs/design/proposals/draft/0016-multipart-commit-protocol.md:1445` cites `gc.rs:1084-1087` for retention, but those target lines describe `commit_sweep` error handling. The retention arm is at `crates/custodian/src/gc.rs:1044`; likewise, the retirement-token arm cited at proposal line 1435 is at `crates/custodian/src/gc.rs:1037`, and the grace check cited at proposal line 1673 is at `crates/custodian/src/gc.rs:767`. Correct the repeated references so the orphan-ledger and grace mechanisms supporting §14.5 Premature GC remain directly verifiable.
+
+The added test at `crates/custodian/tests/multipart_session_terminal.rs:1796` asserts mark retention, late-fragment reclamation, and preservation of committed fragments (§14.6–§14.7). Frozen `gate-logs/C4-ci.log` records it and the existing B(viii)/B(ix) sweep tests passing. Review was read-only; no build or tests were run.
+<!-- pdca:leaf-complete -->
