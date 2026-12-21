@@ -3217,3 +3217,191 @@ Three sign-off follow-ups had not been filed.**
 - **Deferral marker:** over the next ten briefs that defer a rubric-flagged gap, the T4 batch
   review does not block on that gap, and no `review-rejected.md` row is written for it.
 - **#1217–#1219:** each is closed or scheduled before the 0.1 Alpha release gate.
+
+# Act review — 2026-12-13 — cycles considered: 1221, 1222, 1223, 1224 (decided by Eduard Ralph in session)
+
+> These are the 4 frozen cycles the 2026-12-10 review did not cover: the four children of
+> the #511 split (S3 bucket operations), all signed off merged-wider on 2026-12-13. The
+> index holds 207; the other 203 were reviewed before. No disposition is re-decided.
+
+## What the records exposed
+
+**One real gap: the finding triage has collected no shadow data since it was turned on,
+and nothing warns about it. That goes to this repo's tracker, not to a config change made
+here. Six sign-off follow-ups from 1222–1224 had not been filed. The 2026-12-10 changes
+worked, and everything else is already owned or by design.**
+
+- **Finding triage never ran (all four, plus 511 and 975).** Every `finding-triage.json` on
+  record holds `ModuleNotFoundError: No module named 'anthropic'`. The SDK installer
+  (`scripts/bootstrap-tools.sh:90-97`, landed 2026-12-12) only runs on `make install`, and
+  `.venv/.installed` dates from 2026-12-06. Neither `make install-check` nor `pdca doctor`
+  reports the SDK, so the only sign is a "triage unavailable" note in §5. The 2026-12-12
+  decision needs this shadow data to calibrate the classifier before it routes anything.
+- **Sign-off follow-ups not filed (1222, 1223, 1224).** 1221's three were filed
+  (#1228–#1230) and 1224's re-plan filed #1234 and #1235, but 1222's two, 1223's one and
+  1224's three §10 items had no issue. 1224's main one (cleanup reading a store `Conflict`
+  as settled) is still in draft PR #1236.
+- **Already owned or by design, nothing new:**
+  - Plan-advisory findings stay in §6 after the brief was revised (all four): intended,
+    `src/pdca_harness/assemble.py:455-465`, so a revision cannot hide a finding.
+  - C5-mutants never ran on 1221, 1223 and 1224: the settled round runs only when no
+    implementation-level finding is open (`src/pdca_harness/settle.py:9-13`); wyrd's
+    `mutants-pr` CI covers the PRs.
+  - C4-ci timeouts raised by reviewers on 1222 and 1223: getwyrd/wyrd#835.
+  - Prior-art check on the reviewer's one-commit copy (1223): eduralph/pdca-harness#575, #913.
+  - Size backstop on 1223 (48 test files) and 1224 (156 KB logic with `Size budget:
+    accepted`): the file and logic rules stay on by design.
+  - Fitness-to-purpose is always the human's call (all four).
+- **Watched, not acted on:** three sibling briefs (1221, 1222, 1224) asked to move a smoke
+  matrix row to "supported" while keeping a `d_*_unexpected_support` test green, which cannot
+  work because smoke only sends the probe for `Unsupported` rows
+  (`crates/validate/src/smoke.rs:969-976` in wyrd). The plan reviewer caught it every time and
+  the brief was revised. One series, caught by the existing check: no Plan rule.
+
+## Process deltas
+
+- **No delta applied in this session.** A WARN-level `[[doctor.checks]]` row for the triage
+  SDK (`pdca.toml`, beside the rows at ~line 1156) was proposed. Eduard Ralph chose to track
+  the need as an issue instead (getwyrd/wyrd-pdca#380).
+
+## Follow-ups routed
+
+- **getwyrd/wyrd-pdca (this repo's code and setup):**
+  - #380 (https://github.com/getwyrd/wyrd-pdca/issues/380): finding triage — a host without
+    the SDK collects no shadow data and nothing warns.
+- **getwyrd/wyrd** (sign-off follow-ups; line numbers cite the reviewed patches):
+  - From 1224 (PR #1236):
+    - #1237 (https://github.com/getwyrd/wyrd/issues/1237): DeleteBucket cleanup counts a store
+      `Conflict` as proof the fence take cannot land; add a `Gated` fault that answers
+      `Conflict` without applying.
+    - #1238 (https://github.com/getwyrd/wyrd/issues/1238): no test that DeleteObject keeps its
+      first attempt's bucket pin across retries (mutant M6 survives).
+  - From 1222 (PR #1232):
+    - #1239 (https://github.com/getwyrd/wyrd/issues/1239): an unpaginated ListBuckets returns
+      up to `SCAN_CAP` buckets; S3 stops at 10,000.
+    - #1240 (https://github.com/getwyrd/wyrd/issues/1240): cut bucket names to 64 characters in
+      the unlistable-bucket and name/key mismatch errors.
+  - From 1223 and 1224 (PRs #1233, #1236):
+    - #1241 (https://github.com/getwyrd/wyrd/issues/1241): the CLI put and buffered
+      `put_object` write without pinning the bucket record, so they skip the deletion fence
+      and can leave objects that cannot be deleted over S3.
+- **Open Act item. Owner: Eduard Ralph. Next step:** re-run `make install` on saic so the
+  triage SDK is in the venv; until then every bundle adds to the shadow-data gap. Revisit at
+  the next review.
+- **Open Act item. Owner: Eduard Ralph. Next step:** decide whether #1236 waits for #1237 or
+  carries a `// deferred: #1237` marker at the cleanup sites before it is marked ready. Revisit
+  at the next review.
+- **Closed Act items (from 2026-12-10):**
+  - Settle prototype #1120 bug: fixed here in 0d40fc9 (2026-12-13); upstream #1120 is closed.
+    None of 1221–1224 carries the false INTERRUPTED item.
+  - #625 merge hold: #625 is closed and #1187, #1195, #1196, #1197 and #1216 are merged.
+- **Carried:** the design issue from 2026-12-10 (build `crates/server` and
+  `crates/gateway-s3` under madsim) is still for Eduard Ralph to schedule; #1226 (seeded
+  Tier-0 DST for the bucket paths) depends on it where the code sits in those crates.
+
+## Effect checks from earlier reviews
+
+- **Diff coverage on stacked bundles (2026-12-10):** passed. All four have a `stack-base` and
+  a measured C4-diff-cov row (84.3–98.0%), not "does not apply on origin/main".
+- **Deferral marker (2026-12-10):** early signs good. 1223 and 1224 put
+  `// deferred: #1226` (and #1234, #1235, #513, #1191) at the deferred sites, and no T4 batch
+  review blocked on Tier-0 DST. But 1221's T4 blocked on ACL headers and 1224's on the CLI
+  writer, both out of scope with no owning issue named in the brief. These briefs were written
+  before the planner change was committed (8d78982, 2026-12-13 17:02), so they count only
+  loosely. 4 of 10 in the window.
+- **Builder ladder without fable (2026-12-12):** 4 of 10 bundles reached attempt 5 (1221: 6,
+  1222: 5, 1223: 6, 1224: 6). Mean 5.75 against the 6.6 limit; none split or discontinued.
+- **Planner at opus/high (2026-12-12):** 1 of 4 went back through `iterate-plan` (1224),
+  25% against the 29% limit. Whether each re-plan session named its tier is not in the
+  record; Eduard Ralph to note any miss as a §10 candidate.
+- **#1180–#1184, #1217–#1219:** all still open; the 0.1 Alpha release gate has not been
+  reached.
+
+## How effectiveness will be judged
+
+- **#380 / triage:** after `make install`, the next bundle's `finding-triage.json` holds a
+  classification, not an error; once #380 lands, a host without the SDK shows a warning in
+  `pdca doctor`.
+- **#1237–#1241:** each is closed or scheduled before the 0.1 Alpha release gate.
+
+# Act review — 2026-12-16 — cycles considered: 1245, 1246, 1247, 1248, 508, 625, 633, 687 (decided by Eduard Ralph in session)
+
+> These are the 8 frozen cycles the 2026-12-13 review did not cover. 1245–1248 are the four
+> children of the #687 split, signed off merged-wider on 2026-12-16. 508, 625, 633 and 687
+> are split parents recorded again when their children landed (no patch of their own). The
+> index holds 215; the other 207 were reviewed before. No disposition is re-decided.
+
+## What the records exposed
+
+**One gate change: C4-ci hangs cost 2 hours each because the gate had no bound of its own.
+Four sign-off follow-ups from 1247 had not been filed. Everything else is already owned or
+by design, and the changes from 2026-12-10 and 2026-12-13 worked except triage, which still
+waits on #380.**
+
+- **C4-ci hangs run to the 7200 s default (687, 1246 twice).** Across 451 completed C4-ci
+  runs in the record, the slowest pass took 768 s (p99 742 s). 18 runs hung until the
+  7200 s `[gates] default_timeout_secs` (`pdca.toml:1589`); in 1246 the two hangs were 4 of
+  its 5 hours of gate time. The cause is now known and filed: a tracing-core deadlock between
+  tests that build a per-test metrics dispatcher (getwyrd/wyrd#1264). Earlier reviews routed
+  these timeouts to getwyrd/wyrd#835 four times with no delta.
+- **Sign-off follow-ups not filed (1247).** Its four §10 items had no issue; 1246's three
+  were filed at sign-off (#1260–#1262). Each 1247 claim was checked against PR #1265
+  (`0027300`) and still holds. This is the fourth review in a row to find unfiled §10 items,
+  but Act routing them is the designed path, so no delta.
+- **Already owned or by design, nothing new:**
+  - Finding triage still fails with `No module named 'anthropic'` in all five new bundles
+    (1245–1248, 687): `make install` has not been run since 2026-12-06; getwyrd/wyrd-pdca#380.
+  - Plan reviewer could not check claims from the parent brief, `notes.json` or `sources/`
+    (1245, 1247): 26 of 30 split children have no `notes.json`; eduralph/pdca-harness#641.
+  - Size estimates 2–3× low again (1246 ~55 → 172 KB, 1247 ~65 → 165 KB): evidence added to
+    getwyrd/wyrd-pdca#310.
+  - C5-mutants never ran on 1246 and 1247 (deferred to a settled round that did not run):
+    by design, `src/pdca_harness/settle.py:9-13`; wyrd's `mutants-pr` CI covers the PRs.
+    1247's adversary found a surviving mutant by hand; it is filed as #1267.
+  - Split parents 508 and 625 carry their old plan-advisory findings in §6: intended,
+    `src/pdca_harness/assemble.py:455-465`.
+  - Fitness-to-purpose is always the human's call (1245, 1248).
+
+## Process deltas
+
+- Gates: **C4-ci gets its own 1800 s timeout** — `timeout_secs = 1800` on the C4-ci row
+  (`pdca.toml:1598`, comment at `:1595-1597`). 2.3× the slowest pass on record. A hung run is
+  UNVERIFIABLE either way; this reports it about 90 minutes sooner and frees the lane.
+  Checked: `gates._gate_timeout` resolves the row to 1800.
+
+## Follow-ups routed
+
+- **getwyrd/wyrd** (sign-off follow-ups from 1247; line numbers cite PR #1265 at `0027300`):
+  - #1267 (https://github.com/getwyrd/wyrd/issues/1267): the DST allocator leg should assert
+    repeat hand-outs happen only after the damage (a surviving mutant at `inode_alloc.rs:218`).
+  - #1268 (https://github.com/getwyrd/wyrd/issues/1268): GC comments say a retirement token is
+    never reused (`gc.rs:908-910`, `:1014-1016`, `inode_alloc.rs:48-50`); add a GC test over
+    a reused token.
+  - #1269 (https://github.com/getwyrd/wyrd/issues/1269): reads slower than about 667 ms make
+    every new-key write fail; revisit decision (4).
+  - #1270 (https://github.com/getwyrd/wyrd/issues/1270): a stray `inode:<u64::MAX>` turns the
+    startup seed off (`server/src/lib.rs:228`); #1248 does not change this.
+  - Already filed before this review: #1260–#1262 (from 1246), #1264 (the C4-ci hang),
+    #1249 (allocator retirement window, from 1247's plan review).
+- **getwyrd/wyrd-pdca:** size evidence added to #310
+  (https://github.com/getwyrd/wyrd-pdca/issues/310#issuecomment-7893125193).
+- **Open Act item. Owner: Eduard Ralph. Next step:** run `make install` on the PDCA host so
+  finding triage collects shadow data while #380 is open. Revisit at the next review.
+
+## Effect checks from earlier reviews
+
+- **Diff coverage on stacked bundles (2026-12-10):** works. 1245–1248 all have a measured
+  C4-diff-cov row (83–99%).
+- **Deferral marker (2026-12-10):** the final T4 batch review had 0 blocking findings on all
+  four children.
+- **eduralph/pdca-harness#1120:** closed; no false "settled round INTERRUPTED" item in
+  1245–1248.
+- **#380 / triage (2026-12-13):** not met. `make install` has not been run and #380 is open.
+- **#1217–#1219, #1237–#1241:** all open; the 0.1 Alpha release gate has not been reached.
+
+## How effectiveness will be judged
+
+- **C4-ci timeout:** no C4-ci row records more than 1800 s, and no passing run is cut off
+  (a run near the bound shows up first as an over-budget warning past 600 s).
+- **#1264:** once it lands, C4-ci records no more UNVERIFIABLE timeouts.
+- **#1267–#1270:** each is closed or scheduled before the 0.1 Alpha release gate.
