@@ -1,0 +1,3457 @@
+diff --git a/crates/core/src/metadata/inode.rs b/crates/core/src/metadata/inode.rs
+index 4e516e4..9474687 100644
+--- a/crates/core/src/metadata/inode.rs
++++ b/crates/core/src/metadata/inode.rs
+@@ -68,8 +68,9 @@ pub struct InodeRecord {
+     /// The ordered chunks making up the content — inline (**flat**) or named by a
+     /// segment table (**segmented**, proposal 0016 decision 7). Read it through the
+     /// resolver — [`resolve_chunk_map`], [`resolve_chunk_map_owned`] for a caller that owns
+-    /// its snapshot and hands the list on, or [`resolve_current_chunk_map`] for a caller
+-    /// whose own snapshot may already be stale: that is the ONE way a consumer able to
++    /// its snapshot and hands the list on, [`resolve_current_chunk_map`] for a caller
++    /// whose own snapshot may already be stale, or [`resolve_named_chunk_map`] for a caller
++    /// that came by a name: that is the ONE way a consumer able to
+     /// reach the store turns this field into an ordered chunk list (decision 7(e)). A
+     /// consumer that cannot — no store in hand — uses [`ChunkMap::as_flat`] and fails
+     /// closed on a segmented map; never treat [`ChunkMap::Segmented`] as an empty list.
+diff --git a/crates/core/src/metadata/named_resolution.rs b/crates/core/src/metadata/named_resolution.rs
+new file mode 100644
+index 0000000..c35a874
+--- /dev/null
++++ b/crates/core/src/metadata/named_resolution.rs
+@@ -0,0 +1,80 @@
++//! The name-addressed lookup ([`resolve_named_chunk_map`]) hands a flat chunk list over by
++//! **move**, not copy (#686 on the path the gateway's streamed GET now takes, #1246).
++//!
++//! The record is decoded inside the lookup, so no test outside this crate can see its
++//! allocation. This one runs [`resolve_named_chunk_map_noting`], the function
++//! [`resolve_named_chunk_map`] is (it only passes a no-op observer), and notes the decoded
++//! record's buffers where the lookup decodes them, before anything serves from them. A copy
++//! made anywhere after that point (in the loop, in the step it serves with, in
++//! [`resolve_snapshot_owned`]) gives the answer buffers of its own, and the test fails. The
++//! integration tests in `crates/core/tests/streamed_read_chunk_map_ownership.rs` pin the same
++//! step behind [`resolve_chunk_map_owned`].
++
++use std::sync::Mutex;
++
++use super::*;
++
++const INODE: InodeId = 7;
++const NAME: &str = "bkt/a";
++
++/// A chunk with a real, non-empty placement: a copied empty `Vec` keeps the original's
++/// dangling pointer, so an empty fixture could not tell a move from a copy.
++fn chunk(id: ChunkId) -> ChunkRef {
++    ChunkRef {
++        id,
++        scheme: EcScheme::ReedSolomon { k: 2, m: 1 },
++        len: 4,
++        placement: vec![10, 20, 30],
++    }
++}
++
++#[test]
++fn the_named_lookup_moves_a_flat_chunk_list_out_of_the_record_it_decoded() {
++    let store = wyrd_metadata_redb::RedbMetadataStore::in_memory().expect("in-memory redb");
++    let record = InodeRecord {
++        size: 12,
++        chunk_map: ChunkMap::Flat(vec![chunk(1), chunk(2), chunk(3)]),
++        state: InodeState::Committed,
++        version: 1,
++        etag: Some("etag-a".to_owned()),
++        content_type: None,
++        modified: None,
++    };
++    let seeded = pollster::block_on(
++        store.commit(
++            WriteBatch::new()
++                .put(dirent_key(0, NAME), encode(&DirentRecord { inode: INODE }))
++                .put(inode_key(INODE), encode(&record)),
++        ),
++    );
++    assert_eq!(seeded.expect("seed"), CommitOutcome::Committed);
++
++    // The decoded record's own buffers, noted where the lookup decodes the record.
++    let decoded = Mutex::new(None);
++    let resolved = pollster::block_on(resolve_named_chunk_map_noting(&store, 0, NAME, |record| {
++        let list = record.chunk_map.as_flat().expect("a flat fixture");
++        *decoded.lock().unwrap() = Some((list.as_ptr(), list[0].placement.as_ptr()));
++    }))
++    .expect("resolve")
++    .expect("a committed object");
++
++    let (outer, first_placement) = decoded
++        .into_inner()
++        .unwrap()
++        .expect("the lookup served the record");
++    assert_eq!(
++        resolved.chunks.as_ptr(),
++        outer,
++        "the chunk list is the decoded record's own allocation (moved), not a copy"
++    );
++    assert_eq!(
++        resolved.chunks[0].placement.as_ptr(),
++        first_placement,
++        "the first placement vector is the decoded record's own allocation (moved), not a copy"
++    );
++    assert_eq!(Some(&resolved.chunks[..]), record.chunk_map.as_flat());
++    assert_eq!(
++        (resolved.size, resolved.etag.as_deref()),
++        (12, Some("etag-a"))
++    );
++}
+diff --git a/crates/core/src/metadata/ops.rs b/crates/core/src/metadata/ops.rs
+index 1d688c4..4565eb5 100644
+--- a/crates/core/src/metadata/ops.rs
++++ b/crates/core/src/metadata/ops.rs
+@@ -511,11 +511,106 @@ pub async fn commit_chunk_map_superseding_leased(
+     now_millis: u64,
+     meta: &ObjectMeta,
+ ) -> Result<CommitOutcome> {
++    let prepared = superseding_leased_batch(
++        store,
++        in_bucket(bucket, WriteBatch::new()),
++        id,
++        prior,
++        chunk_map,
++        size,
++        orphaned_at_millis,
++        pending_chunks,
++        now_millis,
++        meta,
++    )
++    .await?;
++    match prepared {
++        Some(batch) => store.commit(batch).await,
++        None => Ok(CommitOutcome::Conflict),
++    }
++}
++
++/// [`commit_chunk_map_superseding_leased`] for an object found by **name**: the same commit,
++/// with `name`'s dirent required as it was read ([`NamePin::require`]) in the same batch, so
++/// the overwrite lands only while the name still binds the id it replaces (#1246). The CAS on
++/// `prior` alone cannot hold that: a name deleted and its id issued to another object between
++/// the lookup and this commit leaves `prior` read from the other object, and the overwrite
++/// would publish over it. The pin counts toward the batch budget like the lease guards.
++///
++/// **A refusal is the name's only while the name binds `prior`.** The typed refusals
++/// [`commit_chunk_map_superseding_leased`] documents ([`UnretirableGeneration`],
++/// [`ChunkMapError::SegmentedMapUnsupported`], [`UnstampedOverwrite`]), and any error met while
++/// the batch is built, are judged on `prior` before anything is committed, and `prior` was read
++/// by id. So such an error is reported only once the name's dirent and `prior` are shown to hold
++/// together ([`NamePin::binds`]). If either has moved, the error was about an object the name
++/// no longer binds, and the commit could only have lost its pins: it answers that `Conflict`,
++/// with nothing written, and the caller's retry reads the name again. If that check fails, its
++/// own error is returned, never the refusal it could not confirm. An error from the commit
++/// itself is passed on as it is, since it may be an unknown result, never a `Conflict`.
++#[allow(clippy::too_many_arguments)]
++pub async fn commit_named_chunk_map_superseding_leased(
++    store: &impl MetadataStore,
++    bucket: Option<&BucketPin>,
++    name: &NamePin,
++    prior: &InodeRecord,
++    chunk_map: Vec<ChunkRef>,
++    size: u64,
++    orphaned_at_millis: u64,
++    pending_chunks: &[ChunkId],
++    now_millis: u64,
++    meta: &ObjectMeta,
++) -> Result<CommitOutcome> {
++    let prepared = superseding_leased_batch(
++        store,
++        name.require(in_bucket(bucket, WriteBatch::new())),
++        name.inode(),
++        prior,
++        chunk_map,
++        size,
++        orphaned_at_millis,
++        pending_chunks,
++        now_millis,
++        meta,
++    )
++    .await;
++    match prepared {
++        Ok(Some(batch)) => store.commit(batch).await,
++        Ok(None) => Ok(CommitOutcome::Conflict),
++        // A check that fails reports itself (`?`), never the refusal it could not confirm.
++        Err(refusal) => {
++            if name.binds(store, Some(&encode(prior))).await? {
++                Err(refusal)
++            } else {
++                Ok(CommitOutcome::Conflict)
++            }
++        }
++    }
++}
++
++/// Everything a leased overwrite does before its commit, shared by the overwrite by id and by
++/// name: judge `prior`, stamp the new record, read the lease guards and route `prior`'s
++/// evidence, and build the one batch from `pins`, the batch carrying the caller's own
++/// preconditions (the bucket's, and the name's for a named overwrite). `None` when the commit
++/// is already lost (a lapsed lease, or a prior the retirement found moved), so the caller
++/// answers `Conflict`. Nothing here writes.
++#[allow(clippy::too_many_arguments)]
++async fn superseding_leased_batch(
++    store: &impl MetadataStore,
++    pins: WriteBatch,
++    id: InodeId,
++    prior: &InodeRecord,
++    chunk_map: Vec<ChunkRef>,
++    size: u64,
++    orphaned_at_millis: u64,
++    pending_chunks: &[ChunkId],
++    now_millis: u64,
++    meta: &ObjectMeta,
++) -> Result<Option<WriteBatch>> {
+     const OPERATION: &str = "commit_chunk_map_superseding_leased";
+     let retirement = retirement::judge(store, OPERATION, id, prior).await?;
+     let modified = overwrite_modified(id, prior.modified, meta.modified)?;
+     let Some(guards) = live_lease_guards(store, pending_chunks, now_millis).await? else {
+-        return Ok(CommitOutcome::Conflict);
++        return Ok(None);
+     };
+     let next = InodeRecord {
+         size,
+@@ -530,13 +625,13 @@ pub async fn commit_chunk_map_superseding_leased(
+         modified,
+     };
+     let key = inode_key(id);
+-    let mut batch = in_bucket(bucket, WriteBatch::new())
++    let mut batch = pins
+         .require(key.clone(), encode(prior))
+         .put(key, encode(&next));
+     for (pk, pv) in guards {
+         batch = batch.require(pk, pv);
+     }
+-    let retired = retirement::retire(
++    retirement::retire(
+         store,
+         OPERATION,
+         id,
+@@ -545,11 +640,7 @@ pub async fn commit_chunk_map_superseding_leased(
+         batch,
+         orphaned_at_millis,
+     )
+-    .await?;
+-    match retired {
+-        Some(batch) => store.commit(batch).await,
+-        None => Ok(CommitOutcome::Conflict),
+-    }
++    .await
+ }
+ 
+ /// `batch` with `bucket`'s existence precondition when the commit is made in a bucket
+diff --git a/crates/core/src/metadata/resolve.rs b/crates/core/src/metadata/resolve.rs
+index 0679e7f..0b425e0 100644
+--- a/crates/core/src/metadata/resolve.rs
++++ b/crates/core/src/metadata/resolve.rs
+@@ -1,3 +1,5 @@
++use std::future::Future;
++
+ use super::*;
+ 
+ // ---------------------------------------------------------------------------
+@@ -59,6 +61,8 @@ pub const SEGMENT_PAGE_LIMIT: usize = 128;
+ /// How many times [`resolve_current_chunk_map`] re-reads the root before giving up. Each
+ /// restart means the generation just read was retired *again* under it; past this many
+ /// the honest answer is a typed error, never "this object owns no bytes" (decision 7(h)).
++/// The name-addressed lookups ([`resolve_named_chunk_map`], [`resolve_named_record`]) make a
++/// first attempt and this many restarts from the name before [`NameBindingUnstable`].
+ pub const MAX_RESOLVE_RESTARTS: usize = 3;
+ 
+ /// One resolved chunk map: the **ordered** chunk list, and the root generation it was
+@@ -432,11 +436,13 @@ fn assemble_segments(segments: BTreeMap<u32, SegmentRecord>) -> Vec<ChunkRef> {
+ }
+ 
+ /// Resolve a caller's own **committed snapshot** to its ordered chunk list — the entry
+-/// for a consumer that has just read the root itself and **borrows** it
+-/// ([`read_object`](crate::read::read_object), the gateway's ranged read). A consumer that
+-/// owns its snapshot and hands the list on (the gateway's streamed read) resolves through
+-/// [`resolve_chunk_map_owned`] instead: borrowing here and then taking an owned list would
+-/// deep-copy a flat map's every [`ChunkRef`].
++/// for a consumer that has just read the root itself by its **id** and **borrows** it
++/// ([`read_object`](crate::read::read_object), the custodian's passes). A consumer that
++/// owns its snapshot and hands the list on resolves through [`resolve_chunk_map_owned`]
++/// instead: borrowing here and then taking an owned list would deep-copy a flat map's every
++/// [`ChunkRef`]. A consumer that came by a **name** resolves through
++/// [`resolve_named_chunk_map`] instead of either: a restart here re-reads the root by id,
++/// and an id is issued again once its object is gone.
+ ///
+ /// A flat map costs no read at all; a segmented one costs the bounded range
+ /// `seg:<nonce>:<epoch>:` plus the one re-read that settles it (decision 7(e)).
+@@ -470,7 +476,8 @@ pub async fn resolve_chunk_map<'a>(
+ 
+ /// A resolved chunk map **owned outright**, for a consumer that holds its committed
+ /// snapshot by value and hands the list on (the gateway's streamed read moving it into
+-/// its reader task) — the answer of [`resolve_chunk_map_owned`].
++/// its reader task) — the answer of [`resolve_chunk_map_owned`] and
++/// [`resolve_named_chunk_map`].
+ ///
+ /// It carries the served generation's **framing** field by field instead of the whole
+ /// [`InodeRecord`]: the record's `chunk_map` is what [`Self::chunks`] was moved out of, so
+@@ -535,39 +542,8 @@ pub async fn resolve_chunk_map_owned(
+     root_key: &[u8],
+     record: InodeRecord,
+ ) -> Result<Option<OwnedResolvedChunkMap>> {
+-    let InodeRecord {
+-        size,
+-        version,
+-        etag,
+-        content_type,
+-        modified,
+-        chunk_map,
+-        state: _,
+-    } = record;
+-    let map = match chunk_map {
+-        // Nothing to read and nothing to settle — a flat map is one value, read atomically
+-        // with the root — so the list leaves the record by move, never by copy.
+-        ChunkMap::Flat(chunks) => {
+-            return Ok(Some(OwnedResolvedChunkMap {
+-                size,
+-                version,
+-                etag,
+-                content_type,
+-                modified,
+-                chunks,
+-            }))
+-        }
+-        ChunkMap::Segmented(map) => map,
+-    };
+-    match read_segments(store, root_key, &map).await? {
+-        Resolution::Answer(segments) => Ok(Some(OwnedResolvedChunkMap {
+-            size,
+-            version,
+-            etag,
+-            content_type,
+-            modified,
+-            chunks: assemble_segments(segments),
+-        })),
++    match resolve_snapshot_owned(store, root_key, record).await? {
++        Resolution::Answer(resolved) => Ok(Some(resolved)),
+         Resolution::Superseded => {
+             Ok(resolve_current_chunk_map(store, root_key)
+                 .await?
+@@ -584,6 +560,44 @@ pub async fn resolve_chunk_map_owned(
+     }
+ }
+ 
++/// Resolve one **owned** snapshot's chunk map, or the arm saying that generation was retired
++/// under the read (decision 7(h)) — no restart: the step [`resolve_chunk_map_owned`] takes
++/// before restarting by the root's key, and [`resolve_named_chunk_map`] before restarting by
++/// the name.
++///
++/// A flat map's list is **moved** out of `record`, never copied (#686): nothing to read and
++/// nothing to settle, since a flat map is one value, read atomically with the root. A
++/// segmented one is assembled from its `seg:` records, owned already.
++async fn resolve_snapshot_owned(
++    store: &dyn MetadataStore,
++    root_key: &[u8],
++    record: InodeRecord,
++) -> Result<Resolution<OwnedResolvedChunkMap>> {
++    let InodeRecord {
++        size,
++        version,
++        etag,
++        content_type,
++        modified,
++        chunk_map,
++        state: _,
++    } = record;
++    let framed = |chunks| OwnedResolvedChunkMap {
++        size,
++        version,
++        etag,
++        content_type,
++        modified,
++        chunks,
++    };
++    match chunk_map {
++        ChunkMap::Flat(chunks) => Ok(Resolution::Answer(framed(chunks))),
++        ChunkMap::Segmented(map) => Ok(read_segments(store, root_key, &map)
++            .await?
++            .map(|segments| framed(assemble_segments(segments)))),
++    }
++}
++
+ /// Resolve the chunk map of the root the store holds **now**, reading the root itself —
+ /// for a caller whose own record may already be stale (a maintenance pass's scan
+ /// snapshot), and the restart [`resolve_chunk_map`] takes when its caller's generation
+@@ -639,6 +653,328 @@ pub async fn resolve_current_chunk_map(
+     .into())
+ }
+ 
++// ---------------------------------------------------------------------------
++// NAME-addressed resolution: the binding held over everything a read serves
++// (issue #1246; parent #687)
++// ---------------------------------------------------------------------------
++//
++// A dirent names an inode id, and an id is issued again once its object is gone. A read
++// that turns a name into an id and then reads by that id can therefore meet ANOTHER
++// object's record there: the name deleted and its id re-issued between the two reads. The
++// resolvers above hold no name, which is right for the custodian (it addresses by id on
++// purpose) and wrong for a read that answers for a name — including their restart, which
++// re-reads the root by id alone. The two entries below are the one place a name becomes a
++// served generation; every name-addressed read takes its record from them.
++
++/// A name as one read found it bound: its dirent's key, the dirent's exact bytes as read,
++/// and the inode id they name.
++///
++/// A commit that acts on the object the name bound carries [`NamePin::require`] in its own
++/// batch, so it lands only while the name still binds that id — the dirent pin the staged
++/// supersede flip carries beside its root (`staged_publication.rs`, `flip_batch`). The pin
++/// names the bytes as read, never [`encode`] of the decoded value, for the reason
++/// [`BucketRecord`] gives: a dirent in another spelling would fail every such commit.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct NamePin {
++    key: Vec<u8>,
++    bytes: Bytes,
++    inode: InodeId,
++}
++
++impl NamePin {
++    /// Read `name` under `parent`: its pin, or `None` when the name is unbound. A dirent
++    /// that does not decode is an error, never a pin.
++    pub async fn read(
++        store: &dyn MetadataStore,
++        parent: InodeId,
++        name: &str,
++    ) -> Result<Option<Self>> {
++        let key = dirent_key(parent, name);
++        let Some(bytes) = store.get(&key).await? else {
++            return Ok(None);
++        };
++        let inode = decode::<DirentRecord>(&bytes)?.inode;
++        Ok(Some(Self { key, bytes, inode }))
++    }
++
++    /// The inode id the name bound when it was read.
++    pub fn inode(&self) -> InodeId {
++        self.inode
++    }
++
++    /// `batch` requiring the name's dirent to hold the bytes this pin read.
++    pub fn require(&self, batch: WriteBatch) -> WriteBatch {
++        batch.require(self.key.clone(), self.bytes.clone())
++    }
++
++    /// Whether the name's dirent holds the bytes this pin read, now. One read: it says nothing
++    /// about any other key at the same instant ([`Self::binds`] does).
++    pub async fn holds(&self, store: &dyn MetadataStore) -> Result<bool> {
++        Ok(store.get(&self.key).await?.as_ref() == Some(&self.bytes))
++    }
++
++    /// Whether, at **one instant**, the name's dirent holds the bytes this pin read and the id
++    /// it names holds `root`, byte for byte (`None`: holds no record): a commit carrying those
++    /// two preconditions and nothing else. A store checks a batch's preconditions atomically
++    /// against committed state (`MetadataStore` contract clause 2), so `Committed` says both
++    /// held together and `Conflict` that one did not. The batch writes nothing either way.
++    ///
++    /// This is the exact check, for where separate reads cannot settle the question: a root
++    /// whose bytes can leave the id and come back between two reads of it
++    /// ([`resolve_named_chunk_map`]), and an error about what the id held, which is the name's
++    /// to report only if the name bound it. It costs a commit, which on the embedded store is a
++    /// serialized write transaction, so it is spent only there, never on every read. An error
++    /// from the check is the check's own: it says nothing about what the id held.
++    pub async fn binds(&self, store: &dyn MetadataStore, root: Option<&Bytes>) -> Result<bool> {
++        let at = inode_key(self.inode);
++        let batch = self.require(WriteBatch::new());
++        let batch = match root {
++            Some(root) => batch.require(at, root.clone()),
++            None => batch.require_absent(at),
++        };
++        Ok(store.commit(batch).await? == CommitOutcome::Committed)
++    }
++
++    /// What the id this pin names holds, read for a commit that will act on it by the name (the
++    /// gateway's overwrite, [`commit_named_chunk_map_superseding_leased`]).
++    ///
++    /// A record that decodes is returned as read: the commit acting on it requires this pin and
++    /// that record together, so it lands only while both hold. Anything else is a finding about
++    /// what the id held, and the id may have been issued again since the name was read, so it
++    /// is reported only once [`Self::binds`] shows the name bound exactly that finding (the raw
++    /// bytes, or no record at all) at one instant: no record is then
++    /// [`NamedPrior::Dangling`], and bytes that will not decode are their decode error. If the
++    /// name has moved, the answer is [`NamedPrior::Moved`]. If the check fails, its own error is
++    /// returned, never the finding it could not confirm.
++    pub async fn prior(&self, store: &dyn MetadataStore) -> Result<NamedPrior> {
++        let root = store.get(&inode_key(self.inode)).await?;
++        let decoded = root
++            .as_ref()
++            .map(|bytes| decode::<InodeRecord>(bytes))
++            .transpose();
++        if let Ok(Some(record)) = decoded {
++            return Ok(NamedPrior::Record(record));
++        }
++        if !self.binds(store, root.as_ref()).await? {
++            return Ok(NamedPrior::Moved);
++        }
++        match decoded {
++            Ok(_) => Ok(NamedPrior::Dangling),
++            Err(err) => Err(err),
++        }
++    }
++}
++
++/// What a pinned name's id holds, for a commit by the name ([`NamePin::prior`]).
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum NamedPrior {
++    /// The record the id held when read. Not yet shown to be the name's: the commit acting on it
++    /// requires the name's dirent and this record together.
++    Record(InodeRecord),
++    /// The id held no record while the name bound it, the two seen at one instant: a dirent
++    /// naming nothing.
++    Dangling,
++    /// The name no longer binds what was read at its id. A commit pinned on the name could only
++    /// lose.
++    Moved,
++}
++
++/// A name-addressed read whose binding would not hold still: on every attempt it made (a
++/// first one and [`MAX_RESOLVE_RESTARTS`] restarts) the name, the record its id held, or the
++/// generation that record named changed before the read could confirm them together. Fail
++/// closed: the read answers neither a record the name may not bind nor "no such object" for a
++/// name that kept being bound.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct NameBindingUnstable {
++    /// How many attempts were spent.
++    pub attempts: usize,
++}
++
++impl fmt::Display for NameBindingUnstable {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(
++            f,
++            "the name's binding kept changing under the read after {} attempts",
++            self.attempts
++        )
++    }
++}
++
++impl std::error::Error for NameBindingUnstable {}
++
++/// How many attempts a name-addressed lookup makes before [`NameBindingUnstable`]: a first one,
++/// then [`MAX_RESOLVE_RESTARTS`] restarts. That is the budget a by-id resolve spends on a
++/// segmented generation (its first pass, then [`resolve_current_chunk_map`]'s restarts), so a
++/// read by name gives up no sooner than the read by id it replaces.
++const NAMED_ATTEMPTS: usize = MAX_RESOLVE_RESTARTS + 1;
++
++/// The committed record `name` under `parent` binds, for a read that answers from the root's
++/// own fields and reads no chunk (HEAD). `Ok(None)` when the name is unbound or its record is
++/// absent or not `Committed`; [`NameBindingUnstable`] when the binding would not hold still.
++/// [`resolve_named_chunk_map`] states what the answer is held to.
++pub async fn resolve_named_record(
++    store: &dyn MetadataStore,
++    parent: InodeId,
++    name: &str,
++) -> Result<Option<InodeRecord>> {
++    resolve_named(
++        store,
++        parent,
++        name,
++        |_| {},
++        |record, _| std::future::ready(Ok(Resolution::Answer(record))),
++    )
++    .await
++}
++
++/// The ordered chunk list and framing of the committed generation `name` under `parent`
++/// binds, **owned** — the entry for every read that came by name (the gateway's GETs,
++/// [`read_path`](crate::read::read_path)). `Ok(None)` when the name is unbound, its record is
++/// absent or not `Committed`, or its generation was deleted under the read;
++/// [`NameBindingUnstable`] when the binding would not hold still.
++///
++/// **The binding.** The answer is a generation the name bound at one instant inside this
++/// call. The name's dirent is read, then its id's root, then (for a segmented map) the
++/// group's range; the answer is returned only once the name is confirmed to bind that very
++/// root still, and otherwise the read starts again from the name. Re-reading the dirent alone
++/// would not do: the id can be issued to another object and back to a new object under the
++/// same name inside one lookup, and the dirent then reads back byte-equal although the root
++/// read in between was the other object's.
++///
++/// How the binding is confirmed depends on whether the root's bytes can come back once they
++/// are replaced. A root that names a chunk or a segment group cannot: every write names chunk
++/// ids no earlier write named (the coordination-free minter, ADR-0019) or a segment group of
++/// its own (a fresh 128-bit nonce), and an overwrite raises the version. Such a root read
++/// twice, with the dirent read again between, was that root the whole time, so the name bound
++/// it when the dirent was read again: two reads confirm it. A root that names neither, an
++/// **empty** object, can come back byte for byte, written at the same id again by another
++/// empty object, and then no number of separate reads tells the two apart. It is confirmed by
++/// one commit carrying only the two preconditions ([`NamePin::binds`]): atomic and exact, and
++/// spent on empty objects only.
++///
++/// **Errors.** An error raised about the record read (bytes that will not decode, a segment
++/// its group cannot account for) is reported only once that same atomic check shows the name
++/// still binds the record. If the name has moved, the error was about an object the name no
++/// longer binds, and the read starts again from the name. If the check itself fails, the
++/// check's own error is reported, never the one it was asked about: that error is not known to
++/// be about the name's object.
++///
++/// **The restart.** A segmented generation found retired mid-resolve (decision 7(h)) restarts
++/// from the **name**, never from the root's key: an overwrite of the name is served from its
++/// new generation, and a name deleted and its id re-issued answers "no such object". The same
++/// holds for a binding that moved before it was confirmed. The lookup makes a first attempt
++/// and at most [`MAX_RESOLVE_RESTARTS`] restarts.
++pub async fn resolve_named_chunk_map(
++    store: &dyn MetadataStore,
++    parent: InodeId,
++    name: &str,
++) -> Result<Option<OwnedResolvedChunkMap>> {
++    resolve_named_chunk_map_noting(store, parent, name, |_| {}).await
++}
++
++/// [`resolve_named_chunk_map`], handing each root record to `decoded` as the lookup decodes it,
++/// before anything is served from it. Production passes a no-op; #686's ownership test notes
++/// the record's own buffers here, so the move it checks is the one this very path makes.
++async fn resolve_named_chunk_map_noting(
++    store: &dyn MetadataStore,
++    parent: InodeId,
++    name: &str,
++    decoded: impl Fn(&InodeRecord),
++) -> Result<Option<OwnedResolvedChunkMap>> {
++    resolve_named(
++        store,
++        parent,
++        name,
++        decoded,
++        |record, root_key| async move { resolve_snapshot_owned(store, &root_key, record).await },
++    )
++    .await
++}
++
++/// The one loop behind [`resolve_named_record`] and [`resolve_named_chunk_map`]: read the
++/// name, read its id's root, `serve` that snapshot (without restarting), then confirm the name
++/// still binds that root. A generation `serve` finds superseded, a binding that moved, or an
++/// error about a record the name no longer binds, is retried from the name. `decoded` sees each
++/// committed root as decoded, before `serve` takes it.
++async fn resolve_named<T, Fut>(
++    store: &dyn MetadataStore,
++    parent: InodeId,
++    name: &str,
++    decoded: impl Fn(&InodeRecord),
++    serve: impl Fn(InodeRecord, Vec<u8>) -> Fut,
++) -> Result<Option<T>>
++where
++    Fut: Future<Output = Result<Resolution<T>>>,
++{
++    for _ in 0..NAMED_ATTEMPTS {
++        let Some(pin) = NamePin::read(store, parent, name).await? else {
++            return Ok(None);
++        };
++        let root_key = inode_key(pin.inode());
++        let Some(root) = store.get(&root_key).await? else {
++            return Ok(None);
++        };
++        // Typed, not raw, as on the by-id restart: the root is one object's record, so bytes
++        // that will not parse are that object's fault ([`decode_root_record`]).
++        let served = match decode_root_record(&root) {
++            Ok(record) if record.state != InodeState::Committed => return Ok(None),
++            Ok(record) => {
++                decoded(&record);
++                let repeatable = root_can_repeat(&record);
++                serve(record, root_key.clone())
++                    .await
++                    .map(|served| (served, repeatable))
++            }
++            Err(err) => Err(err.into()),
++        };
++        match served {
++            Ok((Resolution::Answer(answer), repeatable)) => {
++                let confirmed = if repeatable {
++                    pin.binds(store, Some(&root)).await?
++                } else {
++                    pin.holds(store).await? && store.get(&root_key).await?.as_ref() == Some(&root)
++                };
++                if confirmed {
++                    return Ok(Some(answer));
++                }
++            }
++            // Deleted under the read: nothing later to restart onto, as for an id.
++            Ok((Resolution::Gone, _)) => return Ok(None),
++            // Retired under the read: start again from the name, which may have moved.
++            Ok((Resolution::Superseded, _)) => {}
++            // About the record read under the id: the name's to report only while the name
++            // still binds that record. A moved binding starts again from the name; a check
++            // that fails reports itself (`?`), never the error it could not confirm.
++            Err(err) => {
++                if pin.binds(store, Some(&root)).await? {
++                    return Err(err);
++                }
++            }
++        }
++    }
++    Err(NameBindingUnstable {
++        attempts: NAMED_ATTEMPTS,
++    }
++    .into())
++}
++
++/// Whether a root's exact bytes can be written at its id again after they are replaced. Only
++/// a flat root naming no chunk can (an empty object): every other root names chunk ids or a
++/// segment group that no other write names ([`resolve_named_chunk_map`]).
++fn root_can_repeat(record: &InodeRecord) -> bool {
++    record
++        .chunk_map
++        .as_flat()
++        .is_some_and(<[ChunkRef]>::is_empty)
++}
++
++/// The name-addressed lookup moves a flat chunk list out of the record it decoded (#686 on the
++/// named path). A child of this module because the record is decoded inside the lookup, and
++/// only [`resolve_named_chunk_map_noting`] shows it to a test.
++#[cfg(test)]
++#[path = "named_resolution.rs"]
++mod named_resolution;
++
+ // ---------------------------------------------------------------------------
+ // The placement move — the maintenance WRITE side of a resolved chunk map
+ // (proposal 0016 decision 7(f))
+diff --git a/crates/core/src/read.rs b/crates/core/src/read.rs
+index 2e8694f..93c0db2 100644
+--- a/crates/core/src/read.rs
++++ b/crates/core/src/read.rs
+@@ -28,6 +28,11 @@ use crate::repair;
+ 
+ /// Resolve `name` under `parent` to its inode id, or `None` if the name is
+ /// unbound.
++///
++/// The id is only what the name bound at this read: once its object is gone the id is issued
++/// again. A read that answers for the name takes its record from
++/// [`metadata::resolve_named_record`] or [`metadata::resolve_named_chunk_map`], and a commit
++/// that acts on the object the name bound pins the name ([`metadata::NamePin`]).
+ pub async fn resolve(
+     meta: &impl MetadataStore,
+     parent: InodeId,
+@@ -61,7 +66,8 @@ pub async fn read_inode(
+ /// Takes no [`MetadataStore`], so it **cannot** resolve a segmented map (whose chunks
+ /// live in `seg:` records) and fails closed on one, exactly as it did before #649. The
+ /// placement-aware entries below — [`read_object`] / [`read_path`] — hold the store and
+-/// therefore resolve through [`metadata::resolve_chunk_map`] instead.
++/// therefore resolve through [`metadata::resolve_chunk_map`] (by id) and
++/// [`metadata::resolve_named_chunk_map`] (by name) instead.
+ pub async fn read_object_from(
+     chunks: &impl PlacementChunkStore,
+     inode: &InodeRecord,
+@@ -101,7 +107,7 @@ async fn read_object_collecting(
+ 
+ /// The byte half of a read, over an **already-resolved** chunk list: the shared body of
+ /// the snapshot-only entry above and the placement-aware entries below, which resolve
+-/// through [`metadata::resolve_chunk_map`] first and so serve either map shape.
++/// through the shared resolver first and so serve either map shape.
+ async fn read_chunks_collecting(
+     chunks: &impl PlacementChunkStore,
+     chunk_map: &[ChunkRef],
+@@ -531,7 +537,20 @@ pub async fn read_object(
+     };
+     // The size framing comes from the generation the chunks were resolved FROM, or a
+     // restart would check the new bytes against the retired root's length.
+-    let size = resolved.record.size;
++    Ok(Some(
++        read_resolved(meta, chunks, &resolved.chunks, resolved.record.size).await?,
++    ))
++}
++
++/// The byte half of the store-holding reads ([`read_object`], [`read_path`]): read `chunk_map`
++/// — one resolved generation's list, framed by that generation's `size` — and record what the
++/// read found on the repair queue.
++async fn read_resolved(
++    meta: &impl MetadataStore,
++    chunks: &impl PlacementChunkStore,
++    chunk_map: &[ChunkRef],
++    size: u64,
++) -> Result<Vec<u8>> {
+     // Read the object, collecting any chunk whose read excluded a checksum-failing
+     // fragment or a permanent block-layer read fault, then enqueue each onto the SAME
+     // repair queue scrub feeds (`0005:174-176`) — whether or not the read itself
+@@ -542,14 +561,8 @@ pub async fn read_object(
+     // queue either way.
+     let mut corrupt = Vec::new();
+     let mut block_fault = Vec::new();
+-    let result = read_chunks_collecting(
+-        chunks,
+-        &resolved.chunks,
+-        size,
+-        &mut corrupt,
+-        &mut block_fault,
+-    )
+-    .await;
++    let result =
++        read_chunks_collecting(chunks, chunk_map, size, &mut corrupt, &mut block_fault).await;
+     corrupt.sort_unstable();
+     corrupt.dedup();
+     for chunk in corrupt {
+@@ -560,36 +573,7 @@ pub async fn read_object(
+     for chunk in block_fault {
+         repair::enqueue_repair(meta, chunk, "read-block-fault").await?;
+     }
+-    Ok(Some(result?))
+-}
+-
+-/// Resolve `name` under `parent` to its **committed** inode id and snapshot, or `None`
+-/// if the name is unbound or its inode is not yet `COMMITTED`. The returned record
+-/// carries only the chunk *map* (ids/scheme/len/placement) — small metadata, not the
+-/// object bytes — so a caller can then stream the object one chunk at a time via
+-/// [`read_chunk_verified`] without ever materialising the whole object (the
+-/// "stream, don't buffer" invariant, issue #364 / `0015:789`).
+-///
+-/// The inode **id** rides out with the record because the map is not always inline: a
+-/// segmented one (proposal 0016 decision 7) resolves through
+-/// [`metadata::resolve_chunk_map`] (or [`metadata::resolve_chunk_map_owned`], for a caller
+-/// that hands the list on), which needs the root's own key to settle a generation retired
+-/// mid-resolve (decision 7(h)).
+-pub async fn committed_inode(
+-    meta: &impl MetadataStore,
+-    parent: InodeId,
+-    name: &str,
+-) -> Result<Option<(InodeId, InodeRecord)>> {
+-    let Some(inode_id) = resolve(meta, parent, name).await? else {
+-        return Ok(None);
+-    };
+-    let Some(inode) = read_inode(meta, inode_id).await? else {
+-        return Ok(None);
+-    };
+-    if inode.state != InodeState::Committed {
+-        return Ok(None);
+-    }
+-    Ok(Some((inode_id, inode)))
++    result
+ }
+ 
+ /// Read and verify a **single** chunk of a committed object, enqueuing any chunk
+@@ -622,16 +606,22 @@ pub async fn read_chunk_verified(
+ 
+ /// Read a committed object by path. `None` if the name is unbound or its inode is
+ /// not committed.
++///
++/// The generation comes from [`metadata::resolve_named_chunk_map`], which holds the name's
++/// binding over everything it returns, restarts included: a name deleted and its id issued
++/// to another object under this read never serves that object's bytes (#1246).
+ pub async fn read_path(
+     meta: &impl MetadataStore,
+     chunks: &impl PlacementChunkStore,
+     parent: InodeId,
+     name: &str,
+ ) -> Result<Option<Vec<u8>>> {
+-    match resolve(meta, parent, name).await? {
+-        Some(inode_id) => read_object(meta, chunks, inode_id).await,
+-        None => Ok(None),
+-    }
++    let Some(resolved) = metadata::resolve_named_chunk_map(meta, parent, name).await? else {
++        return Ok(None);
++    };
++    Ok(Some(
++        read_resolved(meta, chunks, &resolved.chunks, resolved.size).await?,
++    ))
+ }
+ 
+ /// Errors specific to the read path; surfaced through the trait's boxed error.
+diff --git a/crates/core/src/write.rs b/crates/core/src/write.rs
+index 8499a09..b4358f2 100644
+--- a/crates/core/src/write.rs
++++ b/crates/core/src/write.rs
+@@ -321,7 +321,11 @@ pub async fn commit_create(
+ /// lease a racing sweep reclaimed) fails closed with `Conflict` rather than publishing over
+ /// fragments the custodian GC is free to reclaim. `orphaned_at_millis` **is** the commit's own
+ /// logical instant, so it doubles as the `now` the lease check is evaluated against (obligation
+-/// (e), issue #490); its one production caller passes `now_millis()` (`server/src/lib.rs:184`).
++/// (e), issue #490); the gateway's overwrite ([`commit_named_overwrite`]) passes `now_millis()`.
++///
++/// This entry addresses the object by **id**. A caller that found the id through a name commits
++/// through [`commit_named_overwrite`] instead, or a name deleted and its id issued again between
++/// its lookup and this commit would have this write published over another object (#1246).
+ ///
+ /// The committed `modified` is ordered after the prior's ([`metadata::overwrite_modified`],
+ /// #768): a plan with no `object_meta.modified` over a prior that has one is refused with
+@@ -355,6 +359,35 @@ pub async fn commit_overwrite(
+     .await
+ }
+ 
++/// Phase 3 — Commit (overwrite) of the object `name` binds: [`commit_overwrite`] with the
++/// name's dirent required as it was read, in the same batch
++/// ([`metadata::commit_named_chunk_map_superseding_leased`]). The overwrite lands only while
++/// the name still binds `name.inode()` and that id still holds `prior`; a name deleted, or its
++/// id issued to another object, since the lookup answers `Conflict` and writes nothing.
++pub async fn commit_named_overwrite(
++    meta: &impl MetadataStore,
++    bucket: Option<&BucketPin>,
++    name: &metadata::NamePin,
++    prior: &InodeRecord,
++    plan: &WritePlan,
++    orphaned_at_millis: u64,
++) -> Result<CommitOutcome> {
++    metadata::commit_named_chunk_map_superseding_leased(
++        meta,
++        bucket,
++        name,
++        prior,
++        plan.chunk_refs(),
++        plan.size,
++        orphaned_at_millis,
++        &plan.chunk_ids(),
++        orphaned_at_millis,
++        // A fresh content publication (ADR-0047), as for `commit_overwrite`.
++        &plan.object_meta,
++    )
++    .await
++}
++
+ /// Phase 4 — Release: delete the pending-ledger entries for a committed write.
+ pub async fn release(meta: &impl MetadataStore, plan: &WritePlan) -> Result<()> {
+     metadata::sweep_pending(meta, &plan.chunk_ids()).await?;
+diff --git a/crates/core/tests/streamed_read_chunk_map_ownership.rs b/crates/core/tests/streamed_read_chunk_map_ownership.rs
+index bb70279..f35f53e 100644
+--- a/crates/core/tests/streamed_read_chunk_map_ownership.rs
++++ b/crates/core/tests/streamed_read_chunk_map_ownership.rs
+@@ -3,7 +3,10 @@
+ //!
+ //! The gateway's streamed read (`get_object_streaming`, `crates/server/src/lib.rs`) owns
+ //! the committed inode it just read and hands the resolved chunk list to its reader task.
+-//! It resolves through [`resolve_chunk_map_owned`], so these tests drive that same path:
++//! It resolves by name (`resolve_named_chunk_map`, #1246), which serves each snapshot with the
++//! same owned step [`resolve_chunk_map_owned`] takes. These tests drive that step through
++//! [`resolve_chunk_map_owned`]; the move on the named path itself is pinned beside the lookup,
++//! where the record it decodes can be seen (`crates/core/src/metadata/named_resolution.rs`):
+ //!
+ //! * a **flat** record on a live snapshot answers with the record's OWN allocation — the
+ //!   outer `Vec` buffer and the first chunk's `placement` buffer are the very pointers the
+diff --git a/crates/dst/tests/concurrency.rs b/crates/dst/tests/concurrency.rs
+index 1863260..c1d19df 100644
+--- a/crates/dst/tests/concurrency.rs
++++ b/crates/dst/tests/concurrency.rs
+@@ -29,23 +29,35 @@
+ //! twin) prove the corrected reasoning: the mid-commit interleaving is genuinely
+ //! reached, and exactly one writer still wins across it.
+ //!
++//! **Name binding across id reuse (#1246).** The second half of this file races
++//! name-addressed reads and name-pinned overwrites of one name against a churner that deletes
++//! the name and issues its id to another object (sometimes an empty one), then back. The
++//! property: a read of the name answers only an object the name bound, and an overwrite of
++//! the name never lands on the other object. Its demonstrated-red twin is the composition the
++//! gateway used before #1246 (the name turned into an id once, then read and overwritten by
++//! that id), which the same seeds drive onto the other object.
++//!
+ //! Requires `--cfg madsim` (set by `cargo xtask dst`); without it this file
+ //! compiles to nothing, so a normal `cargo test` neither builds nor runs it.
+ 
+ #![forbid(unsafe_code)]
+ #![cfg(madsim)]
+ 
+-use std::sync::Arc;
++use std::collections::BTreeMap;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
+ 
++use bytes::Bytes;
+ use wyrd_chunkstore_fs::FsChunkStore;
+-use wyrd_core::metadata::EcScheme;
++use wyrd_core::metadata::{self, EcScheme, NameBindingUnstable, NamePin, NamedPrior, Unlinked};
+ use wyrd_core::{read, write};
+ use wyrd_metadata_redb::RedbMetadataStore;
+-use wyrd_traits::{CommitOutcome, MetadataStore, WriteBatch};
++use wyrd_traits::{CommitOutcome, MetadataStore, Result, ScanPage, WriteBatch};
+ 
+ #[path = "support/mod.rs"]
+ mod support;
+-use support::{Fidelity, Observations, SimTikvMetadataStore};
++use support::{Fidelity, Observations, SimFdbMetadataStore, SimTikvMetadataStore};
+ 
+ const CHUNK: usize = 4;
+ const LEASE_EXPIRY: u64 = 6_000;
+@@ -278,3 +290,506 @@ fn blind_batch_lost_lock_race_is_err_never_conflict() {
+          the regression assertion would be vacuous",
+     );
+ }
++
++// ─────────────────────── name binding across id reuse (#1246) ───────────────────────
++
++/// The parent both names live under, and the one id the churner keeps issuing again.
++const NB_PARENT: u64 = 0;
++const NB_ID: u64 = 1;
++/// The name under test, and the other object its id is issued to.
++const NB_A: &str = "a";
++const NB_X: &str = "x";
++/// Delete-and-reissue rounds per run: each frees the id from `a`, issues it to `x`, frees it
++/// from `x` and issues it to a new generation of `a`.
++const NB_ROUNDS: u64 = 8;
++const NB_READERS: u64 = 3;
++/// The most reads one reader makes, and the most PUTs the overwriter makes: each keeps going
++/// while the churner runs, up to this many.
++const NB_READS_EACH: u64 = 96;
++const NB_OVERWRITES: u64 = 96;
++/// One chunk holds any object here, so a PUT's commit reads one lease guard: a commit that
++/// lands soon after its record read, as a small object's does.
++const NB_CHUNK: usize = 64;
++/// The most simulated ms one call of a jittered store waits before it runs.
++const NB_JITTER_MS: u64 = 12;
++/// The most simulated ms the churner keeps each object bound before it frees the id again: a
++/// live object, long enough for a whole jittered overwrite to land on it.
++const NB_HOLD_MS: u64 = 60;
++/// The most times the churner retries a commit that lost a race (to a reader's confirmation
++/// or to the overwriter) before it calls the run wedged.
++const NB_RETRIES: usize = 256;
++/// Seeds the twin sweep runs at; [`named_reads_and_overwrites_never_reach_the_other_object`]
++/// runs at the seeds `cargo xtask dst` sweeps.
++const NB_SWEEP: u64 = 32;
++
++/// How the readers and the overwriter reach the object `a` names.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Reach {
++    /// The name-addressed lookups and the name-pinned overwrite (#1246).
++    Named,
++    /// The demonstrated-red twin: the name turned into an id once, then read and overwritten
++    /// by that id — the composition the gateway used before #1246.
++    ById,
++}
++
++/// What one run of the race observed.
++#[derive(Debug, Default, Clone, Copy)]
++struct BindingTally {
++    /// Answers for `a` that were not a generation `a` bound: the defect.
++    foreign_answers: u64,
++    /// `x` generations an overwrite of `a` replaced: the defect.
++    foreign_overwrites: u64,
++    served: u64,
++    not_found: u64,
++    unstable: u64,
++    overwrites_committed: u64,
++    overwrites_lost: u64,
++    /// Commits carrying preconditions and nothing else: the atomic confirmation a named read
++    /// spends on an empty root ([`NamePin::binds`]).
++    atomic_confirms: u64,
++}
++
++impl BindingTally {
++    fn add(&mut self, other: Self) {
++        self.foreign_answers += other.foreign_answers;
++        self.foreign_overwrites += other.foreign_overwrites;
++        self.served += other.served;
++        self.not_found += other.not_found;
++        self.unstable += other.unstable;
++        self.overwrites_committed += other.overwrites_committed;
++        self.overwrites_lost += other.overwrites_lost;
++        self.atomic_confirms += other.atomic_confirms;
++    }
++}
++
++/// Every generation `a` was ever written with, by ETag: registered before its commit, so a
++/// reader that sees it can judge it. A `BTreeMap`, so nothing here iterates in a seed-free
++/// order.
++type Ours = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
++type Tally = Arc<Mutex<BindingTally>>;
++/// Set by the churner once its last round is done: the readers and the overwriter run until it.
++type Done = Arc<AtomicBool>;
++
++/// A store whose every call first waits a seed-chosen 0..=[`NB_JITTER_MS`] simulated ms:
++/// latency that varies per call, as a real cluster's does. It is what lets one lookup's
++/// dirent read and record read straddle the churner's whole delete-and-reissue, which a store
++/// answering every call in one fixed hop never schedules.
++struct Jittered<M> {
++    inner: Arc<M>,
++    rng: Mutex<rand_chacha::ChaCha8Rng>,
++    tally: Tally,
++}
++
++impl<M> Jittered<M> {
++    /// Its jitter drawn from the run seed and `salt`, so each task's jitter differs and the
++    /// whole run still replays from the seed (ADR-0009). Its atomic confirmations are counted
++    /// in `tally`.
++    fn new(inner: Arc<M>, salt: u64, tally: Tally) -> Self {
++        use rand::SeedableRng;
++        let seed = madsim::runtime::Handle::current().seed() ^ salt;
++        Self {
++            inner,
++            rng: Mutex::new(rand_chacha::ChaCha8Rng::seed_from_u64(seed)),
++            tally,
++        }
++    }
++
++    async fn jitter(&self) {
++        let ms = {
++            use rand::Rng;
++            self.rng.lock().unwrap().next_u64() % (NB_JITTER_MS + 1)
++        };
++        madsim::time::sleep(Duration::from_millis(ms)).await;
++    }
++}
++
++#[async_trait::async_trait]
++impl<M: MetadataStore> MetadataStore for Jittered<M> {
++    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
++        self.jitter().await;
++        self.inner.get(key).await
++    }
++
++    async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
++        self.jitter().await;
++        self.inner.scan(prefix).await
++    }
++
++    async fn scan_page(
++        &self,
++        prefix: &[u8],
++        after: Option<&[u8]>,
++        limit: usize,
++    ) -> Result<ScanPage> {
++        self.jitter().await;
++        self.inner.scan_page(prefix, after, limit).await
++    }
++
++    async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
++        if batch.puts.is_empty() && batch.deletes.is_empty() && !batch.preconditions.is_empty() {
++            self.tally.lock().unwrap().atomic_confirms += 1;
++        }
++        self.jitter().await;
++        self.inner.commit(batch).await
++    }
++}
++
++/// Generation `round` of `x`: every even one **empty**, with one ETag for all of them, so
++/// their records are byte-identical and only an atomic check of the binding tells them apart
++/// from each other (`resolve_named_chunk_map`'s doc).
++fn x_generation(round: u64) -> (Vec<u8>, String) {
++    if round.is_multiple_of(2) {
++        (Vec::new(), "x-empty".to_owned())
++    } else {
++        (
++            format!("x:{round}:another object").into_bytes(),
++            format!("x-{round}"),
++        )
++    }
++}
++
++/// `data` planned under `etag`, its leases taken and fragments written; nothing committed.
++async fn nb_planned<M: MetadataStore>(
++    meta: &M,
++    chunks: &FsChunkStore,
++    data: &[u8],
++    etag: &str,
++    next_id: &mut impl FnMut() -> u128,
++) -> write::WritePlan {
++    let mut plan = write::plan_write(data, NB_CHUNK, EcScheme::None, next_id).unwrap();
++    plan.object_meta.etag = Some(etag.to_owned());
++    write::intent(meta, &plan, LEASE_EXPIRY).await.unwrap();
++    write::write_fragments(chunks, &plan).await.unwrap();
++    plan
++}
++
++/// Create `name` at [`NB_ID`] from `plan`, retrying a commit that lost a race.
++async fn nb_create<M: MetadataStore>(meta: &M, name: &str, plan: &write::WritePlan) {
++    for _ in 0..NB_RETRIES {
++        let outcome = write::commit_create(meta, None, NB_PARENT, name, NB_ID, plan, 0)
++            .await
++            .unwrap();
++        if outcome == CommitOutcome::Committed {
++            write::release(meta, plan).await.unwrap();
++            return;
++        }
++    }
++    panic!("the churner's create of {name} lost {NB_RETRIES} races in a row");
++}
++
++/// Unlink `name`, retrying a removal that lost a race; the record it removed.
++async fn nb_unlink<M: MetadataStore>(meta: &M, name: &str) -> metadata::InodeRecord {
++    for _ in 0..NB_RETRIES {
++        match metadata::unlink(meta, None, NB_PARENT, name, 0)
++            .await
++            .unwrap()
++        {
++            Some(Unlinked {
++                outcome: CommitOutcome::Committed,
++                inode,
++            }) => return inode.expect("the churner's names never dangle"),
++            Some(Unlinked { .. }) => {}
++            None => panic!("{name} is unbound under the churner, its only remover"),
++        }
++    }
++    panic!("the churner's unlink of {name} lost {NB_RETRIES} races in a row");
++}
++
++/// The churner: the one writer of `x` and the one remover of both names. It frees the id from
++/// `a`, issues it to `x`, keeps `x` a while, frees it, and issues it to a new generation of `a`.
++/// The `x` record it removes must be the one it wrote: anything else is an overwrite of `a`
++/// that landed on `x`.
++async fn nb_churn<M: MetadataStore>(
++    meta: Arc<M>,
++    chunks: Arc<FsChunkStore>,
++    ours: Ours,
++    tally: Tally,
++    done: Done,
++) {
++    use rand::SeedableRng;
++    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(madsim::runtime::Handle::current().seed());
++    let mut pause = move || {
++        use rand::Rng;
++        Duration::from_millis(rng.next_u64() % (NB_HOLD_MS + 1))
++    };
++    let mut next_id = ids_from(0x10_0000);
++    for round in 0..NB_ROUNDS {
++        nb_unlink(&*meta, NB_A).await;
++        let (data, etag) = x_generation(round);
++        let plan = nb_planned(&*meta, &chunks, &data, &etag, &mut next_id).await;
++        nb_create(&*meta, NB_X, &plan).await;
++        madsim::time::sleep(pause()).await;
++        let removed = nb_unlink(&*meta, NB_X).await;
++        if removed.etag.as_deref() != Some(etag.as_str()) {
++            tally.lock().unwrap().foreign_overwrites += 1;
++        }
++
++        let data = format!("a:{}:the named object", round + 1).into_bytes();
++        let etag = format!("a-{}", round + 1);
++        ours.lock().unwrap().insert(etag.clone(), data.clone());
++        let plan = nb_planned(&*meta, &chunks, &data, &etag, &mut next_id).await;
++        nb_create(&*meta, NB_A, &plan).await;
++        madsim::time::sleep(pause()).await;
++    }
++    done.store(true, Ordering::SeqCst);
++}
++
++/// What a read of `a` answered, as far as it can be judged.
++enum Seen {
++    /// A size and ETag (HEAD, or a resolved chunk map's framing).
++    Framed { size: u64, etag: Option<String> },
++    /// A whole body (`read_path`).
++    Body(Vec<u8>),
++}
++
++impl Seen {
++    /// Whether this is a generation `a` was written with: its ETag is one of `a`'s and its size
++    /// that generation's, or its body is one of `a`'s bodies (none of which is empty).
++    fn is_ours(&self, ours: &BTreeMap<String, Vec<u8>>) -> bool {
++        match self {
++            Self::Framed { size, etag } => etag
++                .as_ref()
++                .and_then(|etag| ours.get(etag))
++                .is_some_and(|data| data.len() as u64 == *size),
++            Self::Body(body) => ours.values().any(|data| data == body),
++        }
++    }
++}
++
++/// One read of `a`, by `reach`: a record (HEAD), a chunk map (a GET's framing), or a body.
++async fn nb_read<M: MetadataStore>(
++    meta: &M,
++    chunks: &FsChunkStore,
++    reach: Reach,
++    verb: u64,
++) -> Result<Option<Seen>> {
++    let framed = |record: metadata::InodeRecord| Seen::Framed {
++        size: record.size,
++        etag: record.etag,
++    };
++    match reach {
++        Reach::Named => match verb % 3 {
++            0 => Ok(metadata::resolve_named_record(meta, NB_PARENT, NB_A)
++                .await?
++                .map(framed)),
++            1 => Ok(metadata::resolve_named_chunk_map(meta, NB_PARENT, NB_A)
++                .await?
++                .map(|resolved| Seen::Framed {
++                    size: resolved.size,
++                    etag: resolved.etag,
++                })),
++            _ => Ok(read::read_path(meta, chunks, NB_PARENT, NB_A)
++                .await?
++                .map(Seen::Body)),
++        },
++        Reach::ById => {
++            let Some(id) = read::resolve(meta, NB_PARENT, NB_A).await? else {
++                return Ok(None);
++            };
++            Ok(read::read_inode(meta, id)
++                .await?
++                .filter(|record| record.state == metadata::InodeState::Committed)
++                .map(framed))
++        }
++    }
++}
++
++/// A reader: reads of `a` while the churner runs, each judged against every generation `a`
++/// had. A lookup that gives up ([`NameBindingUnstable`]) fails closed and is counted; any other
++/// error fails the run.
++async fn nb_reader<M: MetadataStore>(
++    meta: Jittered<M>,
++    chunks: Arc<FsChunkStore>,
++    reach: Reach,
++    ours: Ours,
++    tally: Tally,
++    done: Done,
++) {
++    for verb in (0..NB_READS_EACH).take_while(|_| !done.load(Ordering::SeqCst)) {
++        let answer = nb_read(&meta, &chunks, reach, verb).await;
++        let mut tally = tally.lock().unwrap();
++        match answer {
++            Ok(Some(seen)) if seen.is_ours(&ours.lock().unwrap()) => tally.served += 1,
++            Ok(Some(_)) => tally.foreign_answers += 1,
++            Ok(None) => tally.not_found += 1,
++            Err(err) if err.is::<NameBindingUnstable>() => tally.unstable += 1,
++            Err(err) => panic!("a read of {NB_A} failed with an unexpected error: {err}"),
++        }
++    }
++}
++
++/// The overwriter: PUTs of `a` while the churner runs, each shaped as the gateway's — the data
++/// phase first, then the name read, the record read and the commit.
++async fn nb_overwriter<M: MetadataStore>(
++    meta: Jittered<M>,
++    chunks: Arc<FsChunkStore>,
++    reach: Reach,
++    ours: Ours,
++    tally: Tally,
++    done: Done,
++) {
++    let mut next_id = ids_from(0x20_0000);
++    for put in (0..NB_OVERWRITES).take_while(|_| !done.load(Ordering::SeqCst)) {
++        let data = format!("a:put {put}:the named object, overwritten").into_bytes();
++        let etag = format!("a-put-{put}");
++        ours.lock().unwrap().insert(etag.clone(), data.clone());
++        let plan = nb_planned(&meta, &chunks, &data, &etag, &mut next_id).await;
++        let outcome = match reach {
++            Reach::Named => {
++                let Some(name) = NamePin::read(&meta, NB_PARENT, NB_A).await.unwrap() else {
++                    continue;
++                };
++                let prior = match name.prior(&meta).await.unwrap() {
++                    NamedPrior::Record(prior) => prior,
++                    // `a` moved between its two reads: the gateway's PUT answers `Conflict`.
++                    NamedPrior::Moved => {
++                        tally.lock().unwrap().overwrites_lost += 1;
++                        continue;
++                    }
++                    // `unlink` and `commit_create` write the name and its record together.
++                    NamedPrior::Dangling => panic!("`a` bound an id holding no record"),
++                };
++                write::commit_named_overwrite(&meta, None, &name, &prior, &plan, 0).await
++            }
++            Reach::ById => {
++                let Some(id) = read::resolve(&meta, NB_PARENT, NB_A).await.unwrap() else {
++                    continue;
++                };
++                let Some(prior) = read::read_inode(&meta, id).await.unwrap() else {
++                    continue;
++                };
++                write::commit_overwrite(&meta, None, id, &prior, &plan, 0).await
++            }
++        };
++        match outcome.unwrap() {
++            CommitOutcome::Committed => {
++                write::release(&meta, &plan).await.unwrap();
++                tally.lock().unwrap().overwrites_committed += 1;
++            }
++            CommitOutcome::Conflict => tally.lock().unwrap().overwrites_lost += 1,
++        }
++    }
++}
++
++/// One run of the race over `meta` at the current seed: `a` written, then the churner, the
++/// readers and the overwriter run together. The readers and the overwriter see the store
++/// through [`Jittered`]; the churner sees it as it is.
++async fn binding_race<M: MetadataStore + 'static>(meta: Arc<M>, reach: Reach) -> BindingTally {
++    let dir = tempfile::tempdir().expect("temp dir");
++    let chunks = Arc::new(FsChunkStore::open(dir.path()).expect("fs store"));
++    let ours: Ours = Arc::default();
++    let tally: Tally = Arc::default();
++    let done: Done = Arc::default();
++
++    let data = b"a:0:the named object".to_vec();
++    ours.lock().unwrap().insert("a-0".to_owned(), data.clone());
++    let plan = nb_planned(&*meta, &chunks, &data, "a-0", &mut ids_from(0x1_0000)).await;
++    nb_create(&*meta, NB_A, &plan).await;
++
++    let mut handles = vec![madsim::task::spawn(nb_churn(
++        Arc::clone(&meta),
++        Arc::clone(&chunks),
++        Arc::clone(&ours),
++        Arc::clone(&tally),
++        Arc::clone(&done),
++    ))];
++    for reader in 0..NB_READERS {
++        handles.push(madsim::task::spawn(nb_reader(
++            Jittered::new(Arc::clone(&meta), 0x5EED_0000 + reader, Arc::clone(&tally)),
++            Arc::clone(&chunks),
++            reach,
++            Arc::clone(&ours),
++            Arc::clone(&tally),
++            Arc::clone(&done),
++        )));
++    }
++    handles.push(madsim::task::spawn(nb_overwriter(
++        // Its own confirmations (a PUT's check of a record it could not use) are not counted:
++        // `atomic_confirms` is the readers' evidence that they met an empty `x`.
++        Jittered::new(Arc::clone(&meta), 0x0BAD_C0DE, Tally::default()),
++        Arc::clone(&chunks),
++        reach,
++        Arc::clone(&ours),
++        Arc::clone(&tally),
++        Arc::clone(&done),
++    )));
++    for handle in handles {
++        handle.await.unwrap();
++    }
++    let tally = *tally.lock().unwrap();
++    tally
++}
++
++fn assert_never_another_object(tally: BindingTally, store: &str) {
++    assert_eq!(
++        tally.foreign_answers, 0,
++        "a named read answered for {NB_A} with an object {NB_A} never bound ({store}): {tally:?}"
++    );
++    assert_eq!(
++        tally.foreign_overwrites, 0,
++        "a named overwrite of {NB_A} landed on {NB_X} ({store}): {tally:?}"
++    );
++}
++
++/// **The property, seeded** (`cargo xtask dst` sweeps the seeds): named reads and name-pinned
++/// overwrites of `a`, racing a churner that issues `a`'s id to `x` and back, never answer or
++/// overwrite `x`, over the simulated-TiKV model (a lock taken at prewrite).
++#[madsim::test]
++async fn named_reads_and_overwrites_never_reach_the_other_object_sim_tikv() {
++    let tally = binding_race(Arc::new(SimTikvMetadataStore::new()), Reach::Named).await;
++    assert_never_another_object(tally, "simulated TiKV");
++}
++
++/// The same property over the simulated-FoundationDB model (no lock: a resolver decides at
++/// commit), so it is pinned by two commit mechanisms.
++#[madsim::test]
++async fn named_reads_and_overwrites_never_reach_the_other_object_sim_fdb() {
++    let tally = binding_race(Arc::new(SimFdbMetadataStore::new()), Reach::Named).await;
++    assert_never_another_object(tally, "simulated FDB");
++}
++
++/// Run the race at `seed` over the simulated-TiKV model.
++fn binding_race_at(seed: u64, reach: Reach) -> BindingTally {
++    let rt = madsim::runtime::Runtime::with_seed_and_config(seed, madsim::Config::default());
++    rt.block_on(binding_race(Arc::new(SimTikvMetadataStore::new()), reach))
++}
++
++/// **Not vacuous.** Over the same seeds, the by-id twin answers for `a` with `x` and
++/// overwrites `x`, so the schedules this race reaches do carry the hazard; the named reach
++/// never does, on any seed. The named side also has to have served `a`, answered not-found,
++/// both committed and lost overwrites, and met an empty `x` under `a` (its atomic
++/// confirmation ran), so its zero is not a run that never got going.
++#[test]
++fn the_by_id_twin_reaches_the_other_object_where_the_named_reach_never_does() {
++    let mut named = BindingTally::default();
++    let mut by_id = BindingTally::default();
++    for seed in 0..NB_SWEEP {
++        let run = binding_race_at(seed, Reach::Named);
++        assert_never_another_object(run, &format!("simulated TiKV, seed {seed}"));
++        named.add(run);
++        by_id.add(binding_race_at(seed, Reach::ById));
++    }
++    assert!(
++        by_id.foreign_answers > 0,
++        "the by-id twin never answered for {NB_A} with {NB_X} in {NB_SWEEP} seeds: the race does \
++         not reach the hazard, so the named zero proves nothing ({by_id:?})"
++    );
++    assert!(
++        by_id.foreign_overwrites > 0,
++        "the by-id twin never overwrote {NB_X} in {NB_SWEEP} seeds: the race does not reach the \
++         hazard, so the named zero proves nothing ({by_id:?})"
++    );
++    assert!(
++        named.served > 0 && named.not_found > 0,
++        "the named readers must both serve {NB_A} and find it gone ({named:?})"
++    );
++    assert!(
++        named.overwrites_committed > 0 && named.overwrites_lost > 0,
++        "the named overwrites must both land and lose ({named:?})"
++    );
++    assert!(
++        named.atomic_confirms > 0,
++        "no named read ever met an empty {NB_X} under {NB_A}, so the atomic confirmation never \
++         ran ({named:?})"
++    );
++}
+diff --git a/crates/server/src/lib.rs b/crates/server/src/lib.rs
+index 95dcb97..325d729 100644
+--- a/crates/server/src/lib.rs
++++ b/crates/server/src/lib.rs
+@@ -338,18 +338,25 @@ where
+     /// Phase 3–4 (commit + release) shared by the buffered and streaming PUT paths:
+     /// resolve the key, CAS the new chunk map onto the prior inode (overwrite) or
+     /// create it, and release the ledger on a winning commit. A concurrent writer
+-    /// loses with [`GatewayError::Conflict`] rather than corrupting the object.
++    /// loses with [`GatewayError::Conflict`] rather than corrupting the object. An overwrite
++    /// also requires the key's dirent as it was read ([`write::commit_named_overwrite`]), so a
++    /// key deleted, or its id issued to another object, since the lookup loses with
++    /// [`GatewayError::Conflict`] too: it never writes over that other object, and never
++    /// answers with an error about it (a refusal to retire it, a record that will not decode, no
++    /// record at all) unless one atomic check shows the key bound what was found
++    /// ([`metadata::NamePin::prior`], [`metadata::NamePin::binds`]); a check that fails answers
++    /// its own error.
+     ///
+     /// On an **overwrite** the prior object's fragments are superseded; they are orphaned in
+-    /// the *same atomic commit* that swaps the chunk map ([`write::commit_overwrite`] →
+-    /// [`metadata::commit_chunk_map_superseding`]) — a grace record each, or, past one batch's
+-    /// budget or for a segmented prior, one retirement obligation the custodian drains into those
+-    /// records — so the custodian GC reclaims them after the reader-safe grace window — an
+-    /// overwrite neither leaks the old bytes (issue #364) nor tears a concurrent reader still
+-    /// streaming the prior version. A prior that cannot be retired whole (a missing segment
+-    /// record, a malformed placement), or whose obligation would not fit one batch beside the
+-    /// overwrite's own lease guards, is refused with [`metadata::UnretirableGeneration`] and
+-    /// nothing is written.
++    /// the *same atomic commit* that swaps the chunk map ([`write::commit_named_overwrite`] →
++    /// [`metadata::commit_named_chunk_map_superseding_leased`]) — a grace record each, or, past
++    /// one batch's budget or for a segmented prior, one retirement obligation the custodian
++    /// drains into those records — so the custodian GC reclaims them after the reader-safe
++    /// grace window — an overwrite neither leaks the old bytes (issue #364) nor tears a
++    /// concurrent reader still streaming the prior version. A prior that cannot be retired
++    /// whole (a missing segment record, a malformed placement), or whose obligation would not
++    /// fit one batch beside the overwrite's own lease guards, is refused with
++    /// [`metadata::UnretirableGeneration`] and nothing is written.
+     ///
+     /// `bucket` is the container the write is made in, as read before its data phase: the create
+     /// or the overwrite requires, in its own commit, the container record's exact bytes, its
+@@ -365,14 +372,28 @@ where
+         plan: &write::WritePlan,
+         bucket: Option<&metadata::BucketPin>,
+     ) -> Result<()> {
+-        let outcome = match read::resolve(&*self.meta, ROOT, key).await? {
+-            Some(inode_id) => {
+-                let prior = read::read_inode(&*self.meta, inode_id)
++        let outcome = match metadata::NamePin::read(&*self.meta, ROOT, key).await? {
++            // What the id holds is read by id, and the id may have been issued to another
++            // object since the key was read (#1246): a record is overwritten only under the
++            // key's pin, and no record, or one that will not decode, is the key's fault only
++            // if the key bound that very finding (`NamePin::prior`).
++            Some(name) => match name.prior(&*self.meta).await? {
++                metadata::NamedPrior::Record(prior) => {
++                    write::commit_named_overwrite(
++                        &*self.meta,
++                        bucket,
++                        &name,
++                        &prior,
++                        plan,
++                        now_millis(),
++                    )
+                     .await?
+-                    .ok_or(GatewayError::DanglingDirent)?;
+-                write::commit_overwrite(&*self.meta, bucket, inode_id, &prior, plan, now_millis())
+-                    .await?
+-            }
++                }
++                // The key has moved: the overwrite could only lose its pin, so it answers as
++                // the lost commit it would be.
++                metadata::NamedPrior::Moved => CommitOutcome::Conflict,
++                metadata::NamedPrior::Dangling => return Err(GatewayError::DanglingDirent.into()),
++            },
+             None => {
+                 // Allocate the inode from the SHARED store's `meta:next_inode` CAS allocator,
+                 // exactly as the CLI cluster path does (`cli::cluster_store_put`,
+@@ -650,21 +671,17 @@ where
+         // ADR-0046 decision 4: a plain read of the container record first, so an absent
+         // container answers `NoSuchContainer`, never a missing object.
+         self.container_exists(key).await?;
+-        let Some((inode_id, inode)) = read::committed_inode(&*self.meta, ROOT, key).await? else {
+-            return Ok(None);
+-        };
+-        // Resolve the map through the ONE resolver every store-holding consumer shares
+-        // (proposal 0016 decision 7(e)): a flat map costs no extra read, a segmented one is
+-        // read from its bounded `seg:` range. A generation retired mid-resolve restarts
+-        // against the CURRENT root (decision 7(h)) — an overwrite is not a deletion, so a
+-        // concurrent one serves the new generation rather than a spurious `NoSuchKey`.
+-        // This read takes the OWNING entry because it hands the list on to its reader task:
+-        // the inode is ours, so a flat map on a live snapshot MOVES its chunk list (and every
+-        // placement vector in it) out of the record instead of deep-copying it on the
+-        // primary read path (#686, restoring the #648 follow-up move of `bbdb7c5`).
+-        let Some(resolved) =
+-            metadata::resolve_chunk_map_owned(&*self.meta, &metadata::inode_key(inode_id), inode)
+-                .await?
++        // Resolve the key to its generation through the ONE name-addressed lookup
++        // (`metadata::resolve_named_chunk_map`, #1246): a flat map costs no extra read, a
++        // segmented one is read from its bounded `seg:` range (proposal 0016 decision 7(e)).
++        // A generation retired mid-resolve restarts from the KEY (decision 7(h)) — an
++        // overwrite is not a deletion, so a concurrent one serves the new generation rather
++        // than a spurious `NoSuchKey`, and a key deleted with its id issued to another object
++        // answers `NoSuchKey` rather than that object. The answer is OWNED because this read
++        // hands the list on to its reader task: a flat map's chunk list (and every placement
++        // vector in it) is MOVED out of the record instead of deep-copied on the primary read
++        // path (#686, restoring the #648 follow-up move of `bbdb7c5`).
++        let Some(resolved) = metadata::resolve_named_chunk_map(&*self.meta, ROOT, key).await?
+         else {
+             return Ok(None);
+         };
+@@ -746,33 +763,27 @@ where
+     ) -> Result<Option<RangeRead>> {
+         // ADR-0046 decision 4, as for the whole-object GET: the container record first.
+         self.container_exists(key).await?;
+-        let Some((inode_id, inode)) = read::committed_inode(&*self.meta, ROOT, key).await? else {
+-            return Ok(None);
+-        };
+-        // The ranged walk is its OWN `.chunk_map` consumer, so it resolves through the same
+-        // shared resolver: a range spanning a SEGMENT boundary must see the chunks either
+-        // side of it, which the root's segment table alone cannot give (decision 7(e)).
+-        // Resolved FIRST, because a generation retired mid-resolve restarts against the
+-        // current root (decision 7(h)) and the framing below — size, ETag, and the 416
+-        // boundary — must describe the generation the bytes will actually come from.
+-        let Some(resolved) =
+-            metadata::resolve_chunk_map(&*self.meta, &metadata::inode_key(inode_id), &inode)
+-                .await?
++        // The ranged walk is its OWN `.chunk_map` consumer, so it resolves the key through the
++        // same name-addressed lookup as the streamed GET (#1246): a range spanning a SEGMENT
++        // boundary must see the chunks either side of it, which the root's segment table alone
++        // cannot give (decision 7(e)). Resolved FIRST, because a generation retired mid-resolve
++        // restarts from the key (decision 7(h)) and the framing below — size, ETag, and the
++        // 416 boundary — must describe the generation the bytes will actually come from.
++        let Some(resolved) = metadata::resolve_named_chunk_map(&*self.meta, ROOT, key).await?
+         else {
+             return Ok(None);
+         };
+-        let served = &resolved.record;
+         // Metadata from the SAME resolve as the stream below (ADR-0047), so the wire layer's
+         // 206/416 headers name the version the bytes came from.
+         let meta = ObjectMeta {
+-            size: served.size,
+-            etag: served.etag.clone(),
+-            content_type: served.content_type.clone(),
+-            modified: served.modified,
++            size: resolved.size,
++            etag: resolved.etag,
++            content_type: resolved.content_type,
++            modified: resolved.modified,
+         };
+         // Resolve the range against THAT generation's size. An unsatisfiable range costs no
+         // chunk read — the wire layer maps it to a 416 carrying `meta.size`.
+-        let Some((offset, len)) = resolve_byte_range(range, served.size) else {
++        let Some((offset, len)) = resolve_byte_range(range, meta.size) else {
+             return Ok(Some(RangeRead {
+                 meta,
+                 outcome: RangeOutcome::Unsatisfiable,
+@@ -787,7 +798,7 @@ where
+         let end = offset.saturating_add(len); // exclusive
+         let mut covering: Vec<(metadata::ChunkRef, usize, usize)> = Vec::new();
+         let mut pos: u64 = 0;
+-        for chunk in resolved.chunks.iter() {
++        for chunk in resolved.chunks {
+             let chunk_start = pos;
+             let chunk_end = pos.saturating_add(chunk.len);
+             pos = chunk_end;
+@@ -798,7 +809,7 @@ where
+             let overlap_end = end.min(chunk_end);
+             let skip = (overlap_start - chunk_start) as usize;
+             let take = (overlap_end - overlap_start) as usize;
+-            covering.push((chunk.clone(), skip, take));
++            covering.push((chunk, skip, take));
+         }
+         // Same bounded-channel backpressure and LAZY first-poll spawn as
+         // `get_object_streaming` (peak resident bytes stay O(chunk_size); a 304/412
+@@ -848,17 +859,18 @@ where
+ 
+     /// HEAD, **metadata only**: resolve `key`'s committed inode and answer its size, ETag,
+     /// content type, and publication time — without walking its `chunk_map` or reading any
+-    /// fragment (issue #506). This is exactly the metadata-resolution half of
+-    /// [`get_object_streaming`](Self::get_object_streaming) (the shared
+-    /// [`read::committed_inode`] lookup above) with the fragment-streaming half
+-    /// (channel + spawned reader task) omitted, so a HEAD of a large object costs one
+-    /// metadata round-trip, not a chunk read.
++    /// fragment (issue #506). This is the metadata-resolution half of
++    /// [`get_object_streaming`](Self::get_object_streaming) — the same name-addressed lookup
++    /// ([`metadata::resolve_named_record`]), holding the key's binding over the record it
++    /// answers from (#1246) — with the chunk-map resolution and the fragment-streaming half
++    /// (channel + spawned reader task) omitted, so a HEAD of a large object costs a fixed few
++    /// metadata reads, never a chunk read.
+     async fn head_object(&self, key: &str) -> Result<Option<ObjectMeta>> {
+-        // The inode id is not needed here: HEAD never resolves the chunk map (a segmented
+-        // root's own fields answer it), which is what keeps it one metadata round-trip beside the
+-        // container record, read first (ADR-0046 decision 4).
++        // HEAD never resolves the chunk map (a segmented root's own fields answer it), which is
++        // what keeps it to metadata reads beside the container record, read first (ADR-0046
++        // decision 4).
+         self.container_exists(key).await?;
+-        let Some((_inode_id, inode)) = read::committed_inode(&*self.meta, ROOT, key).await? else {
++        let Some(inode) = metadata::resolve_named_record(&*self.meta, ROOT, key).await? else {
+             return Ok(None);
+         };
+         Ok(Some(ObjectMeta {
+@@ -1147,8 +1159,9 @@ where
+             let dirent: metadata::DirentRecord = metadata::decode(value)?;
+             // Resolve the inode for size/etag/modified. A dirent whose inode is missing (a
+             // torn write) or still `Pending` (an in-flight streaming write not yet committed)
+-            // is not a listable object — skip it, matching `committed_inode`'s "only committed
+-            // content is readable" semantics on the GET path.
++            // is not a listable object — skip it, matching the GET path's "only committed
++            // content is readable" semantics. This read is by id with the name not held over
++            // it, unlike the GET path's (#1246) — deferred: #1244.
+             let Some(inode) = read::read_inode(&*self.meta, dirent.inode).await? else {
+                 continue;
+             };
+diff --git a/crates/server/tests/name_binding_across_id_reuse.rs b/crates/server/tests/name_binding_across_id_reuse.rs
+new file mode 100644
+index 0000000..4c266ea
+--- /dev/null
++++ b/crates/server/tests/name_binding_across_id_reuse.rs
+@@ -0,0 +1,1739 @@
++//! **A name serves or overwrites only the object it binds** (issue #1246, parent #687).
++//!
++//! The gateway turns a key into an inode id with one read and uses that id in later reads.
++//! If the name is deleted and its id handed to another object between those reads, the old
++//! key must never serve, or overwrite, the other object. Every test here sets that up with
++//! a [`MetadataStore`] wrapper ([`Hooked`]) around the real redb store: the wrapper's hook
++//! changes the inner store **before answering** the one read it is armed on, then lets that
++//! read answer from the changed store. The other object is written at the freed id directly
++//! with `wyrd_core::write::write_new_object` (it takes the id), never through the allocator,
++//! so these tests mean the same whatever the allocator does.
++//!
++//! Every test checks its fixture first (the container exists, `bkt/a` reads back its own
++//! bytes, every fixture commit answers `Committed`); a fixture step that fails panics with a
++//! message starting `fixture:`, so a setup failure is never read as the behaviour under test.
++//! Every test asserts its hook fired, so a hook that is never reached fails the test.
++//!
++//! * **(A)** the buffered PUT of `bkt/a` over an id re-issued to `bkt/x` mid-lookup;
++//! * **(B)** the whole-object GET (`Gateway::get_object`) and `cli::cluster_store_get`;
++//! * **(C)** the streamed GET, the ranged GET and HEAD;
++//! * **(D)** a **segmented** `bkt/a` whose resolver restarts after its group was retired —
++//!   with `bkt/a` deleted and its id re-issued to a segmented `bkt/x` in between;
++//! * **(D′)** the control: the same restart for a name that still binds its id (an
++//!   overwrite), which must serve the new generation;
++//! * **(E)** the id re-issued twice inside one lookup, so the dirent reads back byte-equal;
++//! * **(F)** a binding that never settles: the lookup ends in bounded time;
++//! * **(G)** an **empty** `bkt/x` written at the id twice, byte for byte the same record, with a
++//!   new `bkt/a` bound in between: a check by separate reads sees the root it first read come
++//!   back. **(G′)** is its control: an empty `bkt/a` nothing touches is served;
++//! * **(H)** an error about the other object: a GET whose id now holds a damaged segmented
++//!   `bkt/x`, and a PUT whose id now holds a segmented `bkt/x` it refuses to retire, must answer
++//!   for `bkt/a` (not-found; a `Conflict`), never with that error; its control, a damaged
++//!   `bkt/a` nothing touches, reports its own error. **(H′)**: a PUT that finds no record, or
++//!   one that will not decode, at an id `bkt/a` did not bind when it was read loses as a
++//!   `Conflict`, including when `bkt/a` is bound to the id again before the PUT can check, so
++//!   its dirent reads back byte-equal; its control, a finding `bkt/a` does bind, is reported;
++//! * **(I)** a binding check that fails: the GET and the PUT report the failed check, never
++//!   the finding (an error about `bkt/x`, a refusal to retire it, a missing record) it could
++//!   not confirm. The wrapper fails every commit that carries preconditions and nothing else.
++//!
++//! Every flat generation carries an ETag of its own (`etag-a`, `etag-x`, `etag-a2`), so an
++//! answer's ETag alone names the generation it came from.
++//!
++//! RED on the base (`41ef9cf`): the PUT commits over `bkt/x` (A); the reads serve the record
++//! they read, which is `bkt/x`'s (B, C, E, F, G); the segmented restart re-reads the root by id
++//! and serves `bkt/x` (D); the GETs and the PUT report `bkt/x`'s error (H, I), and the PUT a
++//! dangling entry or a decode error under `bkt/a` (H′, I). The controls (D′, G′, and those of H
++//! and H′) are green on the base.
++
++#![forbid(unsafe_code)]
++
++use std::collections::VecDeque;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use bytes::Bytes;
++use futures_util::future::BoxFuture;
++use futures_util::StreamExt;
++use wyrd_chunkstore_fs::FsChunkStore;
++use wyrd_coordination_mem::MemCoordination;
++use wyrd_core::metadata::{
++    self, decode, dirent_key, encode, inode_key, seg_key, seg_range_prefix, ChunkMap, DirentRecord,
++    EcScheme, InodeRecord, InodeState, SegmentGroup, SegmentRecord, SegmentRef, SegmentedMap,
++};
++use wyrd_core::{read, write};
++use wyrd_gateway_core::{
++    ByteRange, ContainerCreateAnswer, ContainerGateway, ObjectGateway, ObjectStream, RangeOutcome,
++};
++use wyrd_metadata_redb::RedbMetadataStore;
++use wyrd_server::cli::cluster_store_get;
++use wyrd_server::{Gateway, GatewayError};
++use wyrd_traits::{CommitOutcome, MetadataStore, Result, ScanPage, WriteBatch};
++
++const ROOT: u64 = 0;
++/// The id `bkt/a` is written at, and that each test re-issues.
++const N: u64 = 7;
++const CHUNK: usize = 4;
++/// The fixture's one clock: every lease a fixture write stamps and checks reads it.
++const NOW: u64 = 1_000;
++const TTL: u64 = 5_000;
++const BUCKET: &str = "bkt";
++const A_KEY: &str = "bkt/a";
++const X_KEY: &str = "bkt/x";
++/// `bkt/a`'s bytes, and `bkt/x`'s, the PUT's and a new `bkt/a`'s: four distinct lengths, so a
++/// size alone tells the objects apart.
++const A: &[u8] = b"the a object";
++const X: &[u8] = b"XXXX the x object XX";
++const C: &[u8] = b"put of a";
++const A2: &[u8] = b"a new a, again!!";
++/// Each generation's ETag: distinct and non-empty, so an answer's ETag alone names the
++/// generation it came from, and a size from one object can never pass beside another's ETag.
++const ETAG_A: &str = "etag-a";
++const ETAG_X: &str = "etag-x";
++const ETAG_A2: &str = "etag-a2";
++const NONCE_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
++const NONCE_X: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
++const NONCE_A2: &str = "cccccccccccccccccccccccccccccccc";
++/// How long a lookup may take before (F) calls it unbounded.
++const BOUNDED: Duration = Duration::from_secs(20);
++
++type Step = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
++
++/// The read a hook is armed on.
++#[derive(Clone)]
++enum Arm {
++    /// A `get` of `record` that follows a `get` of `name`.
++    RecordAfterName { name: Vec<u8>, record: Vec<u8> },
++    /// The `scan_page` of exactly this `seg:` range prefix.
++    SegRange { prefix: Vec<u8> },
++}
++
++/// One firing of a hook: `.0` runs against the inner store before the armed read answers;
++/// `.1`, if any, after the armed read has read the inner store, before its answer is returned.
++type Firing = (Step, Option<Step>);
++
++struct Hook {
++    arm: Arm,
++    /// Fire on every matching read with the one firing in `fires` (F), or once per firing, in
++    /// order, on as many matching reads.
++    every: bool,
++    fires: VecDeque<Firing>,
++}
++
++/// One read the wrapper answered, in order.
++#[derive(Debug, Clone)]
++enum Event {
++    Get { key: Vec<u8>, answer: Option<Bytes> },
++    ScanPage { prefix: Vec<u8> },
++}
++
++#[derive(Default)]
++struct State {
++    hook: Option<Hook>,
++    name_seen: bool,
++    fired: usize,
++    log: Vec<Event>,
++    /// Answer every binding check (a commit carrying preconditions and nothing else) with
++    /// [`CheckFailed`] instead of running it.
++    fail_checks: bool,
++    checks_failed: usize,
++}
++
++/// What the wrapper answers a binding check with when told to fail them: a store that could not
++/// run the check (a lost connection, an unknown result). It names no object.
++#[derive(Debug)]
++struct CheckFailed;
++
++impl std::fmt::Display for CheckFailed {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("the store could not run the binding check")
++    }
++}
++
++impl std::error::Error for CheckFailed {}
++
++/// The real redb store, with one hook that acts on it before answering the read it is armed
++/// on. The test keeps the inner store to build and check fixtures; the gateway sees this.
++#[derive(Clone)]
++struct Hooked {
++    inner: Arc<RedbMetadataStore>,
++    state: Arc<Mutex<State>>,
++}
++
++impl Hooked {
++    fn arm(&self, hook: Hook) {
++        let mut state = self.state.lock().unwrap();
++        state.hook = Some(hook);
++        state.name_seen = false;
++        state.fired = 0;
++        state.log.clear();
++        state.fail_checks = false;
++        state.checks_failed = 0;
++    }
++
++    fn fired(&self) -> usize {
++        self.state.lock().unwrap().fired
++    }
++
++    /// From now until the next [`Self::arm`], answer every binding check with [`CheckFailed`].
++    fn fail_checks(&self) {
++        self.state.lock().unwrap().fail_checks = true;
++    }
++
++    fn checks_failed(&self) -> usize {
++        self.state.lock().unwrap().checks_failed
++    }
++
++    fn log(&self) -> Vec<Event> {
++        self.state.lock().unwrap().log.clone()
++    }
++
++    /// The steps to run for a read matching `matches`, disarming a hook whose firings are spent.
++    fn take_steps(&self, matches: impl Fn(&Arm, &mut bool) -> bool) -> Option<Firing> {
++        let mut state = self.state.lock().unwrap();
++        let State {
++            hook, name_seen, ..
++        } = &mut *state;
++        let hit = match hook {
++            Some(hook) => matches(&hook.arm, name_seen),
++            None => false,
++        };
++        if !hit {
++            return None;
++        }
++        let hook_ref = hook.as_mut().expect("a hit has a hook");
++        let steps = if hook_ref.every {
++            hook_ref.fires.front().cloned()
++        } else {
++            hook_ref.fires.pop_front()
++        }
++        .expect("an armed hook has a firing");
++        if hook_ref.fires.is_empty() {
++            *hook = None;
++        }
++        state.fired += 1;
++        Some(steps)
++    }
++}
++
++#[async_trait::async_trait]
++impl MetadataStore for Hooked {
++    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
++        let steps = self.take_steps(|arm, name_seen| match arm {
++            Arm::RecordAfterName { name, record } => {
++                if key == name.as_slice() {
++                    *name_seen = true;
++                    false
++                } else {
++                    key == record.as_slice() && *name_seen
++                }
++            }
++            Arm::SegRange { .. } => false,
++        });
++        if let Some((before, _)) = &steps {
++            before().await;
++        }
++        let answer = self.inner.get(key).await;
++        if let Some((_, Some(after))) = &steps {
++            after().await;
++        }
++        if let Ok(value) = &answer {
++            self.state.lock().unwrap().log.push(Event::Get {
++                key: key.to_vec(),
++                answer: value.clone(),
++            });
++        }
++        answer
++    }
++
++    async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
++        self.inner.scan(prefix).await
++    }
++
++    async fn scan_page(
++        &self,
++        prefix: &[u8],
++        after: Option<&[u8]>,
++        limit: usize,
++    ) -> Result<ScanPage> {
++        let steps = self.take_steps(|arm, _| match arm {
++            Arm::SegRange { prefix: armed } => prefix == armed.as_slice(),
++            Arm::RecordAfterName { .. } => false,
++        });
++        if let Some((before, _)) = &steps {
++            before().await;
++        }
++        let page = self.inner.scan_page(prefix, after, limit).await;
++        self.state.lock().unwrap().log.push(Event::ScanPage {
++            prefix: prefix.to_vec(),
++        });
++        page
++    }
++
++    async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
++        let check = batch.puts.is_empty() && batch.deletes.is_empty();
++        {
++            let mut state = self.state.lock().unwrap();
++            if check && !batch.preconditions.is_empty() && state.fail_checks {
++                state.checks_failed += 1;
++                return Err(Box::new(CheckFailed));
++            }
++        }
++        self.inner.commit(batch).await
++    }
++}
++
++type Gw = Gateway<Hooked, FsChunkStore, MemCoordination>;
++
++/// One test's store, gateway and fixture handles. `bkt` exists and `bkt/a` is at [`N`].
++struct World {
++    meta: Arc<RedbMetadataStore>,
++    /// A second handle on the gateway's fragment directory, for fixture writes and checks.
++    chunks: Arc<FsChunkStore>,
++    hooked: Hooked,
++    gateway: Arc<Gw>,
++    ids: Arc<AtomicU64>,
++    /// The record bytes each fixture write left at [`N`], by the name it bound, in order.
++    written: Arc<Mutex<Vec<(&'static str, Bytes)>>>,
++    /// `bkt/a`'s dirent bytes as the fixture wrote them.
++    a_dirent: Bytes,
++    /// The bytes the fixture wrote at `bkt/a`.
++    a_data: &'static [u8],
++    _dir: tempfile::TempDir,
++}
++
++impl World {
++    /// `bkt` created through the gateway; `bkt/a` written flat at [`N`] with [`A`], ETag
++    /// [`ETAG_A`].
++    async fn flat() -> Self {
++        Self::flat_of(A).await
++    }
++
++    /// [`Self::flat`] with `bkt/a` holding `data`.
++    async fn flat_of(data: &'static [u8]) -> Self {
++        let mut world = Self::empty().await;
++        world.a_data = data;
++        let outcome = write::write_new_object(
++            &*world.meta,
++            &*world.chunks,
++            ROOT,
++            A_KEY,
++            N,
++            data,
++            CHUNK,
++            EcScheme::None,
++            || NOW,
++            TTL,
++            world.minter(),
++        )
++        .await
++        .expect("fixture: write bkt/a");
++        assert_eq!(
++            outcome,
++            CommitOutcome::Committed,
++            "fixture: bkt/a must commit"
++        );
++        stamp_etag(&world.meta, ETAG_A).await;
++        world.checked().await
++    }
++
++    /// `bkt` created through the gateway; `bkt/a` at [`N`] **segmented** into two segments
++    /// under group `NONCE_A`, written flat and then re-spelled by a raw batch (the
++    /// `segmented_object_read.rs:63-136` construction).
++    async fn segmented() -> Self {
++        let world = Self::empty().await;
++        let plan = world.planned(A).await;
++        let commit = write::commit_create(&*world.meta, None, ROOT, A_KEY, N, &plan, NOW)
++            .await
++            .expect("fixture: commit bkt/a flat");
++        assert_eq!(
++            commit,
++            CommitOutcome::Committed,
++            "fixture: bkt/a must commit"
++        );
++        write::release(&*world.meta, &plan)
++            .await
++            .expect("fixture: release bkt/a's leases");
++        let (root, rows) = segmented_generation(&plan, &group(NONCE_A), ETAG_A);
++        let mut batch = WriteBatch::new().put(inode_key(N), encode(&root));
++        for (key, value) in rows {
++            batch = batch.put(key, value);
++        }
++        commit_fixture(&world.meta, batch, "re-spell bkt/a as segmented").await;
++        world.checked().await
++    }
++
++    async fn empty() -> Self {
++        let dir = tempfile::tempdir().expect("fixture: temp dir");
++        let meta = Arc::new(RedbMetadataStore::in_memory().expect("fixture: in-memory redb"));
++        // Both handles are opened before anything is written: an open reaps write scratch.
++        let gateway_chunks = FsChunkStore::open(dir.path()).expect("fixture: fs chunk store");
++        let chunks = Arc::new(FsChunkStore::open(dir.path()).expect("fixture: fs chunk store"));
++        let hooked = Hooked {
++            inner: Arc::clone(&meta),
++            state: Arc::default(),
++        };
++        let gateway = Arc::new(
++            Gateway::new(hooked.clone(), gateway_chunks, MemCoordination::new())
++                .with_chunk_size(CHUNK),
++        );
++        assert_eq!(
++            gateway
++                .create_container(BUCKET)
++                .await
++                .expect("fixture: create bkt"),
++            ContainerCreateAnswer::Created,
++            "fixture: bkt must be created"
++        );
++        Self {
++            meta,
++            chunks,
++            hooked,
++            gateway,
++            ids: Arc::new(AtomicU64::new(0x1000)),
++            written: Arc::default(),
++            a_dirent: Bytes::new(),
++            a_data: A,
++            _dir: dir,
++        }
++    }
++
++    /// The fixture checked before any hook is armed: `bkt/a` binds [`N`], reads back the bytes
++    /// written, and its record carries [`ETAG_A`].
++    async fn checked(mut self) -> Self {
++        let dirent = self
++            .meta
++            .get(&dirent_key(ROOT, A_KEY))
++            .await
++            .expect("fixture: read bkt/a's dirent")
++            .expect("fixture: bkt/a is bound");
++        let bound: DirentRecord = decode(&dirent).expect("fixture: bkt/a's dirent decodes");
++        assert_eq!(bound.inode, N, "fixture: bkt/a binds N");
++        assert_eq!(
++            read::read_path(&*self.meta, &*self.chunks, ROOT, A_KEY)
++                .await
++                .expect("fixture: read bkt/a"),
++            Some(self.a_data.to_vec()),
++            "fixture: bkt/a reads back its own bytes"
++        );
++        let record: InodeRecord = decode(
++            &self
++                .meta
++                .get(&inode_key(N))
++                .await
++                .expect("fixture: read N")
++                .expect("fixture: N holds bkt/a"),
++        )
++        .expect("fixture: bkt/a's record decodes");
++        assert_eq!(
++            record.etag.as_deref(),
++            Some(ETAG_A),
++            "fixture: bkt/a carries its ETag"
++        );
++        self.a_dirent = dirent;
++        self
++    }
++
++    fn minter(&self) -> impl FnMut() -> u128 + Send + 'static {
++        let ids = Arc::clone(&self.ids);
++        move || u128::from(ids.fetch_add(1, Ordering::SeqCst))
++    }
++
++    /// `data` planned and its fragments written, its leases taken; nothing committed.
++    async fn planned(&self, data: &[u8]) -> write::WritePlan {
++        planned(&self.meta, &self.chunks, data, self.minter()).await
++    }
++
++    /// The step that frees [`N`] and re-issues it: unlink `unbind`, then write `bind` at
++    /// [`N`] with `data` through `write::write_new_object`, its record stamped with `etag`.
++    fn reissue(
++        &self,
++        unbind: &'static str,
++        bind: &'static str,
++        data: &'static [u8],
++        etag: &'static str,
++    ) -> Step {
++        let meta = Arc::clone(&self.meta);
++        seq([
++            Arc::new(move || {
++                let meta = Arc::clone(&meta);
++                Box::pin(async move {
++                    let unlinked = metadata::unlink(&*meta, None, ROOT, unbind, NOW)
++                        .await
++                        .expect("fixture: unlink");
++                    assert!(
++                        matches!(
++                            unlinked,
++                            Some(metadata::Unlinked {
++                                outcome: CommitOutcome::Committed,
++                                ..
++                            })
++                        ),
++                        "fixture: unlinking {unbind} must commit"
++                    );
++                }) as BoxFuture<'static, ()>
++            }),
++            self.bind_at_n(bind, data, etag),
++        ])
++    }
++
++    /// The step that writes `bind` at the free id [`N`] with `data` through
++    /// `write::write_new_object`, its record stamped with `etag`.
++    fn bind_at_n(&self, bind: &'static str, data: &'static [u8], etag: &'static str) -> Step {
++        let meta = Arc::clone(&self.meta);
++        let chunks = Arc::clone(&self.chunks);
++        let ids = Arc::clone(&self.ids);
++        let written = Arc::clone(&self.written);
++        Arc::new(move || {
++            let (meta, chunks, ids, written) = (
++                Arc::clone(&meta),
++                Arc::clone(&chunks),
++                Arc::clone(&ids),
++                Arc::clone(&written),
++            );
++            Box::pin(async move {
++                let outcome = write::write_new_object(
++                    &*meta,
++                    &*chunks,
++                    ROOT,
++                    bind,
++                    N,
++                    data,
++                    CHUNK,
++                    EcScheme::None,
++                    || NOW,
++                    TTL,
++                    move || u128::from(ids.fetch_add(1, Ordering::SeqCst)),
++                )
++                .await
++                .expect("fixture: write at the freed id");
++                assert_eq!(
++                    outcome,
++                    CommitOutcome::Committed,
++                    "fixture: writing {bind} at the freed id must commit"
++                );
++                stamp_etag(&meta, etag).await;
++                let record = meta
++                    .get(&inode_key(N))
++                    .await
++                    .expect("fixture: read N")
++                    .expect("fixture: N holds the new record");
++                written.lock().unwrap().push((bind, record));
++            })
++        })
++    }
++
++    /// The step that commits `batch` raw against the inner store.
++    fn raw(&self, batch: WriteBatch, what: &'static str) -> Step {
++        let meta = Arc::clone(&self.meta);
++        Arc::new(move || {
++            let (meta, batch) = (Arc::clone(&meta), batch.clone());
++            Box::pin(async move { commit_fixture(&meta, batch, what).await })
++        })
++    }
++
++    /// Arm the hook on the first read of [`N`]'s record after a read of `bkt/a`'s dirent.
++    fn arm_on_record(&self, every: bool, before: Step, after: Option<Step>) {
++        self.arm_on_records(every, [(before, after)]);
++    }
++
++    /// Arm the hook on the reads of [`N`]'s record after a read of `bkt/a`'s dirent: one
++    /// firing per read, in order (or the one firing on every read, `every`).
++    fn arm_on_records(&self, every: bool, fires: impl IntoIterator<Item = Firing>) {
++        self.hooked.arm(Hook {
++            arm: Arm::RecordAfterName {
++                name: dirent_key(ROOT, A_KEY),
++                record: inode_key(N),
++            },
++            every,
++            fires: fires.into_iter().collect(),
++        });
++    }
++
++    /// (A)/(B)/(C): free `bkt/a`'s id and write `bkt/x` there, before `bkt/a`'s record read
++    /// answers.
++    fn arm_reissue_to_x(&self) {
++        self.arm_on_record(false, self.reissue(A_KEY, X_KEY, X, ETAG_X), None);
++    }
++
++    /// (E)/(F): before the record read, re-issue [`N`] to `bkt/x`; after it, re-issue it back
++    /// to a new `bkt/a` ([`A2`]). The read answers `bkt/x`'s record, and the dirent of
++    /// `bkt/a` reads back byte-equal to the first.
++    fn arm_reissue_twice(&self, every: bool) {
++        self.arm_on_record(
++            every,
++            self.reissue(A_KEY, X_KEY, X, ETAG_X),
++            Some(self.reissue(X_KEY, A_KEY, A2, ETAG_A2)),
++        );
++    }
++
++    fn assert_fired(&self) {
++        assert!(
++            self.hooked.fired() >= 1,
++            "the hook was never reached: the leg did not run the interleaving it tests"
++        );
++    }
++
++    /// The record bytes every fixture write of `name` left at [`N`], in order.
++    fn written_all(&self, name: &str) -> Vec<Bytes> {
++        self.written
++            .lock()
++            .unwrap()
++            .iter()
++            .filter(|(bound, _)| *bound == name)
++            .map(|(_, record)| record.clone())
++            .collect()
++    }
++
++    /// The record bytes the last fixture write of `name` left at [`N`].
++    fn written(&self, name: &str) -> Bytes {
++        self.written
++            .lock()
++            .unwrap()
++            .iter()
++            .rev()
++            .find(|(bound, _)| *bound == name)
++            .map(|(_, record)| record.clone())
++            .expect("fixture: the hook wrote this name")
++    }
++
++    /// (E): after the hook, `bkt/a` binds [`N`] again with the very dirent bytes it had.
++    async fn assert_dirent_reads_back_byte_equal(&self) {
++        assert_eq!(
++            self.meta
++                .get(&dirent_key(ROOT, A_KEY))
++                .await
++                .expect("fixture: read bkt/a's dirent"),
++            Some(self.a_dirent.clone()),
++            "fixture: the twice re-issued bkt/a's dirent must read back byte-equal"
++        );
++    }
++}
++
++/// One step running `steps` in order.
++fn seq(steps: impl IntoIterator<Item = Step>) -> Step {
++    let steps: Vec<Step> = steps.into_iter().collect();
++    Arc::new(move || {
++        let steps = steps.clone();
++        Box::pin(async move {
++            for step in steps {
++                step().await;
++            }
++        })
++    })
++}
++
++fn group(nonce: &str) -> SegmentGroup {
++    SegmentGroup::new(nonce, 1).expect("fixture: segment group")
++}
++
++async fn planned(
++    meta: &RedbMetadataStore,
++    chunks: &FsChunkStore,
++    data: &[u8],
++    next_id: impl FnMut() -> u128,
++) -> write::WritePlan {
++    let plan =
++        write::plan_write(data, CHUNK, EcScheme::None, next_id).expect("fixture: plan a write");
++    write::intent(meta, &plan, NOW + TTL)
++        .await
++        .expect("fixture: intent");
++    write::write_fragments(chunks, &plan)
++        .await
++        .expect("fixture: write fragments");
++    plan
++}
++
++/// Stamp `etag` on the record at [`N`] with a raw compare-and-set: `write::write_new_object`
++/// takes no object metadata, and every generation here must carry an ETag of its own.
++async fn stamp_etag(meta: &RedbMetadataStore, etag: &str) {
++    let written = meta
++        .get(&inode_key(N))
++        .await
++        .expect("fixture: read N")
++        .expect("fixture: N holds the record just written");
++    let mut record: InodeRecord = decode(&written).expect("fixture: the record decodes");
++    record.etag = Some(etag.to_owned());
++    commit_fixture(
++        meta,
++        WriteBatch::new()
++            .require(inode_key(N), written)
++            .put(inode_key(N), encode(&record)),
++        "stamp the ETag",
++    )
++    .await;
++}
++
++async fn commit_fixture(meta: &RedbMetadataStore, batch: WriteBatch, what: &str) {
++    assert_eq!(
++        meta.commit(batch).await.expect("fixture: raw commit"),
++        CommitOutcome::Committed,
++        "fixture: raw commit ({what}) must answer Committed"
++    );
++}
++
++/// `plan`'s chunks spelled as a segmented generation under `group`: two segments, and the
++/// root naming them, framed with `etag`.
++fn segmented_generation(
++    plan: &write::WritePlan,
++    group: &SegmentGroup,
++    etag: &str,
++) -> (InodeRecord, Vec<(Vec<u8>, Bytes)>) {
++    let chunks = plan.chunk_refs();
++    assert!(chunks.len() >= 2, "fixture: a real split needs two chunks");
++    let mut refs = Vec::new();
++    let mut rows = Vec::new();
++    let mut offset = 0u64;
++    for (index, part) in chunks.chunks(chunks.len().div_ceil(2)).enumerate() {
++        let record = SegmentRecord::new(part.to_vec(), offset).expect("fixture: segment record");
++        refs.push(SegmentRef {
++            index: index as u32,
++            byte_offset: offset,
++            byte_len: record.byte_len(),
++        });
++        offset += record.byte_len();
++        let key = seg_key(group, index as u32).expect("fixture: addressable index");
++        rows.push((key, encode(&record)));
++    }
++    let table = SegmentedMap::new(group.clone(), refs).expect("fixture: segment table");
++    let root = InodeRecord {
++        size: table.span(),
++        chunk_map: ChunkMap::Segmented(table),
++        state: InodeState::Committed,
++        version: 1,
++        etag: Some(etag.to_owned()),
++        content_type: None,
++        modified: None,
++    };
++    (root, rows)
++}
++
++async fn drain(mut stream: ObjectStream) -> std::result::Result<Vec<u8>, String> {
++    let mut out = Vec::new();
++    while let Some(piece) = stream.next().await {
++        out.extend_from_slice(&piece.map_err(|err| err.to_string())?);
++    }
++    Ok(out)
++}
++
++/// The bytes of `bkt/x` as the inner store serves them, and its record exactly as written.
++async fn assert_x_untouched(world: &World) {
++    assert_eq!(
++        world
++            .meta
++            .get(&inode_key(N))
++            .await
++            .expect("read N's record"),
++        Some(world.written(X_KEY)),
++        "bkt/x's record must be exactly the one written at the re-issued id"
++    );
++    assert_eq!(
++        read::read_path(&*world.meta, &*world.chunks, ROOT, X_KEY)
++            .await
++            .expect("read bkt/x"),
++        Some(X.to_vec()),
++        "bkt/x must read back its own bytes"
++    );
++}
++
++// ---------------------------------------------------------------------------------------------
++// (A) the flat overwrite
++// ---------------------------------------------------------------------------------------------
++
++/// **(A)** The PUT of `bkt/a` resolves `a → N`; before its read of `N`'s record answers,
++/// `bkt/a` is deleted and `bkt/x` written at `N`. The PUT then holds `bkt/x`'s record as its
++/// prior. It must not commit over `bkt/x`: it fails, or it commits and `bkt/a` reads back the
++/// PUT's bytes.
++#[tokio::test]
++async fn a_put_never_commits_over_the_object_its_reissued_id_now_holds() {
++    let world = World::flat().await;
++    world.arm_reissue_to_x();
++
++    let put = world.gateway.put_object(A_KEY, C).await;
++
++    world.assert_fired();
++    assert_x_untouched(&world).await;
++    if put.is_ok() {
++        assert_eq!(
++            read::read_path(&*world.meta, &*world.chunks, ROOT, A_KEY)
++                .await
++                .expect("read bkt/a"),
++            Some(C.to_vec()),
++            "a PUT of bkt/a that committed must leave bkt/a reading back its bytes"
++        );
++    }
++}
++
++// ---------------------------------------------------------------------------------------------
++// (B) the whole-object GET
++// ---------------------------------------------------------------------------------------------
++
++fn assert_never_x(answer: &Result<Option<Vec<u8>>>) {
++    if let Ok(Some(bytes)) = answer {
++        assert_ne!(bytes.as_slice(), X, "bkt/x's bytes served under bkt/a");
++        assert_eq!(
++            bytes.as_slice(),
++            A,
++            "a whole answer for bkt/a must be an object bkt/a bound"
++        );
++    }
++}
++
++/// **(B)** `Gateway::get_object` (the whole-object read, `read::read_path`).
++#[tokio::test]
++async fn whole_object_get_never_serves_the_object_a_reissued_id_now_holds() {
++    let world = World::flat().await;
++    world.arm_reissue_to_x();
++
++    let answer = world.gateway.get_object(A_KEY).await;
++
++    world.assert_fired();
++    assert_never_x(&answer);
++}
++
++/// **(B)** `cli::cluster_store_get`, the CLI's `--endpoints` read over the same lookup.
++#[tokio::test]
++async fn cluster_store_get_never_serves_the_object_a_reissued_id_now_holds() {
++    let world = World::flat().await;
++    world.arm_reissue_to_x();
++
++    let answer = cluster_store_get(&world.hooked, &*world.chunks, A_KEY).await;
++
++    world.assert_fired();
++    assert_never_x(&answer);
++}
++
++// ---------------------------------------------------------------------------------------------
++// (C) the streamed GET, the ranged GET and HEAD
++// ---------------------------------------------------------------------------------------------
++
++/// **(C)** The streamed GET.
++#[tokio::test]
++async fn streamed_get_never_serves_the_object_a_reissued_id_now_holds() {
++    let world = World::flat().await;
++    world.arm_reissue_to_x();
++
++    let answer = Arc::clone(&world.gateway).get_object_streaming(A_KEY).await;
++
++    world.assert_fired();
++    if let Ok(Some(read)) = answer {
++        assert_ne!(read.size, X.len() as u64, "bkt/x's size framed for bkt/a");
++        assert_ne!(read.etag.as_deref(), Some(ETAG_X), "bkt/x's ETag for bkt/a");
++        assert_eq!(
++            (read.size, read.etag.as_deref()),
++            (A.len() as u64, Some(ETAG_A)),
++            "an answer must be bkt/a's own size and ETag together"
++        );
++        let bytes = drain(read.stream).await.expect("the body streams");
++        assert_eq!(bytes, A, "an answer must be bkt/a's own bytes");
++    }
++}
++
++/// **(C)** The ranged GET.
++#[tokio::test]
++async fn ranged_get_never_serves_the_object_a_reissued_id_now_holds() {
++    let world = World::flat().await;
++    world.arm_reissue_to_x();
++
++    let answer = Arc::clone(&world.gateway)
++        .get_object_range(A_KEY, ByteRange::FromTo(1, 6))
++        .await;
++
++    world.assert_fired();
++    if let Ok(Some(read)) = answer {
++        assert_ne!(
++            read.meta.size,
++            X.len() as u64,
++            "bkt/x's size framed for bkt/a"
++        );
++        assert_ne!(
++            read.meta.etag.as_deref(),
++            Some(ETAG_X),
++            "bkt/x's ETag for bkt/a"
++        );
++        assert_eq!(
++            (read.meta.size, read.meta.etag.as_deref()),
++            (A.len() as u64, Some(ETAG_A)),
++            "an answer must be bkt/a's own size and ETag together"
++        );
++        let RangeOutcome::Satisfiable { stream, .. } = read.outcome else {
++            panic!("bytes 1-6 of bkt/a are satisfiable");
++        };
++        let bytes = drain(stream).await.expect("the body streams");
++        assert_eq!(bytes, &A[1..7], "an answer must be bkt/a's own bytes");
++    }
++}
++
++/// **(C)** HEAD.
++#[tokio::test]
++async fn head_never_answers_for_the_object_a_reissued_id_now_holds() {
++    let world = World::flat().await;
++    world.arm_reissue_to_x();
++
++    let answer = world.gateway.head_object(A_KEY).await;
++
++    world.assert_fired();
++    if let Ok(Some(meta)) = answer {
++        assert_ne!(meta.size, X.len() as u64, "bkt/x's size answered for bkt/a");
++        assert_ne!(
++            meta.etag.as_deref(),
++            Some(ETAG_X),
++            "bkt/x's ETag answered for bkt/a"
++        );
++        assert_eq!(
++            (meta.size, meta.etag.as_deref()),
++            (A.len() as u64, Some(ETAG_A)),
++            "an answer must be bkt/a's own size and ETag together"
++        );
++    }
++}
++
++// ---------------------------------------------------------------------------------------------
++// (D) the segmented resolver restart, and (D′) its control
++// ---------------------------------------------------------------------------------------------
++
++/// A segmented `bkt/a` with the hook armed on its group's `seg:` range read — after the name
++/// was resolved and the root read. Before that read answers, one raw batch applies `change`.
++async fn segmented_with_restart(change: impl FnOnce(&World) -> Step) -> World {
++    let world = World::segmented().await;
++    let before = change(&world);
++    world.hooked.arm(Hook {
++        arm: Arm::SegRange {
++            prefix: seg_range_prefix(&group(NONCE_A)),
++        },
++        every: false,
++        fires: VecDeque::from([(before, None)]),
++    });
++    world
++}
++
++/// (D): one raw batch deletes `bkt/a`'s dirent, puts a segmented `bkt/x` root at [`N`] under
++/// `NONCE_X` with its `seg:` rows (fragments written first), and binds `bkt/x → N`.
++fn delete_a_and_reissue_to_segmented_x(world: &World) -> Step {
++    reissue_to_segmented_x(world, true)
++}
++
++/// (H): [`delete_a_and_reissue_to_segmented_x`], but `bkt/x`'s `seg:` rows are never written:
++/// its root names group `NONCE_X` and the group's range is empty, so any resolve of `bkt/x`
++/// fails with a typed error about `bkt/x`'s own group.
++fn delete_a_and_reissue_to_damaged_segmented_x(world: &World) -> Step {
++    reissue_to_segmented_x(world, false)
++}
++
++fn reissue_to_segmented_x(world: &World, with_rows: bool) -> Step {
++    let meta = Arc::clone(&world.meta);
++    let chunks = Arc::clone(&world.chunks);
++    let ids = Arc::clone(&world.ids);
++    Arc::new(move || {
++        let (meta, chunks, ids) = (Arc::clone(&meta), Arc::clone(&chunks), Arc::clone(&ids));
++        Box::pin(async move {
++            let plan = planned(&meta, &chunks, X, move || {
++                u128::from(ids.fetch_add(1, Ordering::SeqCst))
++            })
++            .await;
++            let (root, rows) = segmented_generation(&plan, &group(NONCE_X), ETAG_X);
++            let mut batch = WriteBatch::new()
++                .delete(dirent_key(ROOT, A_KEY))
++                .put(inode_key(N), encode(&root))
++                .put(dirent_key(ROOT, X_KEY), encode(&DirentRecord { inode: N }));
++            for (key, value) in rows.into_iter().filter(|_| with_rows) {
++                batch = batch.put(key, value);
++            }
++            commit_fixture(&meta, batch, "delete bkt/a, re-issue N to bkt/x").await;
++        })
++    })
++}
++
++/// (D′): one raw batch replaces `bkt/a`'s root at [`N`] with a new segmented generation of
++/// `bkt/a` itself ([`A2`], group `NONCE_A2`) and its `seg:` rows; the dirent is untouched.
++fn overwrite_a_with_a_new_generation(world: &World) -> Step {
++    let meta = Arc::clone(&world.meta);
++    let chunks = Arc::clone(&world.chunks);
++    let ids = Arc::clone(&world.ids);
++    Arc::new(move || {
++        let (meta, chunks, ids) = (Arc::clone(&meta), Arc::clone(&chunks), Arc::clone(&ids));
++        Box::pin(async move {
++            let plan = planned(&meta, &chunks, A2, move || {
++                u128::from(ids.fetch_add(1, Ordering::SeqCst))
++            })
++            .await;
++            let (mut root, rows) = segmented_generation(&plan, &group(NONCE_A2), ETAG_A2);
++            root.version = 2;
++            let mut batch = WriteBatch::new().put(inode_key(N), encode(&root));
++            for (key, value) in rows {
++                batch = batch.put(key, value);
++            }
++            commit_fixture(&meta, batch, "overwrite bkt/a with a new generation").await;
++        })
++    })
++}
++
++/// (D) evidence (1): after the read of `NONCE_A`'s range, the wrapper answered a read of
++/// [`N`]'s record with `bkt/x`'s root (`NONCE_X`) — the read that decides "superseded", where
++/// the base restarts.
++fn assert_superseded_decision_seen(world: &World) {
++    let log = world.hooked.log();
++    let range = seg_range_prefix(&group(NONCE_A));
++    let after_range = log
++        .iter()
++        .position(|event| matches!(event, Event::ScanPage { prefix } if *prefix == range))
++        .expect("bkt/a's seg: range was read");
++    let x_group = group(NONCE_X);
++    let saw_x_root = log[after_range..].iter().any(|event| match event {
++        Event::Get {
++            key,
++            answer: Some(value),
++        } if *key == inode_key(N) => decode::<InodeRecord>(value)
++            .ok()
++            .and_then(|root| root.chunk_map.segmented().map(|map| map.group().clone()))
++            .is_some_and(|seen| seen == x_group),
++        _ => false,
++    });
++    assert!(
++        saw_x_root,
++        "the resolver never read bkt/x's root after bkt/a's range: the superseded decision \
++         was not reached, so this leg did not exercise the restart"
++    );
++}
++
++/// (D′) evidence: a read of `NONCE_A2`'s range, which happens only inside the restart.
++fn assert_restart_read_new_generation(world: &World) {
++    let range = seg_range_prefix(&group(NONCE_A2));
++    assert!(
++        world
++            .hooked
++            .log()
++            .iter()
++            .any(|event| matches!(event, Event::ScanPage { prefix } if *prefix == range)),
++        "the restart never read the new generation's seg: range"
++    );
++}
++
++/// The only answer (D) accepts: not found. A served answer, or any error, fails it.
++fn assert_not_found<T>(answer: Result<Option<T>>, verb: &str) {
++    match answer {
++        Ok(None) => {}
++        Ok(Some(_)) => panic!("{verb} of bkt/a answered an object after bkt/a was deleted"),
++        Err(err) => panic!("{verb} of bkt/a must answer not-found, not an error: {err}"),
++    }
++}
++
++/// **(D)** The streamed GET of a segmented `bkt/a` whose generation is retired mid-resolve
++/// because `bkt/a` was deleted and its id re-issued to a segmented `bkt/x`.
++#[tokio::test]
++async fn segmented_restart_streamed_get_never_serves_the_object_the_id_now_holds() {
++    let world = segmented_with_restart(delete_a_and_reissue_to_segmented_x).await;
++
++    let answer = Arc::clone(&world.gateway).get_object_streaming(A_KEY).await;
++
++    world.assert_fired();
++    assert_superseded_decision_seen(&world);
++    let answer = match answer {
++        Ok(Some(read)) => {
++            assert_ne!(read.etag.as_deref(), Some(ETAG_X), "bkt/x's ETag for bkt/a");
++            assert_ne!(read.size, X.len() as u64, "bkt/x's size for bkt/a");
++            let bytes = drain(read.stream).await;
++            assert_ne!(bytes.as_deref().ok(), Some(X), "bkt/x's bytes under bkt/a");
++            Ok(Some(()))
++        }
++        Ok(None) => Ok(None),
++        Err(err) => Err(err),
++    };
++    assert_not_found(answer, "the streamed GET");
++}
++
++/// **(D)** The ranged GET, same interleaving.
++#[tokio::test]
++async fn segmented_restart_ranged_get_never_serves_the_object_the_id_now_holds() {
++    let world = segmented_with_restart(delete_a_and_reissue_to_segmented_x).await;
++
++    let answer = Arc::clone(&world.gateway)
++        .get_object_range(A_KEY, ByteRange::FromTo(2, 9))
++        .await;
++
++    world.assert_fired();
++    assert_superseded_decision_seen(&world);
++    let answer = match answer {
++        Ok(Some(read)) => {
++            assert_ne!(
++                read.meta.etag.as_deref(),
++                Some(ETAG_X),
++                "bkt/x's ETag for bkt/a"
++            );
++            assert_ne!(read.meta.size, X.len() as u64, "bkt/x's size for bkt/a");
++            if let RangeOutcome::Satisfiable { stream, .. } = read.outcome {
++                let bytes = drain(stream).await;
++                assert_ne!(
++                    bytes.as_deref().ok(),
++                    Some(&X[2..10]),
++                    "bkt/x's bytes under bkt/a"
++                );
++            }
++            Ok(Some(()))
++        }
++        Ok(None) => Ok(None),
++        Err(err) => Err(err),
++    };
++    assert_not_found(answer, "the ranged GET");
++}
++
++/// **(D′)** Control: the same restart for a name that still binds its id — an overwrite met
++/// mid-resolve is served (decision 7(h)), from the new generation, with its framing.
++#[tokio::test]
++async fn segmented_restart_for_a_name_still_bound_serves_the_new_generation_streamed() {
++    let world = segmented_with_restart(overwrite_a_with_a_new_generation).await;
++
++    let read = Arc::clone(&world.gateway)
++        .get_object_streaming(A_KEY)
++        .await
++        .expect("the streamed GET of an overwritten bkt/a succeeds")
++        .expect("bkt/a still exists");
++
++    world.assert_fired();
++    assert_eq!(read.size, A2.len() as u64);
++    assert_eq!(read.etag.as_deref(), Some(ETAG_A2));
++    assert_eq!(drain(read.stream).await.expect("the body streams"), A2);
++    assert_restart_read_new_generation(&world);
++}
++
++/// **(D′)** Control, ranged.
++#[tokio::test]
++async fn segmented_restart_for_a_name_still_bound_serves_the_new_generation_ranged() {
++    let world = segmented_with_restart(overwrite_a_with_a_new_generation).await;
++
++    let read = Arc::clone(&world.gateway)
++        .get_object_range(A_KEY, ByteRange::FromTo(2, 9))
++        .await
++        .expect("the ranged GET of an overwritten bkt/a succeeds")
++        .expect("bkt/a still exists");
++
++    world.assert_fired();
++    assert_eq!(read.meta.size, A2.len() as u64);
++    assert_eq!(read.meta.etag.as_deref(), Some(ETAG_A2));
++    let RangeOutcome::Satisfiable {
++        offset,
++        len,
++        stream,
++    } = read.outcome
++    else {
++        panic!("bytes 2-9 of the new generation are satisfiable");
++    };
++    assert_eq!((offset, len), (2, 8));
++    assert_eq!(drain(stream).await.expect("the body streams"), &A2[2..10]);
++    assert_restart_read_new_generation(&world);
++}
++
++// ---------------------------------------------------------------------------------------------
++// (E) the id re-issued twice inside one lookup
++// ---------------------------------------------------------------------------------------------
++
++/// What (E) accepts of an answer's framing: never `bkt/x`'s; a served answer is the new
++/// `bkt/a`'s size and ETag together.
++fn assert_new_a_framing(world: &World, size: u64, etag: Option<&str>) {
++    assert_ne!(size, X.len() as u64, "bkt/x's size answered for bkt/a");
++    assert_ne!(etag, Some(ETAG_X), "bkt/x's ETag answered for bkt/a");
++    let new_a: InodeRecord = decode(&world.written(A_KEY)).expect("the new bkt/a's record decodes");
++    assert_eq!(
++        new_a.etag.as_deref(),
++        Some(ETAG_A2),
++        "fixture: the new bkt/a carries its own ETag"
++    );
++    assert_eq!(
++        (size, etag),
++        (new_a.size, new_a.etag.as_deref()),
++        "an answer for bkt/a must be the new bkt/a's size and ETag together"
++    );
++}
++
++/// **(E)** HEAD: the record read answers `bkt/x`'s record, and by the time any re-read of
++/// the dirent runs, `bkt/a` binds `N` again with byte-equal dirent bytes.
++#[tokio::test]
++async fn head_with_the_id_reissued_twice_never_answers_for_the_other_object() {
++    let world = World::flat().await;
++    world.arm_reissue_twice(false);
++
++    let answer = world.gateway.head_object(A_KEY).await;
++
++    world.assert_fired();
++    world.assert_dirent_reads_back_byte_equal().await;
++    if let Ok(Some(meta)) = answer {
++        assert_new_a_framing(&world, meta.size, meta.etag.as_deref());
++    }
++}
++
++/// **(E)** The streamed GET.
++#[tokio::test]
++async fn streamed_get_with_the_id_reissued_twice_never_serves_the_other_object() {
++    let world = World::flat().await;
++    world.arm_reissue_twice(false);
++
++    let answer = Arc::clone(&world.gateway).get_object_streaming(A_KEY).await;
++
++    world.assert_fired();
++    world.assert_dirent_reads_back_byte_equal().await;
++    if let Ok(Some(read)) = answer {
++        assert_new_a_framing(&world, read.size, read.etag.as_deref());
++        assert_eq!(drain(read.stream).await.expect("the body streams"), A2);
++    }
++}
++
++/// **(E)** The whole-object GET.
++#[tokio::test]
++async fn whole_object_get_with_the_id_reissued_twice_never_serves_the_other_object() {
++    let world = World::flat().await;
++    world.arm_reissue_twice(false);
++
++    let answer = world.gateway.get_object(A_KEY).await;
++
++    world.assert_fired();
++    world.assert_dirent_reads_back_byte_equal().await;
++    if let Ok(Some(bytes)) = answer {
++        assert_ne!(bytes.as_slice(), X, "bkt/x's bytes served under bkt/a");
++        assert_eq!(
++            bytes.as_slice(),
++            A2,
++            "an answer must be the new bkt/a's bytes"
++        );
++    }
++}
++
++// ---------------------------------------------------------------------------------------------
++// (F) a binding that never settles
++// ---------------------------------------------------------------------------------------------
++
++/// **(F)** HEAD while every record read re-issues `N`: it ends in bounded time with
++/// not-found or an error, never with `bkt/x`'s answer.
++#[tokio::test]
++async fn head_over_a_binding_that_never_settles_ends_without_the_other_objects_answer() {
++    let world = World::flat().await;
++    world.arm_reissue_twice(true);
++
++    let answer = tokio::time::timeout(BOUNDED, world.gateway.head_object(A_KEY))
++        .await
++        .expect("the lookup must end in bounded time");
++
++    world.assert_fired();
++    if let Ok(Some(meta)) = answer {
++        panic!(
++            "HEAD of bkt/a answered size {} over a binding that never held still",
++            meta.size
++        );
++    }
++}
++
++/// **(F)** The streamed GET, same hook.
++#[tokio::test]
++async fn streamed_get_over_a_binding_that_never_settles_ends_without_the_other_objects_bytes() {
++    let world = World::flat().await;
++    world.arm_reissue_twice(true);
++
++    let answer = tokio::time::timeout(
++        BOUNDED,
++        Arc::clone(&world.gateway).get_object_streaming(A_KEY),
++    )
++    .await
++    .expect("the lookup must end in bounded time");
++
++    world.assert_fired();
++    if let Ok(Some(read)) = answer {
++        panic!(
++            "the streamed GET of bkt/a answered size {} over a binding that never held still",
++            read.size
++        );
++    }
++}
++
++// ---------------------------------------------------------------------------------------------
++// (G) an empty object's record written back byte for byte, and (G′) its control
++// ---------------------------------------------------------------------------------------------
++
++/// An empty `bkt/x`: no chunk, so its record names nothing a later write could not repeat.
++const EMPTY: &[u8] = b"";
++
++/// (G): on the first read of [`N`]'s record, re-issue it to an **empty** `bkt/x` before the
++/// read answers and back to a new `bkt/a` ([`A2`]) after it; on the second, re-issue it to an
++/// empty `bkt/x` once more. The two `bkt/x` records are byte-identical (same size, no chunk,
++/// version 1, ETag [`ETAG_X`]), so a confirmation by separate reads sees the root it first read
++/// come back although the name bound [`A2`] in between.
++fn arm_empty_x_written_back(world: &World) {
++    world.arm_on_records(
++        false,
++        [
++            (
++                world.reissue(A_KEY, X_KEY, EMPTY, ETAG_X),
++                Some(world.reissue(X_KEY, A_KEY, A2, ETAG_A2)),
++            ),
++            (world.reissue(A_KEY, X_KEY, EMPTY, ETAG_X), None),
++        ],
++    );
++}
++
++/// (G) fixture premise, checked after the behaviour: every empty `bkt/x` the hook wrote left the
++/// very same record bytes at [`N`].
++fn assert_empty_x_records_repeat(world: &World) {
++    let records = world.written_all(X_KEY);
++    let first = records.first().expect("fixture: the hook wrote bkt/x");
++    assert!(
++        records.iter().all(|record| record == first),
++        "fixture: every empty bkt/x record must be byte-identical"
++    );
++}
++
++/// **(G)** HEAD: never answers with the empty `bkt/x`'s size or ETag for `bkt/a`.
++#[tokio::test]
++async fn head_never_answers_for_an_empty_object_whose_record_came_back() {
++    let world = World::flat().await;
++    arm_empty_x_written_back(&world);
++
++    let answer = world.gateway.head_object(A_KEY).await;
++
++    world.assert_fired();
++    if let Ok(Some(meta)) = answer {
++        assert_new_a_framing(&world, meta.size, meta.etag.as_deref());
++    }
++    assert_empty_x_records_repeat(&world);
++}
++
++/// **(G)** The streamed GET.
++#[tokio::test]
++async fn streamed_get_never_serves_an_empty_object_whose_record_came_back() {
++    let world = World::flat().await;
++    arm_empty_x_written_back(&world);
++
++    let answer = Arc::clone(&world.gateway).get_object_streaming(A_KEY).await;
++
++    world.assert_fired();
++    if let Ok(Some(read)) = answer {
++        assert_new_a_framing(&world, read.size, read.etag.as_deref());
++        assert_eq!(drain(read.stream).await.expect("the body streams"), A2);
++    }
++    assert_empty_x_records_repeat(&world);
++}
++
++/// **(G)** The whole-object GET: an empty body is `bkt/x`'s, never `bkt/a`'s.
++#[tokio::test]
++async fn whole_object_get_never_serves_an_empty_object_whose_record_came_back() {
++    let world = World::flat().await;
++    arm_empty_x_written_back(&world);
++
++    let answer = world.gateway.get_object(A_KEY).await;
++
++    world.assert_fired();
++    if let Ok(Some(bytes)) = answer {
++        assert_eq!(
++            bytes.as_slice(),
++            A2,
++            "an answer for bkt/a must be the new bkt/a's bytes, never the empty bkt/x"
++        );
++    }
++    assert_empty_x_records_repeat(&world);
++}
++
++/// (G′): a hook that changes nothing, so the control still shows its read went through the
++/// wrapper.
++fn noop() -> Step {
++    Arc::new(|| Box::pin(async {}))
++}
++
++/// **(G′)** Control: an empty `bkt/a` that nothing touches is served, size 0 and its own ETag —
++/// so a fix that refuses every empty object fails here.
++#[tokio::test]
++async fn an_empty_object_its_name_still_binds_is_served() {
++    let world = World::flat_of(EMPTY).await;
++
++    world.arm_on_record(false, noop(), None);
++    let head = world
++        .gateway
++        .head_object(A_KEY)
++        .await
++        .expect("HEAD of the empty bkt/a succeeds")
++        .expect("the empty bkt/a exists");
++    world.assert_fired();
++    assert_eq!((head.size, head.etag.as_deref()), (0, Some(ETAG_A)));
++
++    world.arm_on_record(false, noop(), None);
++    let read = Arc::clone(&world.gateway)
++        .get_object_streaming(A_KEY)
++        .await
++        .expect("the streamed GET of the empty bkt/a succeeds")
++        .expect("the empty bkt/a exists");
++    world.assert_fired();
++    assert_eq!((read.size, read.etag.as_deref()), (0, Some(ETAG_A)));
++    assert_eq!(drain(read.stream).await.expect("the body streams"), EMPTY);
++
++    world.arm_on_record(false, noop(), None);
++    let whole = world
++        .gateway
++        .get_object(A_KEY)
++        .await
++        .expect("the GET of the empty bkt/a succeeds");
++    world.assert_fired();
++    assert_eq!(whole.as_deref(), Some(EMPTY));
++}
++
++// ---------------------------------------------------------------------------------------------
++// (H) an error about the object a re-issued id now holds
++// ---------------------------------------------------------------------------------------------
++
++/// **(H)** The streamed GET: before `bkt/a`'s record read answers, `bkt/a` is deleted and its id
++/// re-issued to a segmented `bkt/x` whose `seg:` range is empty. Resolving `bkt/x` fails with a
++/// typed error naming `bkt/x`'s group; a GET of `bkt/a` must answer not-found, never that error.
++#[tokio::test]
++async fn streamed_get_never_reports_an_error_about_the_object_a_reissued_id_now_holds() {
++    let world = World::flat().await;
++    world.arm_on_record(
++        false,
++        delete_a_and_reissue_to_damaged_segmented_x(&world),
++        None,
++    );
++
++    let answer = Arc::clone(&world.gateway).get_object_streaming(A_KEY).await;
++
++    world.assert_fired();
++    assert_not_found(answer.map(|read| read.map(|_| ())), "the streamed GET");
++}
++
++/// **(H)** The whole-object GET, same interleaving.
++#[tokio::test]
++async fn whole_object_get_never_reports_an_error_about_the_object_a_reissued_id_now_holds() {
++    let world = World::flat().await;
++    world.arm_on_record(
++        false,
++        delete_a_and_reissue_to_damaged_segmented_x(&world),
++        None,
++    );
++
++    let answer = world.gateway.get_object(A_KEY).await;
++
++    world.assert_fired();
++    assert_not_found(answer, "the whole-object GET");
++}
++
++/// **(H)** The PUT: before its read of `bkt/a`'s record answers, `bkt/a` is deleted and its id
++/// re-issued to a segmented `bkt/x` with no routing marker, which an overwrite refuses to
++/// retire with a typed, terminal error. That refusal is about `bkt/x`: the PUT of `bkt/a` must
++/// lose as the retryable `Conflict` its dirent pin makes it, and leave `bkt/x` untouched.
++#[tokio::test]
++async fn a_put_never_reports_a_refusal_about_the_object_its_reissued_id_now_holds() {
++    let world = World::flat().await;
++    world.arm_on_record(false, delete_a_and_reissue_to_segmented_x(&world), None);
++
++    let put = world.gateway.put_object(A_KEY, C).await;
++
++    world.assert_fired();
++    match put {
++        Ok(()) => panic!("the PUT of bkt/a committed over the id bkt/x now holds"),
++        Err(err) => assert_eq!(
++            err.downcast_ref::<GatewayError>(),
++            Some(&GatewayError::Conflict),
++            "the PUT of bkt/a must lose as a Conflict, not with an error about bkt/x: {err}"
++        ),
++    }
++    let root: InodeRecord = decode(
++        &world
++            .meta
++            .get(&inode_key(N))
++            .await
++            .expect("read N's record")
++            .expect("N still holds bkt/x"),
++    )
++    .expect("bkt/x's root decodes");
++    assert_eq!(
++        root.chunk_map.segmented().map(|map| map.group().clone()),
++        Some(group(NONCE_X)),
++        "bkt/x's root must be the one written at the re-issued id"
++    );
++}
++
++/// (H′): unlink `bkt/a` and issue its id to nothing: [`N`] holds no record by the time the read
++/// answers.
++fn unlink_a(world: &World) -> Step {
++    let meta = Arc::clone(&world.meta);
++    Arc::new(move || {
++        let meta = Arc::clone(&meta);
++        Box::pin(async move {
++            let unlinked = metadata::unlink(&*meta, None, ROOT, A_KEY, NOW)
++                .await
++                .expect("fixture: unlink bkt/a");
++            assert!(
++                matches!(
++                    unlinked,
++                    Some(metadata::Unlinked {
++                        outcome: CommitOutcome::Committed,
++                        ..
++                    })
++                ),
++                "fixture: unlinking bkt/a must commit"
++            );
++        })
++    })
++}
++
++/// **(H′)** The PUT: before its read of `bkt/a`'s record answers, `bkt/a` is deleted, so the id
++/// it read holds no record. That is not a dangling entry under `bkt/a` (the entry is gone too):
++/// the PUT loses as the `Conflict` its dirent pin makes it, and its retry reads the name again.
++#[tokio::test]
++async fn a_put_whose_name_is_deleted_under_it_loses_as_a_conflict_not_a_dangling_entry() {
++    let world = World::flat().await;
++    world.arm_on_record(false, unlink_a(&world), None);
++
++    let put = world.gateway.put_object(A_KEY, C).await;
++
++    world.assert_fired();
++    match put {
++        Ok(()) => panic!("the PUT of bkt/a committed over an id that holds no record"),
++        Err(err) => assert_eq!(
++            err.downcast_ref::<GatewayError>(),
++            Some(&GatewayError::Conflict),
++            "the PUT of bkt/a must lose as a Conflict: {err}"
++        ),
++    }
++}
++
++/// (H′) recreated: `change` builds the hook's two steps. Before the PUT's read of [`N`]
++/// answers, the first leaves something at [`N`] that `bkt/a` does not bind; after the read,
++/// the second binds `bkt/a` to [`N`] again with a new record ([`A2`]). `bkt/a`'s dirent then
++/// reads back byte-equal to the one the PUT read, so a check of the dirent alone takes what the
++/// PUT found to be `bkt/a`'s.
++async fn put_over_a_finding_the_name_never_bound(
++    change: impl FnOnce(&World) -> (Step, Step),
++    found: &str,
++) {
++    let world = World::flat().await;
++    let (before, after) = change(&world);
++    world.arm_on_record(false, before, Some(after));
++
++    let put = world.gateway.put_object(A_KEY, C).await;
++
++    world.assert_fired();
++    world.assert_dirent_reads_back_byte_equal().await;
++    match put {
++        Ok(()) => panic!("the PUT of bkt/a committed although it read {found} at its id"),
++        Err(err) => assert_eq!(
++            err.downcast_ref::<GatewayError>(),
++            Some(&GatewayError::Conflict),
++            "{found} was read while bkt/a was unbound: the PUT must lose as a Conflict, not \
++             report it under bkt/a: {err}"
++        ),
++    }
++    assert_eq!(
++        world.meta.get(&inode_key(N)).await.expect("read N"),
++        Some(world.written(A_KEY)),
++        "the lost PUT must leave the new bkt/a's record as written"
++    );
++}
++
++/// **(H′)** recreated over **no record**: `bkt/a` is deleted before the PUT's record read, so the
++/// read finds nothing, and `bkt/a` is written at [`N`] again before the read answers. At no
++/// instant did `bkt/a` bind an id holding no record: the PUT loses as a `Conflict`, never as a
++/// dangling entry.
++#[tokio::test]
++async fn a_put_never_reports_a_missing_record_its_name_did_not_bind_when_the_name_comes_back() {
++    put_over_a_finding_the_name_never_bound(
++        |world| (unlink_a(world), world.bind_at_n(A_KEY, A2, ETAG_A2)),
++        "no record",
++    )
++    .await;
++}
++
++/// Bytes no build decodes as an inode record.
++const UNDECODABLE: &[u8] = b"not an inode record";
++
++/// **(H′)** recreated over a record that **will not decode**: before the PUT's record read, one
++/// raw batch deletes `bkt/a` and binds `bkt/x` to [`N`] holding bytes that will not decode; after
++/// it, `bkt/x` is removed and `bkt/a` written at [`N`] again. The decode error was about
++/// `bkt/x`'s record: the PUT loses as a `Conflict`, never with that error.
++#[tokio::test]
++async fn a_put_never_reports_an_undecodable_record_its_name_did_not_bind_when_the_name_comes_back()
++{
++    put_over_a_finding_the_name_never_bound(
++        |world| {
++            let swap = world.raw(
++                WriteBatch::new()
++                    .delete(dirent_key(ROOT, A_KEY))
++                    .put(inode_key(N), Bytes::from_static(UNDECODABLE))
++                    .put(dirent_key(ROOT, X_KEY), encode(&DirentRecord { inode: N })),
++                "delete bkt/a, bind bkt/x to an undecodable record at N",
++            );
++            let back = seq([
++                world.raw(
++                    WriteBatch::new()
++                        .delete(dirent_key(ROOT, X_KEY))
++                        .delete(inode_key(N)),
++                    "remove bkt/x",
++                ),
++                world.bind_at_n(A_KEY, A2, ETAG_A2),
++            ]);
++            (swap, back)
++        },
++        "an undecodable record",
++    )
++    .await;
++}
++
++/// **(H′)** Control: a finding `bkt/a` really binds is reported under `bkt/a`. With `bkt/a`'s
++/// record removed, the PUT answers a dangling entry; with undecodable bytes in its place, it
++/// answers an error that is not a `Conflict`. A fix that turns every finding into a `Conflict`
++/// fails here.
++#[tokio::test]
++async fn a_put_reports_a_missing_or_undecodable_record_its_name_binds() {
++    let world = World::flat().await;
++    commit_fixture(
++        &world.meta,
++        WriteBatch::new().delete(inode_key(N)),
++        "remove bkt/a's record",
++    )
++    .await;
++    world.arm_on_record(false, noop(), None);
++    let missing = world.gateway.put_object(A_KEY, C).await;
++    world.assert_fired();
++    match missing {
++        Ok(()) => panic!("the PUT of bkt/a committed over an id holding no record"),
++        Err(err) => assert_eq!(
++            err.downcast_ref::<GatewayError>(),
++            Some(&GatewayError::DanglingDirent),
++            "bkt/a binds an id holding no record: {err}"
++        ),
++    }
++
++    commit_fixture(
++        &world.meta,
++        WriteBatch::new().put(inode_key(N), Bytes::from_static(UNDECODABLE)),
++        "put undecodable bytes at bkt/a's id",
++    )
++    .await;
++    world.arm_on_record(false, noop(), None);
++    let undecodable = world.gateway.put_object(A_KEY, C).await;
++    world.assert_fired();
++    match undecodable {
++        Ok(()) => panic!("the PUT of bkt/a committed over a record that will not decode"),
++        Err(err) => assert!(
++            err.downcast_ref::<GatewayError>().is_none(),
++            "bkt/a binds a record that will not decode: the PUT must report it, not {err}"
++        ),
++    }
++}
++
++// ---------------------------------------------------------------------------------------------
++// (H) control: an error about the object the name binds
++// ---------------------------------------------------------------------------------------------
++
++/// **(H)** Control: a segmented `bkt/a` whose own `seg:` rows are gone is unreadable, and its
++/// GET says so. Nothing re-issues its id, so the error is `bkt/a`'s: a fix that answers every
++/// resolve error as not-found fails here.
++#[tokio::test]
++async fn a_get_reports_an_error_about_the_object_its_name_binds() {
++    let world = World::segmented().await;
++    let mut batch = WriteBatch::new();
++    for (key, _) in world
++        .meta
++        .scan(&seg_range_prefix(&group(NONCE_A)))
++        .await
++        .expect("fixture: scan bkt/a's seg: rows")
++    {
++        batch = batch.delete(key);
++    }
++    commit_fixture(&world.meta, batch, "remove bkt/a's seg: rows").await;
++    world.arm_on_record(false, noop(), None);
++
++    let answer = Arc::clone(&world.gateway).get_object_streaming(A_KEY).await;
++
++    world.assert_fired();
++    match answer {
++        Err(err) => assert!(
++            err.to_string().contains(NONCE_A),
++            "the error must be about bkt/a's own group: {err}"
++        ),
++        Ok(None) => panic!("bkt/a is bound and damaged: the GET must report it, not not-found"),
++        Ok(Some(_)) => panic!("bkt/a's seg: rows are gone: the GET cannot serve it"),
++    }
++}
++
++// ---------------------------------------------------------------------------------------------
++// (I) a binding check that fails
++// ---------------------------------------------------------------------------------------------
++
++/// (I): the answer must be the failed check itself ([`CheckFailed`]), never the finding the
++/// check was asked to confirm nor anything naming `bkt/x`, and the check must have been reached.
++fn assert_check_failure_reported<T>(world: &World, answer: Result<T>, verb: &str) {
++    let Err(err) = answer else {
++        panic!("{verb} of bkt/a answered although its binding check failed");
++    };
++    assert!(
++        !err.to_string().contains(NONCE_X),
++        "{verb} of bkt/a reported an error about bkt/x: {err}"
++    );
++    assert!(
++        err.downcast_ref::<CheckFailed>().is_some(),
++        "{verb} of bkt/a must report the check that failed, not what it could not confirm: {err}"
++    );
++    assert!(
++        world.hooked.checks_failed() >= 1,
++        "{verb} never ran a binding check: this leg did not reach the path it tests"
++    );
++}
++
++/// **(I)** The streamed GET: as in (H), the id now holds a damaged segmented `bkt/x`, whose
++/// resolve fails with an error naming `bkt/x`'s group, and the check that would show whether
++/// `bkt/a` binds it fails. That error is not known to be `bkt/a`'s: the GET reports the failed
++/// check, never the error about `bkt/x`.
++#[tokio::test]
++async fn streamed_get_whose_binding_check_fails_never_reports_the_other_objects_error() {
++    let world = World::flat().await;
++    world.arm_on_record(
++        false,
++        delete_a_and_reissue_to_damaged_segmented_x(&world),
++        None,
++    );
++    world.hooked.fail_checks();
++
++    let answer = Arc::clone(&world.gateway).get_object_streaming(A_KEY).await;
++
++    world.assert_fired();
++    assert_check_failure_reported(&world, answer, "the streamed GET");
++}
++
++/// **(I)** The PUT: as in (H), the id now holds a segmented `bkt/x` the overwrite refuses to
++/// retire, and the check that would show whether `bkt/a` binds it fails. The refusal is not
++/// known to be `bkt/a`'s: the PUT reports the failed check, and `bkt/x` is untouched.
++#[tokio::test]
++async fn a_put_whose_binding_check_fails_never_reports_a_refusal_about_the_other_object() {
++    let world = World::flat().await;
++    world.arm_on_record(false, delete_a_and_reissue_to_segmented_x(&world), None);
++    world.hooked.fail_checks();
++
++    let put = world.gateway.put_object(A_KEY, C).await;
++
++    world.assert_fired();
++    assert_check_failure_reported(&world, put, "the PUT");
++    let root: InodeRecord = decode(
++        &world
++            .meta
++            .get(&inode_key(N))
++            .await
++            .expect("read N's record")
++            .expect("N still holds bkt/x"),
++    )
++    .expect("bkt/x's root decodes");
++    assert_eq!(
++        root.chunk_map.segmented().map(|map| map.group().clone()),
++        Some(group(NONCE_X)),
++        "bkt/x's root must be the one written at the re-issued id"
++    );
++}
++
++/// **(I)** The PUT: as in (H′), `bkt/a` is deleted before the PUT's record read, so the read finds
++/// no record, and the check that would show whether `bkt/a` binds an id holding nothing fails.
++/// The PUT reports the failed check, never a dangling entry.
++#[tokio::test]
++async fn a_put_whose_binding_check_fails_never_reports_a_missing_record_as_a_dangling_entry() {
++    let world = World::flat().await;
++    world.arm_on_record(false, unlink_a(&world), None);
++    world.hooked.fail_checks();
++
++    let put = world.gateway.put_object(A_KEY, C).await;
++
++    world.assert_fired();
++    assert_check_failure_reported(&world, put, "the PUT");
++}
+diff --git a/docs/design/architecture/06-runtime-view.md b/docs/design/architecture/06-runtime-view.md
+index 1ad82bb..3483df7 100644
+--- a/docs/design/architecture/06-runtime-view.md
++++ b/docs/design/architecture/06-runtime-view.md
+@@ -28,7 +28,7 @@ The headline scenario; see `diagrams/write-path-sequence.mermaid`. Detailed step
+ See `diagrams/read-path-sequence.mermaid`.
+ 
+ 1. **Resolve the home zone (L2).** Resolve the path/key against the global namespace → file identity, **home zone**, and an ACL check (cached after first use). Consistency-sensitive reads route to the home zone (section 6.6); stale-tolerant reads may target a nearer replica.
+-2. **Fetch the chunk map (L4).** From the home zone's metadata store — or a version-fenced replica — get the chunk list, fragment locations, and EC scheme (cached after first read). In steady state both metadata hops are cached, so a hot read goes straight to the data path. One metadata value has a size ceiling, so a large object's map is **segmented**: the root carries the group identity and a segment table, and the chunks live in that group's own records. Resolving one is the root plus **one bounded range read** of that group's records — scoped to that group *and* that epoch, never a global scan — assembled in **parsed-index** order. The work that read may cost is the reader's number, not the record's: a table naming more segments than the reader's ceiling allows is refused **unread**, and each page asks for a fixed number of rows the reader chooses. (How many *bytes* a value costs to receive is the metadata store's bound, not the reader's — the store seam inherits each backend's native value limit.) Resolution is **single-sourced**: one resolver turns a committed root into that ordered list, so every consumer that can resolve — the whole-object, streaming and ranged read paths, and the maintenance passes that build the protected reference set (section 6.3) — learns which chunks an object owns the same way, and a consumer that has not yet adopted it refuses a segmented map outright rather than answering from the root alone. Three arms close the race with retirement, told apart by what a single re-read of the root sees: a generation **superseded** mid-resolve drops the stale resolution and **restarts against the live root** — never a torn or empty answer; a root found **gone** is a deletion, answered as "no such object" where it is seen rather than retried, since no later generation exists to restart onto; and an anomaly on a generation the root **still names** (an absent, undecodable, or mismatched segment — or a root record one of those re-reads cannot parse at all) **fails closed** with a typed error, scoped to that one object. Every fault a resolve raises about an object's own bytes is typed that way, so a maintenance consumer can tell "this object is unreadable" (contain it, keep walking) from "the store is failing" (end the pass). Restarts are budgeted, and running out is a typed error about that object — never "it owns no bytes".
++2. **Fetch the chunk map (L4).** From the home zone's metadata store — or a version-fenced replica — get the chunk list, fragment locations, and EC scheme (cached after first read). In steady state both metadata hops are cached, so a hot read goes straight to the data path. One metadata value has a size ceiling, so a large object's map is **segmented**: the root carries the group identity and a segment table, and the chunks live in that group's own records. Resolving one is the root plus **one bounded range read** of that group's records — scoped to that group *and* that epoch, never a global scan — assembled in **parsed-index** order. The work that read may cost is the reader's number, not the record's: a table naming more segments than the reader's ceiling allows is refused **unread**, and each page asks for a fixed number of rows the reader chooses. (How many *bytes* a value costs to receive is the metadata store's bound, not the reader's — the store seam inherits each backend's native value limit.) Resolution is **single-sourced**: one resolver turns a committed root into that ordered list, so every consumer that can resolve — the whole-object, streaming and ranged read paths, and the maintenance passes that build the protected reference set (section 6.3) — learns which chunks an object owns the same way, and a consumer that has not yet adopted it refuses a segmented map outright rather than answering from the root alone. Three arms close the race with retirement, told apart by what a single re-read of the root sees: a generation **superseded** mid-resolve drops the stale resolution and **restarts against the live root** — never a torn or empty answer; a root found **gone** is a deletion, answered as "no such object" where it is seen rather than retried, since no later generation exists to restart onto; and an anomaly on a generation the root **still names** (an absent, undecodable, or mismatched segment — or a root record one of those re-reads cannot parse at all) **fails closed** with a typed error, scoped to that one object. Every fault a resolve raises about an object's own bytes is typed that way, so a maintenance consumer can tell "this object is unreadable" (contain it, keep walking) from "the store is failing" (end the pass). Restarts are budgeted, and running out is a typed error about that object — never "it owns no bytes". A read that came by **name** (every GET and HEAD) holds the name as well, because an id is issued again once its object is gone: it restarts from the name, never from the root it last read, and it answers only once the name is confirmed to bind the root it read. A root that names chunks or a segment group is confirmed by reading the name's entry and the root a second time and finding both unchanged, since such a root's bytes never come back once replaced. An **empty** object's root can come back byte for byte, written at the same id by another empty object, so it is confirmed by one commit that carries those two preconditions and writes nothing. An error about the record read is reported only once that same commit shows the name still binds that record; otherwise the read starts again from the name, and a check that cannot be made reports its own failure, never the error it could not confirm. A name deleted under the read, its id handed to another object, so answers "no such object", never that object; a name overwritten under it serves the new generation; and a binding that keeps moving past the same budget (a first attempt and the restarts) is a typed error (#1246). A PUT that overwrites an object found by name requires the name's entry, as read, in its own commit, for the same reason, and once the name has moved it loses as a retryable conflict, never with a refusal about the other object; a missing or undecodable record at the id is reported only once one commit shows the name bound exactly that finding. Three name-addressed paths are not covered yet: the object listing reads each entry's record by id without that check (#1244), and DELETE and CompleteMultipartUpload, whose commits do require the name's entry, report a record at the name's id that is missing, will not decode or cannot be retired without checking that the name bound it.
+ 
+    A maintenance pass resolves **every** committed object this way to build the set of fragments it must protect, and one object it cannot read leaves that set **incomplete** — which every pass reading it must then say out loud, because reclamation-safety and certification-honesty are the same property read twice. No pass that can **reclaim** bytes acts on an incomplete reference set: it deletes nothing, fleet-wide, since an unreadable map hides *which* chunks its object owns and no fragment can be shown not to be one of them. A pass that only **verifies** does not certify one either — it verifies every other object, names the one it could not, and reports the store **not certified** rather than clean. The operator-run pass that reconciles the fragment tier after a **metadata restore** answers the same way: it still reports every object it could read — what it marked collectable, and which chunks are unreadable, misplaced or under-replicated — names the ones it could not, and refuses to call the run clean, because a report drawn over part of a store is not a clean bill for it, and one damaged record must not leave an operator with no report at all at the moment they most need one. Its marks and its report rest on **one** reading: a record either read of the committed namespace could not read withholds every mark in the fleet, and a fragment either read finds referenced is never marked — two readings that can disagree are two conclusions, and the operator is shown one of them. A **report-only** surface reading that set (a drain's reconciliation status) is held to the same rule and never answers "satisfied" over an incomplete one: telling an operator a server is safe to decommission is the reclamation decision in another form. That surface also **names the blocking record**, which is what distinguishes it from the ordinary "not yet" of a server still holding referenced fragments — one says an evacuation is running and will finish, the other that nothing will converge until a named record is repaired, and an operator who cannot tell them apart is left waiting on a stall with no way out. The containment is per object throughout — the damaged record is attributed and the walk continues, so one unreadable object costs the store one object's availability, not every healthy object's protection.
+ 3. **Read fragments directly from D servers.** Holding the EC logic, the client needs only *k* of *n* fragments and reconstructs from whichever *k* arrive first — turning erasure coding into a tail-latency *advantage*: a slow or dead disk does not slow the read.
+diff --git a/docs/design/architecture/14-threat-model.md b/docs/design/architecture/14-threat-model.md
+index aacfb74..4973d77 100644
+--- a/docs/design/architecture/14-threat-model.md
++++ b/docs/design/architecture/14-threat-model.md
+@@ -105,6 +105,7 @@ Each defended attack maps to the decision that owns it.
+ | Split-brain custodian / two active maintainers | leadership fencing token; single-active reconciliation; a stale term is fenced | ADR-0006, ADR-0007 |
+ | Read against a stale / just-revoked ACL | ACLs live in the globally linearizable namespace (L2) and are version-fenced at the gateway before the op | section 8.1, 8.5; ADR-0015 |
+ | Cross-tenant read / traversal | four boundaries — namespace partition + envelope crypto + quota + rate (defense-in-depth) | ADR-0022, ADR-0020, ADR-0021 |
++| A name's id issued again under a read or write of that name (a GET or HEAD answering another object's bytes, size or ETag; an overwrite landing on another object; an error about another object reported under the name) | every name-addressed read takes its generation from one lookup that restarts from the name and answers only once the name is confirmed to bind the root it read: by a second read of both for a root naming chunks or a segment group, by a commit carrying only those two preconditions for an empty object, whose bytes can repeat; an overwrite requires the name's entry, as read, in its own commit; a GET, HEAD or PUT reports an error or refusal about what the id held only once one commit shows the name bound it, otherwise the read restarts and the PUT loses as a conflict, and a check that cannot be made reports its own failure; not yet covered: the object listing (#1244), and the errors DELETE and CompleteMultipartUpload raise about the record at the name's id (their commits do require the name's entry) | section 6.2, step 2 (#1246) |
+ | Stolen disk / compromised D server reads data | ciphertext-only at rest; per-tenant envelope encryption; key never leaves the KMS | ADR-0021 |
+ | Tenant-key (KEK) compromise | per-tenant key separation bounds blast radius; rotation is re-wrap; crypto-erase; KMS custody behind `KeyService` | ADR-0021 |
+ | Internal service spoofing / MITM on the fabric | mTLS under the provider CA; certificate-as-identity; least authority per component; **no plaintext fallback** | ADR-0005, ADR-0025 |
+@@ -151,6 +152,7 @@ section 13; "DST" is Tier 0, the correctness authority.
+ | Clock skew / lease expiry | manual-clock skew injection (DST); `libfaketime` / NTP manipulation (Tier 1) | 0–1 | M3 |
+ | Split-brain custodian | fencing-token property test | 0 | M3 |
+ | Cross-tenant isolation | namespace + crypto + quota + rate isolation tests | 0–1 | M2 → M4 |
++| A name's id issued again under a read or write of that name | a store wrapper issues the id again between the lookup's reads (once; twice, so the name's entry reads back byte-equal; on every read; mid segment resolve; an empty object written back byte for byte; the name bound again before a PUT can check its finding; the binding check itself failing) and no GET, HEAD or PUT of the name answers, overwrites or reports on the other object (`name_binding_across_id_reuse`); seeded DST races named reads and overwrites against a churner issuing the id again, and the pre-#1246 by-id composition reaches the other object on the same seeds (`wyrd-dst` `concurrency`) | 0 | M4 |
+ | Internal service spoofing | mTLS-required dial test; plaintext refused | 1 | M2 |
+ | Consistency under partition | Jepsen against a local cluster (ADR-0015) | 1 | M2 → |
+ | Supply-chain | `cargo-deny` advisory + license wall in CI | 0 | M0 |
