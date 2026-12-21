@@ -152,15 +152,16 @@ status: active
 - **Unverifiable** — a gate result for a check that genuinely *cannot run* (exit 77, or a line
   the gate *starts* with `PDCA-UNVERIFIABLE:` while exiting 0 or 77 — a non-zero exit is a fail
   whatever it printed, and a marker quoted mid-line is text the gate relayed, not a declaration).
-  Not a pass, not a fail: routed to §6 NEEDS-HUMAN so C6 makes the human clear it
-  (docs 04 §Gate result vocabulary, 06 §C5a).
+  Not a pass, not a fail: routed to §6 NEEDS-HUMAN so C6 makes the human clear it, and a
+  **gating** one makes `overall` `unverifiable` unless a gating row failed, so `pdca gates`
+  exits 77 on it (docs 04 §Gate result vocabulary, 06 §C5a).
 - **Deferred** — a gate result for a check that *ran* and found its subject **absent by
   design**, its substantive verdict owed to a later gate (a line the gate *starts* with
   `PDCA-DEFERRED:` while exiting 0 — the Check-time T4 contribution row, whose artifacts
-  `publish` drafts afterwards). Not a pass, not a fail, and — the one difference from
-  *unverifiable* — **not** routed to §6: nothing is owed to the human, so no checkbox.
-  Permitted only for a row the publish re-gate actually re-runs, so a deferral is a
-  hand-off, never a waiver (docs 04 §Gate result vocabulary, 06 §C5b).
+  `publish` drafts afterwards). Not a pass, not a fail, and, unlike *unverifiable*, **not**
+  routed to §6 (nothing is owed to the human, so no checkbox) and never counted toward
+  `overall`, gating or not. Permitted only for a row the publish re-gate actually re-runs,
+  so a deferral is a hand-off, never a waiver (docs 04 §Gate result vocabulary, 06 §C5b).
 - **Advisory** — a non-blocking signal (the reviewer, and anything `gating = false`); it
   annotates, never gates.
 - **Judgment cell** — C5, T5, and Validation — the three cells no gate can decide; they
@@ -287,7 +288,8 @@ status: active
   so the next wave builds on them within one run (one per `(repo, base)` target); it carries the
   PRs' own commits, only grows within a run, and is never merged into the target — **nothing is
   merged into the target by the harness** ([09](09-parallel-lanes.md)).
-- **wave_mode (`stack` / `merge`)** — how a wave's work reaches the next base (`[driver].wave_mode`):
+- **wave_mode (`stack` / `merge` / `none`)** — how a wave's work reaches the next base
+  (`[driver].wave_mode`):
   **`stack`** (default, fork-safe) folds onto a push-only integration branch and cuts each
   dependent off it; every PR, own-repo or fork, targets the real base. A later wave's PR carries
   every earlier-wave branch on the line, not only its prerequisites', and shows their changes
@@ -295,12 +297,15 @@ status: active
   the base — see [09](09-parallel-lanes.md)). In stack mode the harness **never merges** (you merge
   the PR stack bottom-up with a merge commit, not squash or rebase). **`merge`** (own-repo /
   CD only, needs merge rights) instead **`gh pr merge`s each non-final wave** so the next wave
-  builds on the genuinely-merged base ([09](09-parallel-lanes.md)).
+  builds on the genuinely-merged base. **`none`** carries nothing: each bundle is built on and
+  opens its draft PR against its own target base, nothing is folded, readied or merged, and a
+  bundle the run would build may declare no dependency edge ([09](09-parallel-lanes.md)).
 - **Overlap audit** — a post-Do check flagging two same-wave bundles whose patches touch a
   shared file but declared no `Conflicts with` — a likely planner omission ([09](09-parallel-lanes.md)).
 - **regate_between_waves** — opt-in (`[driver].regate_between_waves`): re-run the repo-scoped
   gates over the folded integration tip before the next wave builds, so a combination red though
-  each fix was green *alone* STOPs the run ([09](09-parallel-lanes.md)).
+  each fix was green *alone* STOPs the run, as does a re-gate that reaches no verdict
+  ([09](09-parallel-lanes.md)).
 
 ## Discipline and guardrails
 

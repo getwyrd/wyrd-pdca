@@ -52,7 +52,9 @@ class ReviewerGhShim(unittest.TestCase):
         self.d.mkdir(parents=True)
 
     def _env_passed(self, family: str):
-        self.cfg.reviewer = LeafConfig(mode="command", family=family, agent="reviewer")
+        # A claude Check leaf is spawned only with an argv shape docs 05 lists (#936).
+        self.cfg.reviewer = LeafConfig(mode="command", family=family, agent="reviewer",
+                                       argv=["claude", "-p"] if family == "claude" else [])
         captured: dict = {}
 
         def invoke(leaf, cwd, prompt, **kw):

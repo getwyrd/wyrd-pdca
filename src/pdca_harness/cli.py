@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from . import (act, brief, cleanup, cost, doctor, drift, drive_claim, driver, flow, gates, leaves,
@@ -228,7 +228,17 @@ def main(argv: list[str] | None = None) -> int:
     # sequential cycle, several ids fan out across lanes with a cheap-first sign-off
     # queue. Unbriefed ids are auto-planned (one shared Plan session); --from-csv with
     # no ids plans a batch the planner picks from the export. --rehearse (#87) dry-runs.
-    p_flow = sub.add_parser("flow", help="run the cycle for one or more issues (Plan→Do→Check→sign-off→publish→Act)")
+    p_flow = sub.add_parser(
+        "flow", help="run the cycle for one or more issues (Plan→Do→Check→sign-off→publish→Act)",
+        epilog="exit status: 0 every bundle finished (with one id, a stop for sign-off counts "
+               "too); 1 a bundle did not finish, or the run could not start; 2 bad input (a "
+               "bad pdca.toml, no ids, an unschedulable dependency graph); 3 every bundle "
+               "finished, but the run held one: a fold held an accepted bundle out of the "
+               "run's integration line (it pushed no branch, or it conflicts with a same-wave "
+               "bundle), so that work is on no line of the run (#693), or an accepted bundle's "
+               "accepted patch is on no PR against its target (#926), checked for each "
+               "bundle the run accepted and each finished id it names, so the same command "
+               "exits 3 again until that bundle is published.")
     p_flow.add_argument("issue_ids", nargs="*", help="issue ids; 1 → single cycle, N → batch; 0 + --from-csv → plan a batch from the export")
     p_flow.add_argument("--from-csv", help="tracker export to seed the interactive Plan of unbriefed ids")
     p_flow.add_argument("--from-briefs", type=Path, help="init any missing bundle from DIR/<id>.md before driving")
@@ -427,7 +437,8 @@ def main(argv: list[str] | None = None) -> int:
     # worktrees of target checkouts, never bundles.
     p_sweep = sub.add_parser("sweep",
                              help="reclaim harness worktree/build footprint (lane, "
-                                  "integration, overflow trees; #297)")
+                                  "integration, overflow trees, leftover publisher "
+                                  "copies; #297)")
     p_sweep.add_argument("--remove", action="store_true",
                          help="remove lane worktrees entirely (default: clean their build "
                               "state, keep the checkouts warm)")
@@ -696,6 +707,12 @@ def _flow_claimed(cfg: Config, args: argparse.Namespace, claims: drive_claim.Run
             shutil.copyfile(src, d / "brief.md")
 
     do_publish, do_act = not args.no_publish, not args.no_act
+    # The bundles a fold of this run held out of its line (#693), those whose accepted patch
+    # is on no PR (#926), and those whose carried branch was rewritten after its last fold,
+    # or could not be checked for that (#695), filled by the drive: they read COMPLETE in the
+    # results map, so the exit code needs this beside it. Also those held before they were
+    # built (#738, and under wave_mode "none" #844), which do not read COMPLETE.
+    holds: dict[str, str] = {}
 
     if not ids:  # batch the planner picks from the export
         if not args.from_csv:
@@ -705,7 +722,7 @@ def _flow_claimed(cfg: Config, args: argparse.Namespace, claims: drive_claim.Run
         try:
             return _report_batch(flow.flow_batch(
                 cfg, csv=args.from_csv, do_publish=do_publish, do_act=do_act, by=args.by,
-                claims=claims))
+                claims=claims, holds=holds), holds)
         except flow.PreflightError as exc:
             print(f"flow: {exc}", file=sys.stderr)
             return 1
@@ -722,7 +739,7 @@ def _flow_claimed(cfg: Config, args: argparse.Namespace, claims: drive_claim.Run
     try:
         results = flow.flow_ids(cfg, ids, plan_missing=True, csv=args.from_csv,
                                 do_publish=do_publish, do_act=do_act, by=args.by,
-                                claims=claims)
+                                claims=claims, holds=holds)
     except flow.PreflightError as exc:
         print(f"flow: {exc}", file=sys.stderr)
         return 1
@@ -736,7 +753,8 @@ def _flow_claimed(cfg: Config, args: argparse.Namespace, claims: drive_claim.Run
 
     # Two PRESENTATIONS of that one map — never two drive paths, and never a second source
     # of truth: both read only `results`, so neither can report what the other cannot see.
-    return _report_single(cfg, ids[0], results) if len(ids) == 1 else _report_batch(results)
+    return (_report_single(cfg, ids[0], results, holds) if len(ids) == 1
+            else _report_batch(results, holds))
 
 
 #: States a flow run counts as a SUCCESSFUL terminal: finished, or settled in the tracker
@@ -744,18 +762,81 @@ def _flow_claimed(cfg: Config, args: argparse.Namespace, claims: drive_claim.Run
 _FLOW_OK = (state.COMPLETE, state.RESOLVED)
 
 
-def _results_rc(results: dict[str, str], ok: tuple[str, ...] = _FLOW_OK) -> int:
-    """The ONE exit-code rule over a flow results map (issue #468): 0 iff every bundle in it
-    reached a successful terminal. An EMPTY map — nothing was asked for, or nothing driven —
-    is 0: a no-op is not a failure. (Only ``flow_batch``, which is handed no ids, can produce
-    one: :func:`flow.flow_ids` answers for every id it is given.)
+#: Exit code of a flow run whose every bundle finished, or was held: held out of its line
+#: once finished (#693), held with its accepted patch on no PR (#926), or held before it was
+#: built, its own base not buildable (#738) or, under ``[driver].wave_mode = "none"``, a
+#: prerequisite's accepted work not merged into its base (#844).
+_RC_HELD = 3
+
+#: The ``holds`` reason of a bundle held before it was built, because its own base could
+#: not be built (#738): not finished in the results map (PLANNED, for one not built yet),
+#: and still a hold, not a failure.
+_BASE_HOLD = "base"
+
+#: The ``holds`` reasons of a bundle held before it was built, so not finished in the
+#: results map, yet a hold, not a failure: :data:`_BASE_HOLD`, and, under
+#: ``[driver].wave_mode = "none"``, a prerequisite's accepted work not merged into the
+#: bundle's base (#844, ``flow.UNMERGED_HOLD``).
+_UNBUILT_HOLDS = frozenset({_BASE_HOLD, flow.UNMERGED_HOLD})
+
+#: ``holds`` reasons that FAIL the run (exit 1) rather than hold a bundle (#695): a branch a
+#: fold of the run carried, rewritten after the run's last fold read it — or one the run
+#: could not check for that at its end (``flow._report_late_rewrites``).
+_FAILED_REASONS = frozenset({"rewritten", "unchecked"})
+
+
+def _results_rc(results: dict[str, str], ok: tuple[str, ...] = _FLOW_OK,
+                holds: Mapping[str, str] | None = None) -> int:
+    """The ONE exit-code rule over a flow results map (issue #468), in precedence order:
+
+    - **1** — a bundle in the map did not reach a successful terminal, other than one
+      ``holds`` names as held before it was built (``"base"`` or ``"unmerged"``, below): a
+      bundle that depends on one, or is its ``Conflicts with`` partner, left PLANNED with no
+      hold of its own, is such a failure. Or ``holds`` names a bundle whose branch a fold of this
+      run carried and that was rewritten after the run's last fold read it
+      (``"rewritten"``, #695) — the line carries commits no PR holds any more, though every
+      bundle reached a successful terminal; so too when a base's refusal named that
+      rewrite on a hold line (#738) — or that the end-of-run check could not judge
+      (``"unchecked"``: the line may). This wins over 3.
+    - **3** — every bundle did, or was held before it was built, but ``holds`` is not empty
+      (#693): the run held a bundle. A fold held an accepted bundle out of the integration
+      line — it pushed no branch (#593, ``"unpushed"``; in merge mode a wave boundary held
+      it out of the merge for that, #864) — or its branch conflicts with a
+      same-wave bundle merged before it (#674, ``"conflict"``). Such a bundle is COMPLETE
+      in the map, so the map alone read it as success while its work is on no line of the
+      run. Or an accepted bundle's accepted patch is on no PR against its target (#926,
+      ``"no-pr"``): its PR was never opened (whatever left its record with no ``pr_url``),
+      it was accepted and not pushed this run, or its record is for another patch or
+      target. That is judged at the end of a run for each bundle it accepted, and on a
+      re-run for each COMPLETE id it names (``flow.flow_ids``) or split child it reaches,
+      so the same command exits 3 until the PR is opened; a record from before patch
+      digests is trusted there, with a note. Or a bundle was held before it was built,
+      because its own base could not be built (#738, ``"base"``): it is not COMPLETE in the
+      map (PLANNED, for one not built yet), but held, with the cause and the fix named on
+      stderr — not failed. So too, under ``[driver].wave_mode = "none"``, a bundle held before
+      it was built because a prerequisite's accepted work has not merged into its base, every
+      cause a wait for that merge (#844, ``"unmerged"``): the human merges, then re-runs; a
+      cause that is not such a wait (a prerequisite with no PR on record, one whose state or
+      base cannot be read) leaves it PLANNED with no hold, so 1. 3 lets a script or CI job
+      tell that run from a clean one without parsing stderr. ``holds`` is the collector
+      ``_flow`` passes to :func:`flow.flow_ids` / :func:`flow.flow_batch`.
+    - **0** — every bundle reached a successful terminal and nothing was held.
+
+    An EMPTY map — nothing was asked for, or nothing driven — is 0: a no-op is not a
+    failure. (Only ``flow_batch``, which is handed no ids, can produce one:
+    :func:`flow.flow_ids` answers for every id it is given.)
 
     ``ok`` carries the single documented difference between the shapes, in one place instead
     of as an emergent property of two drive paths: a SINGLE-id run adds AWAITING_SIGNOFF,
     because stopping for the human who just typed the command is the intended end of that
     run, not a failure. A multi-id set keeps the batch rule (rc 0 iff all COMPLETE/RESOLVED).
     """
-    return 0 if all(s in ok for s in results.values()) else 1
+    held_unbuilt = {k for k, why in (holds or {}).items() if why in _UNBUILT_HOLDS}
+    if not all(s in ok or k in held_unbuilt for k, s in results.items()):
+        return 1
+    if holds and any(why in _FAILED_REASONS for why in holds.values()):
+        return 1
+    return _RC_HELD if holds else 0
 
 
 def _report_entry(cfg: Config, iid: str, st: str) -> None:
@@ -773,7 +854,8 @@ def _report_entry(cfg: Config, iid: str, st: str) -> None:
             print(f"    {it}")
 
 
-def _report_single(cfg: Config, iid: str, results: dict[str, str]) -> int:
+def _report_single(cfg: Config, iid: str, results: dict[str, str],
+                   holds: Mapping[str, str] | None = None) -> int:
     """The single-id presentation of the shared results map (issue #468).
 
     Preserved from the pre-#468 single-id route, now DERIVED from the map the batch shape
@@ -806,15 +888,15 @@ def _report_single(cfg: Config, iid: str, results: dict[str, str]) -> int:
     for other in sorted(results):
         if other != iid:
             _report_entry(cfg, other, results[other])
-    return _results_rc(results, ok=(*_FLOW_OK, state.AWAITING_SIGNOFF))
+    return _results_rc(results, ok=(*_FLOW_OK, state.AWAITING_SIGNOFF), holds=holds)
 
 
-def _report_batch(results: dict[str, str]) -> int:
+def _report_batch(results: dict[str, str], holds: Mapping[str, str] | None = None) -> int:
     """Print a batch result map and return a process code — :func:`_results_rc`'s rule
     (0 iff every bundle reached a SUCCESSFUL terminal — COMPLETE, or RESOLVED (#302 review
     round 11): a tracker item settled outside the cycle is a successful no-op, and
     automation must not read it as a failed flow), which the single-id shape derives its
-    own exit code from too (issue #468)."""
+    own exit code from too (issue #468); 3 when it also held a bundle (``holds``, #693)."""
     if not results:
         print("flow: nothing to drive — no in-flight briefs among the ids.", file=sys.stderr)
         return 0
@@ -824,7 +906,7 @@ def _report_batch(results: dict[str, str]) -> int:
     resolved = sum(1 for s in results.values() if s == state.RESOLVED)
     tail = f" ({resolved} resolved in the tracker)" if resolved else ""
     print(f"flow: {done}/{len(results)} complete{tail}")
-    return _results_rc(results)
+    return _results_rc(results, holds=holds)
 
 
 def _prog() -> str:
@@ -1071,7 +1153,8 @@ def _status(cfg: Config, issue_id: str | None) -> int:
 def _waves(cfg: Config, ids: list[str]) -> int:
     """Print the computed dependency-wave plan for a batch — deterministic, no build
     (#wave-model). With no ids, schedules every in-flight briefed bundle. An unschedulable
-    graph (cycle / unresolved dep) is reported, not run."""
+    graph (cycle / unresolved dep, or under ``wave_mode = "none"`` an edge whose prerequisite
+    can never land on the base of a bundle it would schedule, #844) is reported, not run."""
     if ids:
         # The explicit-id branch applies the SAME terminal filter as the no-id scan
         # (#302 review rounds 3/9): `pdca flow <id>` skips a terminal bundle, so the
@@ -1107,8 +1190,10 @@ def _waves(cfg: Config, ids: list[str]) -> int:
     except ValueError as exc:
         print(f"unschedulable: {exc}", file=sys.stderr)
         return 1
-    print(f"{len(bundles)} bundle(s) → {len(plan)} wave(s) ({cfg.wave_mode} mode; "
-          f"each wave builds on the prior's accepted work):")
+    # None mode (#927) carries nothing between waves: they only order the builds.
+    how = ("each bundle builds on its own target base; waves only order the builds"
+           if cfg.wave_mode == "none" else "each wave builds on the prior's accepted work")
+    print(f"{len(bundles)} bundle(s) → {len(plan)} wave(s) ({cfg.wave_mode} mode; {how}):")
     for k, wave in enumerate(plan):
         print(f"  wave {k}: " + ", ".join(d.name.removeprefix("issue_") for d in wave))
     return 0
@@ -1168,7 +1253,12 @@ def _queue(cfg: Config) -> int:
 
 
 def _gates(cfg: Config, args: argparse.Namespace) -> int:
-    """Run gates; print the table; exit nonzero iff a gating row failed.
+    """Run gates; print the table; exit by the gating ``overall``: 0 on ``pass``, 1 on
+    ``fail``, ``gates.UNVERIFIABLE_RC`` (77) on ``unverifiable`` (#1060).
+
+    A gating row that reached no verdict is never a green exit, so a CI step on
+    ``pdca gates --working-tree`` goes red on it as on a failure, while the distinct code
+    still tells "could not verify" from "failed". Any other value fails closed (1).
 
     The single-sourced entry point: the driver runs gates per bundle during Do,
     CI runs ``pdca gates --working-tree`` on the PR — same impl, same pdca.toml.
@@ -1187,7 +1277,10 @@ def _gates(cfg: Config, args: argparse.Namespace) -> int:
             return 1
         result = gates.run_gates(d, cfg)
     print(gates.render_md(result))
-    return 1 if result["overall"] == "fail" else 0
+    overall = result.get("overall")
+    if overall == "pass":
+        return 0
+    return gates.UNVERIFIABLE_RC if overall == "unverifiable" else 1
 
 
 def _gates_promotions(cfg: Config) -> int:
@@ -1567,6 +1660,11 @@ def _signoff(cfg: Config, args: argparse.Namespace) -> int:
         # CLI boundary with nothing to contain a traceback.
         print(f"cannot sign off — {exc}", file=sys.stderr)
         return 1
+    # Consume any decision an earlier flow session left on disk (#780), as
+    # `flow._apply_decision` does once it records. Kept, a stale `accept` outlives this
+    # attempt and the next `flow` pre-apply finishes the rebuilt bundle with no session.
+    # Before `run_issue`, so a held or failed transition cannot leave it behind either.
+    (d / leaves.SIGNOFF_DECISION).unlink(missing_ok=True)
 
     # Apply the transition: accept freezes; iterate clears and re-runs the body.
     final = driver.run_issue(d, cfg)
