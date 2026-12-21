@@ -1,0 +1,7 @@
+Assets: multipart metadata/namespace and commit integrity, fencing state, stored fragments, and audit telemetry; boundaries: custodian ↔ zonal metadata/coordination and custodian → D-server reclamation (§14.1–§14.2).
+
+- NEEDS-HUMAN [impl] — **The rollback crash test can accept lost part metadata.** `crates/dst/tests/custodian.rs:11667` defines `parts` as either the `part:` range or the `psum:` range being nonempty; `crates/dst/tests/custodian.rs:11715` uses that boolean to assert preservation after rollback. A missing `part:` record with its summary intact therefore passes, despite losing the upload's chunk references. This leaves the new crash/restart coverage unable to reject that torn state under §14.5 “Torn write / half-commit observable” and §14.6–§14.7's fault-injection atomicity requirement (ADR-0015). Assert both seeded records independently, byte-for-byte, before fencing and after every rollback cut/restart; either record missing or changed must fail. This confirms the same gap in the frozen T4 batch-review evidence, not an observed production data-loss defect.
+
+No production defence weakening identified: the transitions retain atomic session/obligation fencing, clock/profile holds, and epoch-scoped retirement. GC keeps its 60-second grace and strict late-write bounds. Dependency additions are workspace-only dev-dependencies. Review used source and frozen gate evidence; no builds or tests were run.
+
+<!-- pdca:leaf-complete -->

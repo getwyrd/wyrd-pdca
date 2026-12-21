@@ -1,0 +1,10 @@
+Assets: fragment durability, multipart metadata and commit atomicity, lease/epoch fencing, and maintenance telemetry. Boundaries: custodian (L4), zonal metadata/coordination (L4/L5), D-server reclamation, and the admin one-shot path (§14.1–14.2).
+
+No security findings. No adverse security effect, weakened defence, or missing abuse-case test was identified in this diff.
+
+- Atomic fencing is preserved: the new exits use the shared batch builder's exact session precondition and absent-obligation guards (`crates/custodian/src/reaper.rs:1476`, `crates/core/src/multipart/abort.rs:102`). Crash and publication-race tests assert that retirement cannot strand records or delete published segments (`crates/dst/tests/custodian.rs:11793`, `crates/dst/tests/custodian.rs:12096`). This preserves §14.5 **Torn write / half-commit observable** and **Premature GC**, with §14.6–14.7 coverage.
+- Clock and admission guards remain fail-closed, including foreign clocks, timestamps beyond the skew budget, and profile mismatches (`crates/custodian/src/reaper.rs:970`, `crates/custodian/src/reaper.rs:1123`). Boundary and refusal tests cover the new exits (`crates/custodian/src/reaper/tests.rs:845`, `crates/custodian/src/reaper/tests.rs:1172`): §14.5 **Clock skew** and **Write-path DoS / resource exhaustion**.
+- GC retains its 60-second grace and strict late-write bounds; deployment assertions preserve both pending-lease floors (`crates/custodian/src/gc.rs:335`, `crates/server/src/custodian.rs:129`). The boundary test rejects early reclamation (`crates/custodian/tests/gc.rs:1957`): §14.5 **Premature GC**, §14.6–14.7. Dependency changes introduce only test dependencies on the existing workspace crate (`crates/metadata-fdb/Cargo.toml:47`, `crates/metadata-tikv/Cargo.toml:40`): §14.5 **Supply-chain compromise**.
+
+Read-only review against the target's threat model, SECURITY.md, and relevant ADRs. Frozen gate evidence reports the cited tests passing; no build or tests were run for this review. No threat-model update is needed for these implementations of existing mitigations.
+<!-- pdca:leaf-complete -->
