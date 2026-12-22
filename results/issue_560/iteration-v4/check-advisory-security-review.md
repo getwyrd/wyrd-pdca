@@ -1,0 +1,7 @@
+Assets: bulk fragments, metadata/namespace, commit authority and pending leases (§14.1); boundaries: gateway/client → D servers and zonal metadata, with custodian reclamation (§14.2).
+
+- NEEDS-HUMAN [impl] — **Restore abuse-case coverage of expiry at the commit instant.** The new progress-point clock read and refusal at `crates/core/src/write.rs:492` make both existing stalled-create tests stop before `commit_create`: their clock (`crates/core/tests/buffered_lease_lapse.rs:49`) returns the expiry on every read after the lease stamp. Consequently, those tests no longer protect the separate commit-time readings at `crates/core/src/write.rs:551` and `crates/core/src/write.rs:623`. Add companion cases for both buffered helpers where leases remain live through the final progress check but expire before the commit-time reading; assert `Conflict`, no namespace publication, and retained pending entries. Keep the existing stall tests unchanged. This is a coverage regression, not an observed fail-open implementation; the frozen T4 review independently identifies it. **Threat model:** §14.5 “Premature GC of a still-referenced fragment” and “Torn write / half-commit observable”; §§14.6–14.7 lease-expiry/atomicity abuse cases (ADR-0009, ADR-0011, ADR-0015).
+
+No additional defence weakening found. Reviewed source and frozen gate evidence only; no builds or tests were run. The supplied CI log records passing renewal, delayed-renewal/GC and late-server-write regressions.
+
+<!-- pdca:leaf-complete -->

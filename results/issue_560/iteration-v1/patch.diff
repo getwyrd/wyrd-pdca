@@ -1,0 +1,680 @@
+diff --git a/crates/core/src/write.rs b/crates/core/src/write.rs
+index b4358f2..d84c74b 100644
+--- a/crates/core/src/write.rs
++++ b/crates/core/src/write.rs
+@@ -2,7 +2,9 @@
+ //! over the [`MetadataStore`] and [`ChunkStore`] seams.
+ //!
+ //! 1. **Intent** — register the chunk ids in the pending ledger with a lease.
+-//! 2. **Data** — write each fragment to the chunk store (it verifies checksums).
++//! 2. **Data** — write each fragment to the chunk store (it verifies checksums),
++//!    renewing the intent leases as chunks complete so a data phase that keeps
++//!    making progress never outruns them ([`intent_and_write`], [`stream_write_data`]).
+ //! 3. **Commit** — one atomic metadata mutation writes the chunk map, sets state
+ //!    `COMMITTED`, and bumps the version conditional on the prior. *This is the
+ //!    atomicity*: the file does not exist until it and fully exists after it;
+@@ -236,29 +238,92 @@ pub async fn intent(
+ /// (committing with fewer than `n` and letting custodians backfill) is deferred to
+ /// M3; M2 commits only after **all `n`** ack.
+ pub async fn write_fragments(chunks: &impl PlacementChunkStore, plan: &WritePlan) -> Result<()> {
+-    let puts = plan.chunks.iter().flat_map(|chunk| {
+-        chunk.fragments.iter().map(move |(index, fragment)| {
+-            let id = FragmentId {
+-                chunk: chunk.id,
+-                index: *index,
+-            };
+-            // Place the fragment at the D server its placement record names — the
+-            // selector's distinct-domain choice once `place` has run, or the identity
+-            // route otherwise. The default `put_fragment_at` of a single-authority
+-            // store delegates to `put_fragment` (index-routed), so M0–M2 behaviour is
+-            // preserved; a placement-aware fleet honours the chosen id.
+-            let dserver = chunk
+-                .placement
+-                .get(*index as usize)
+-                .copied()
+-                .unwrap_or_else(|| DServerId::from(*index));
+-            chunks.put_fragment_at(dserver, id, fragment.clone(), None)
+-        })
++    futures_util::future::try_join_all(
++        plan.chunks
++            .iter()
++            .map(|chunk| write_chunk_fragments(chunks, chunk)),
++    )
++    .await?;
++    Ok(())
++}
++
++/// Write one planned chunk's fragments as a concurrent fan-out joined on every one, so it
++/// resolves once the chunk is **fully written** (every fragment acknowledged): the progress
++/// point [`intent_and_write`] keeps its leases at. Fail-closed as [`write_fragments`] is.
++async fn write_chunk_fragments(
++    chunks: &impl PlacementChunkStore,
++    chunk: &PlannedChunk,
++) -> Result<()> {
++    let puts = chunk.fragments.iter().map(|(index, fragment)| {
++        let id = FragmentId {
++            chunk: chunk.id,
++            index: *index,
++        };
++        // Place the fragment at the D server its placement record names — the
++        // selector's distinct-domain choice once `place` has run, or the identity
++        // route otherwise. The default `put_fragment_at` of a single-authority
++        // store delegates to `put_fragment` (index-routed), so M0–M2 behaviour is
++        // preserved; a placement-aware fleet honours the chosen id.
++        let dserver = chunk
++            .placement
++            .get(*index as usize)
++            .copied()
++            .unwrap_or_else(|| DServerId::from(*index));
++        chunks.put_fragment_at(dserver, id, fragment.clone(), None)
+     });
+     futures_util::future::try_join_all(puts).await?;
+     Ok(())
+ }
+ 
++/// Phases 1–2 (Intent + Data) of a **buffered** write, keeping its leases live across the data
++/// phase (issue #560): lease every chunk of `plan`, then write every fragment while renewing
++/// those leases by the one rule the streaming path renews by ([`stream_write_data`]).
++///
++/// `now_fn` is the caller's clock, the same one its commit reads, so the lease lifecycle runs on
++/// one clock (ADR-0009). It is read once to stamp the leases (expiring `lease_ttl_millis` later)
++/// and again at every **progress point**: a chunk becoming fully written, every one of its
++/// fragments acknowledged. Every fragment of every chunk is still written as one concurrent
++/// fan-out, fail-closed as [`write_fragments`] is; the chunks are observed as they complete.
++/// Progress points less than half a TTL apart keep every lease live; a stall of a full TTL or
++/// more between two of them lets the leases lapse; between the two nothing is promised. A single
++/// chunk's own fragment writes are not a progress point.
++///
++/// Returns [`CommitOutcome::Committed`] once every fragment is written with every lease still
++/// live at the last progress point. Returns [`CommitOutcome::Conflict`] when a renewal finds a
++/// lease swept or lapsed: a lapsed lease is never revived (issue #490), so the write stops there,
++/// dropping the fragment writes still in flight as [`write_fragments`] drops them on a failed
++/// put, and the caller must not commit. Either way the pending entries stay in the ledger; only
++/// the caller's winning commit [`release`]s them, and otherwise the sweep reclaims them.
++pub async fn intent_and_write(
++    meta: &impl MetadataStore,
++    chunks: &impl PlacementChunkStore,
++    plan: &WritePlan,
++    mut now_fn: impl FnMut() -> u64,
++    lease_ttl_millis: u64,
++) -> Result<CommitOutcome> {
++    use futures_util::stream::{FuturesUnordered, StreamExt};
++
++    let stamped_millis = now_fn();
++    intent(meta, plan, stamped_millis + lease_ttl_millis).await?;
++    let leased = plan.chunk_ids();
++    let mut renew_at = renew_after(stamped_millis, lease_ttl_millis);
++    let mut writing: FuturesUnordered<_> = plan
++        .chunks
++        .iter()
++        .map(|chunk| write_chunk_fragments(chunks, chunk))
++        .collect();
++    while let Some(written) = writing.next().await {
++        written?;
++        // A chunk is fully written: a progress point.
++        if renew_due_leases(meta, &leased, now_fn(), lease_ttl_millis, &mut renew_at).await?
++            != CommitOutcome::Committed
++        {
++            return Ok(CommitOutcome::Conflict);
++        }
++    }
++    Ok(CommitOutcome::Committed)
++}
++
+ /// Phase 3 — Commit (new file): atomically create the inode (state `COMMITTED`,
+ /// the chunk map, version 1) and its dirent. `Conflict` if the name exists.
+ ///
+@@ -395,14 +460,17 @@ pub async fn release(meta: &impl MetadataStore, plan: &WritePlan) -> Result<()>
+ }
+ 
+ /// Write a brand-new object end to end (the four phases in order). `now_fn` is the
+-/// caller's clock (a closure, exactly as [`stream_write_data`] takes one): it is read
+-/// once to stamp the lease (expiring `lease_ttl_millis` later) and read AGAIN at the
+-/// commit point, so the lease-conditional create (issue #490) is evaluated against the
+-/// commit's own instant. A single fixed instant would make the guard a tautology —
++/// caller's clock (a closure, exactly as [`stream_write_data`] takes one): it stamps the
++/// lease (expiring `lease_ttl_millis` later), keeps the leases live at every chunk the data
++/// phase completes ([`intent_and_write`], issue #560), and is read AGAIN at the commit
++/// point, so the lease-conditional create (issue #490) is evaluated against the commit's own
++/// instant. A single fixed instant would make the guard a tautology —
+ /// `lease_expiry = t + ttl` compared against the same `t` can never read as lapsed, no
+ /// matter how long the data phase or the caller stalled, and the helper would publish
+-/// over bytes the custodian GC is already free to reclaim. The ledger is released only
+-/// on a winning commit; a losing commit leaves leased garbage for the sweep.
++/// over bytes the custodian GC is already free to reclaim. A data phase that keeps making
++/// progress commits however long it runs; one that stalls a full TTL between completed
++/// chunks lets a lease lapse and answers `Conflict` without committing. The ledger is
++/// released only on a winning commit; a losing commit leaves leased garbage for the sweep.
+ ///
+ /// **The bucket.** A `name` under the bucket root names a bucket by its first segment
+ /// ([`metadata::bucket_of`]), and the create carries that bucket's precondition in its own
+@@ -430,8 +498,12 @@ pub async fn write_new_object(
+ ) -> Result<CommitOutcome> {
+     let bucket = pin_name(meta, parent, name).await?;
+     let plan = plan_write(data, chunk_size, scheme, next_id)?;
+-    intent(meta, &plan, now_fn() + lease_ttl_millis).await?;
+-    write_fragments(chunks, &plan).await?;
++    if intent_and_write(meta, chunks, &plan, &mut now_fn, lease_ttl_millis).await?
++        != CommitOutcome::Committed
++    {
++        // A lease lapsed during the data phase: the create cannot commit over it.
++        return Ok(CommitOutcome::Conflict);
++    }
+     let outcome = commit_create(
+         meta,
+         bucket.as_ref(),
+@@ -478,9 +550,9 @@ async fn pin_name(
+ /// the boxed `Result`) when the topology offers fewer than `n` distinct domains —
+ /// the write fails closed rather than collide domains.
+ ///
+-/// `now_fn` is read twice — lease stamp, then commit instant — for the same
+-/// lease-liveness reason as [`write_new_object`], and the create carries the bucket precondition
+-/// of `name`'s bucket as [`write_new_object`]'s does.
++/// `now_fn` is read as [`write_new_object`] reads it — lease stamp, every completed chunk,
++/// commit instant — for the same lease-liveness reasons, and the create carries the bucket
++/// precondition of `name`'s bucket as [`write_new_object`]'s does.
+ #[allow(clippy::too_many_arguments)]
+ pub async fn write_new_object_placed(
+     meta: &impl MetadataStore,
+@@ -499,8 +571,12 @@ pub async fn write_new_object_placed(
+     let bucket = pin_name(meta, parent, name).await?;
+     let mut plan = plan_write(data, chunk_size, scheme, next_id)?;
+     plan.place(topology)?;
+-    intent(meta, &plan, now_fn() + lease_ttl_millis).await?;
+-    write_fragments(chunks, &plan).await?;
++    if intent_and_write(meta, chunks, &plan, &mut now_fn, lease_ttl_millis).await?
++        != CommitOutcome::Committed
++    {
++        // A lease lapsed during the data phase: the create cannot commit over it.
++        return Ok(CommitOutcome::Conflict);
++    }
+     let outcome = commit_create(
+         meta,
+         bucket.as_ref(),
+@@ -578,8 +654,10 @@ async fn intent_and_write_chunk(
+ /// the early chunks as *expired* garbage before the commit and publish an object with missing
+ /// fragments (issue #364 durability finding 2). Renewing keeps every in-flight lease a fresh
+ /// TTL ahead of the most recent write, and the new chunk is stamped from its own write time.
+-/// A stall longer than the TTL *between* two chunks still lapses — a genuinely dead upload the
+-/// sweep should reap.
++/// The cadence is [`renew_due_leases`]'s, the one the buffered paths keep their leases by too:
++/// chunks arriving less than half a TTL apart keep every lease live, and a stall of a full TTL
++/// or more *between* two chunks still lapses them — a genuinely dead upload the sweep should
++/// reap.
+ #[allow(clippy::too_many_arguments)]
+ async fn lease_write_chunk(
+     meta: &impl MetadataStore,
+@@ -592,29 +670,16 @@ async fn lease_write_chunk(
+     leased: &mut Vec<ChunkId>,
+     renew_at: &mut u64,
+ ) -> Result<PlannedChunk> {
+-    if !leased.is_empty() && now_millis >= *renew_at {
+-        // Renewal is CONDITIONAL: it refuses (Conflict) if an in-flight lease was swept or has
+-        // already lapsed. A lapsed lease is dead — resurrecting it would let this upload commit
+-        // an inode over fragments the GC is free to reclaim (issue #490). Abort the upload
+-        // BEFORE the next chunk is written toward commit, rather than publish missing fragments.
+-        let outcome = metadata::renew_pending(
+-            meta,
+-            leased,
+-            now_millis,
+-            &PendingEntry {
+-                lease_expiry_millis: now_millis + lease_ttl_millis,
+-                owner: None,
+-                staged: None,
+-            },
+-        )
+-        .await?;
+-        if outcome != CommitOutcome::Committed {
+-            return Err(WriteError::LeaseLapsed {
+-                chunks: leased.clone(),
+-            }
+-            .into());
++    // A refused renewal means an in-flight lease was swept or has already lapsed. Abort the
++    // upload BEFORE the next chunk is written toward commit, rather than publish missing
++    // fragments.
++    if renew_due_leases(meta, leased, now_millis, lease_ttl_millis, renew_at).await?
++        != CommitOutcome::Committed
++    {
++        return Err(WriteError::LeaseLapsed {
++            chunks: leased.clone(),
+         }
+-        *renew_at = now_millis + lease_ttl_millis / 2;
++        .into());
+     }
+     let planned = intent_and_write_chunk(
+         meta,
+@@ -627,12 +692,65 @@ async fn lease_write_chunk(
+     .await?;
+     if leased.is_empty() {
+         // First chunk of the upload: arm the renewal clock half a TTL out.
+-        *renew_at = now_millis + lease_ttl_millis / 2;
++        *renew_at = renew_after(now_millis, lease_ttl_millis);
+     }
+     leased.push(id);
+     Ok(planned)
+ }
+ 
++/// The instant at which leases stamped or renewed at `stamped_millis` are next due for renewal:
++/// half a TTL later. Part of the one lease-keeping rule ([`renew_due_leases`]).
++fn renew_after(stamped_millis: u64, lease_ttl_millis: u64) -> u64 {
++    stamped_millis + lease_ttl_millis / 2
++}
++
++/// Keep a writer's in-flight pending leases live at a **progress point**. This is the one
++/// lease-keeping rule every PUT path shares (issue #560): the streaming path applies it as each
++/// chunk arrives ([`lease_write_chunk`]), the buffered paths as each chunk becomes fully written
++/// ([`intent_and_write`]).
++///
++/// Until the commit publishes the object, a written chunk's fragments are protected from the
++/// custodian GC only by its pending lease: they are in no committed chunk map. So once
++/// `now_millis` reaches `renew_at` (half a TTL after the leases were last stamped or renewed,
++/// [`renew_after`]), every lease in `leased` is renewed to a full TTL past `now_millis` and
++/// `renew_at` moves on. Progress points less than half a TTL apart therefore never let a lease
++/// lapse, a stall of a full TTL or more between two of them always does, and between the two
++/// nothing is promised. `now_millis` is read from the clock the writer stamps and commits with,
++/// so the lease lifecycle runs on one clock (ADR-0009).
++///
++/// Renewal is CONDITIONAL ([`metadata::renew_pending`]): it refuses, writing nothing, if a lease
++/// in `leased` was swept or has already lapsed at `now_millis`. A lapsed lease is dead;
++/// resurrecting it would let the writer commit an inode over fragments the GC is free to reclaim
++/// (issue #490). The refusal comes back as [`CommitOutcome::Conflict`], and the caller must stop
++/// writing toward the commit. [`CommitOutcome::Committed`] means the writer may go on: the leases
++/// were renewed, or no renewal was due yet. No leases (`leased` empty) is never due.
++async fn renew_due_leases(
++    meta: &impl MetadataStore,
++    leased: &[ChunkId],
++    now_millis: u64,
++    lease_ttl_millis: u64,
++    renew_at: &mut u64,
++) -> Result<CommitOutcome> {
++    if leased.is_empty() || now_millis < *renew_at {
++        return Ok(CommitOutcome::Committed);
++    }
++    let outcome = metadata::renew_pending(
++        meta,
++        leased,
++        now_millis,
++        &PendingEntry {
++            lease_expiry_millis: now_millis + lease_ttl_millis,
++            owner: None,
++            staged: None,
++        },
++    )
++    .await?;
++    if outcome == CommitOutcome::Committed {
++        *renew_at = renew_after(now_millis, lease_ttl_millis);
++    }
++    Ok(outcome)
++}
++
+ /// Phases 1–2 (Intent + Data) driven from a **byte stream** rather than a full
+ /// `&[u8]`: re-chunk the incoming buffers into `chunk_size` pieces and lease + write
+ /// each chunk **as it arrives**, so the object is never held whole in memory — the
+diff --git a/crates/server/src/lib.rs b/crates/server/src/lib.rs
+index ec26077..1221d47 100644
+--- a/crates/server/src/lib.rs
++++ b/crates/server/src/lib.rs
+@@ -292,15 +292,34 @@ where
+     /// no record, only while it still has none. A container a delete holds at the read is
+     /// [`GatewayError::NoSuchContainer`] with nothing written; one fenced, removed or created
+     /// after the read loses the commit, publishing nothing ([`commit_written`](Self::commit_written)).
++    ///
++    /// The data phase keeps its pending leases live ([`write::intent_and_write`], #560) by the
++    /// rule `wyrd put` and the streaming PUT keep theirs by: a PUT whose chunks complete less
++    /// than half a lease TTL apart commits however long its data phase runs, and one that stalls
++    /// a full TTL between two of them publishes nothing and answers as a lost commit
++    /// ([`lost_commit`](Self::lost_commit)).
+     pub async fn put_object(&self, key: &str, data: &[u8]) -> Result<()> {
+         self.admit_single_put(data.len() as u64)?;
+         let bucket = self.name_pin(key).await?;
+         let mut plan = write::plan_write(data, self.chunk_size, self.durability, || {
+             self.mint_chunk_id()
+         })?;
+-        let lease_expiry = now_millis() + self.lease_ttl_millis;
+-        write::intent(&*self.meta, &plan, lease_expiry).await?;
+-        write::write_fragments(&*self.chunks, &plan).await?;
++        // Intent + data through the core's one lease-keeping rule (#560), on this gateway's one
++        // clock (`now_millis`, which the commit reads too): the leases are renewed as chunks
++        // complete, so a slow PUT that keeps making progress does not outrun them. A lease that
++        // lapsed anyway is never committed over: the PUT answers as the commit it lost.
++        if write::intent_and_write(
++            &*self.meta,
++            &*self.chunks,
++            &plan,
++            now_millis,
++            self.lease_ttl_millis,
++        )
++        .await?
++            != CommitOutcome::Committed
++        {
++            return self.lost_commit(bucket.as_ref()).await;
++        }
+         // A buffered PUT is a content publication like any other (ADR-0047): stamp the
+         // digest and the publication instant so the S3 surface serves an ETag and
+         // Last-Modified for buffered writes too — and so a buffered OVERWRITE of an
+@@ -411,15 +430,23 @@ where
+                 write::release(&*self.meta, plan).await?;
+                 Ok(())
+             }
+-            CommitOutcome::Conflict => match bucket {
+-                // The commit lost its container precondition if the record is gone or a delete
+-                // holds it: the container was removed (or is being removed) under the write,
+-                // which names it missing rather than a racing writer.
+-                Some(bucket) if self.container_lost(bucket).await? => {
+-                    Err(GatewayError::NoSuchContainer.into())
+-                }
+-                _ => Err(GatewayError::Conflict.into()),
+-            },
++            CommitOutcome::Conflict => self.lost_commit(bucket).await,
++        }
++    }
++
++    /// The answer of a write that lost its commit, or could not reach it because a lease lapsed
++    /// during its data phase: [`GatewayError::NoSuchContainer`] when the container it was made in
++    /// has no record by now or a delete holds it ([`container_lost`](Self::container_lost)),
++    /// [`GatewayError::Conflict`] otherwise. Nothing was published either way.
++    async fn lost_commit(&self, bucket: Option<&metadata::BucketPin>) -> Result<()> {
++        match bucket {
++            // The commit lost its container precondition if the record is gone or a delete
++            // holds it: the container was removed (or is being removed) under the write,
++            // which names it missing rather than a racing writer.
++            Some(bucket) if self.container_lost(bucket).await? => {
++                Err(GatewayError::NoSuchContainer.into())
++            }
++            _ => Err(GatewayError::Conflict.into()),
+         }
+     }
+ 
+diff --git a/docs/design/architecture/05-building-block-view.md b/docs/design/architecture/05-building-block-view.md
+index 0975b74..0dbe754 100644
+--- a/docs/design/architecture/05-building-block-view.md
++++ b/docs/design/architecture/05-building-block-view.md
+@@ -267,7 +267,7 @@ The same collaboration described in §5.1 as actor interaction, here in terms of
+ the L4 mechanics it touches:
+ 
+ 1. **Intent** — client registers chunk IDs in the pending-chunk ledger with a lease. The chunks exist nowhere in the namespace.
+-2. **Data path** — client erasure-codes and writes fragments directly to D servers, which verify checksums. Failures here are harmless garbage.
++2. **Data path** — client erasure-codes and writes fragments directly to D servers, which verify checksums. Failures here are harmless garbage. Until the commit, the written fragments are protected only by their ledger leases, so the client keeps those leases live while it writes, by one rule whether the object is buffered or streamed (#560): as each chunk completes, once half a lease TTL has passed since they were last stamped, it renews them a full TTL ahead. A writer that keeps completing chunks less than half a TTL apart never outruns its leases. The renewal is conditional, so a lease that already lapsed (a stall of a full TTL) is never revived: the write stops and publishes nothing.
+ 3. **Commit** — one atomic metadata mutation writes the chunk map + sets state `COMMITTED` + bumps the version, conditional on the prior version. **This is the atomicity.** Concurrent writers conflict here; exactly one wins.
+ 4. **Release** — delete the ledger entries. Crash between 3 and 4 leaves the ledger to a custodian sweep; crash before 3 leaves leased garbage for GC.
+ 
+diff --git a/crates/core/tests/buffered_lease_renewal.rs b/crates/core/tests/buffered_lease_renewal.rs
+new file mode 100644
+index 0000000..ab3c7cb
+--- /dev/null
++++ b/crates/core/tests/buffered_lease_renewal.rs
+@@ -0,0 +1,274 @@
++//! Issue #560: a **buffered** create whose data phase outruns the pending-lease TTL while it is
++//! still making steady progress must commit, not lose to its own lapsed leases.
++//!
++//! The buffered helpers (`write::write_new_object` / `write::write_new_object_placed`) stamp
++//! every chunk's pending lease from the caller's clock, write every fragment, then commit with a
++//! lease-conditional create evaluated at the commit instant (issue #490). If nothing keeps those
++//! leases live in between, any data phase longer than the TTL commits over a lapsed lease and
++//! answers `Conflict` however steadily the writer progressed, and a retry fails the same way.
++//!
++//! The model of a slow backend: the chunk store is wrapped so that every fragment write
++//! advances a shared logical clock (an `Arc<AtomicU64>`) by a fixed step once it lands, and the
++//! helpers read that clock through their `now_fn`. Under `EcScheme::None` each chunk is exactly
++//! one fragment, so one fragment write is one completed chunk — one progress point.
++//!
++//! BINDING legs (red before #560's fix, green after): progress points `TTL/4` apart (inside the
++//! streaming path's `TTL/2` keep-alive guarantee) over eight chunks, so the data phase runs to
++//! `2 × TTL`. Both helpers must answer `Committed`, the key must resolve and read back
++//! byte-identical, and the pending ledger must be released. Without lease keeping the stamp
++//! reads 0 (expiry `TTL`) and the commit reads `2 × TTL`, so both answer `Conflict`.
++//!
++//! Guard leg (green before and after): progress points a full `TTL` apart are a stall, and a
++//! lapsed lease is never revived — the create still answers `Conflict`, publishes nothing, and
++//! leaves its pending entries for the sweep.
++
++#![forbid(unsafe_code)]
++
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::Arc;
++
++use async_trait::async_trait;
++use bytes::Bytes;
++use pollster::block_on;
++use wyrd_chunkstore_fs::FsChunkStore;
++use wyrd_core::metadata::EcScheme;
++use wyrd_core::placement::Topology;
++use wyrd_core::{read, write};
++use wyrd_metadata_redb::RedbMetadataStore;
++use wyrd_traits::{
++    ChunkId, ChunkStore, CommitOutcome, FragmentId, Health, MetadataStore, PlacementChunkStore,
++    Result,
++};
++
++const ROOT: u64 = 0;
++/// The pending-lease lifetime the helpers stamp.
++const TTL: u64 = 30_000;
++/// Bytes per chunk: with [`CHUNKS`] chunks the payload is `CHUNK * CHUNKS` bytes.
++const CHUNK: usize = 8;
++/// Eight chunks at `TTL/4` per completed chunk is a data phase of `2 × TTL`.
++const CHUNKS: usize = 8;
++const KEY: &str = "slow";
++
++/// A chunk store over a slow backend: each fragment write advances the shared logical clock by
++/// `step` once the inner write has landed, so the clock reads the data phase's elapsed time.
++struct SlowChunks {
++    inner: FsChunkStore,
++    clock: Arc<AtomicU64>,
++    step: u64,
++}
++
++#[async_trait]
++impl ChunkStore for SlowChunks {
++    async fn put_fragment(
++        &self,
++        id: FragmentId,
++        fragment: Bytes,
++        deadline_millis: Option<u64>,
++    ) -> Result<()> {
++        let written = self.inner.put_fragment(id, fragment, deadline_millis).await;
++        self.clock.fetch_add(self.step, Ordering::SeqCst);
++        written
++    }
++
++    async fn get_fragment(&self, id: FragmentId) -> Result<Option<Bytes>> {
++        self.inner.get_fragment(id).await
++    }
++
++    async fn list_fragments(&self) -> Result<Vec<FragmentId>> {
++        self.inner.list_fragments().await
++    }
++
++    async fn delete_fragment(&self, id: FragmentId) -> Result<()> {
++        self.inner.delete_fragment(id).await
++    }
++
++    async fn health(&self) -> Result<Health> {
++        self.inner.health().await
++    }
++}
++
++// The default `put_fragment_at` delegates to `put_fragment` above, so every placed write is
++// slowed too.
++impl PlacementChunkStore for SlowChunks {}
++
++/// A redb metadata store, a slow chunk store over an `FsChunkStore` in a tempdir, and the
++/// logical clock its fragment writes advance by `step`.
++fn backends(
++    step: u64,
++) -> (
++    RedbMetadataStore,
++    SlowChunks,
++    Arc<AtomicU64>,
++    tempfile::TempDir,
++) {
++    let dir = tempfile::tempdir().unwrap();
++    let clock = Arc::new(AtomicU64::new(0));
++    let chunks = SlowChunks {
++        inner: FsChunkStore::open(dir.path().join("frags")).unwrap(),
++        clock: Arc::clone(&clock),
++        step,
++    };
++    let meta = RedbMetadataStore::in_memory().unwrap();
++    (meta, chunks, clock, dir)
++}
++
++/// The helpers' `now_fn`: an atomic read of the logical clock (`Fn + Send + Sync`).
++fn reader(clock: &Arc<AtomicU64>) -> impl Fn() -> u64 + Send + Sync {
++    let clock = Arc::clone(clock);
++    move || clock.load(Ordering::SeqCst)
++}
++
++/// A fresh chunk-id minter starting just above `base`.
++fn ids_from(base: u128) -> impl FnMut() -> ChunkId {
++    let mut n = base;
++    move || {
++        n += 1;
++        n
++    }
++}
++
++fn payload() -> Vec<u8> {
++    (0..(CHUNK * CHUNKS) as u32).map(|i| i as u8).collect()
++}
++
++/// The post-conditions of a slow create that kept its leases: it committed after a data phase
++/// that really ran to `2 × TTL`, the key resolves and reads back byte-identical, and the
++/// pending ledger was released.
++async fn assert_published(
++    outcome: CommitOutcome,
++    meta: &RedbMetadataStore,
++    chunks: &SlowChunks,
++    clock: &AtomicU64,
++    data: &[u8],
++) {
++    assert!(
++        clock.load(Ordering::SeqCst) >= 2 * TTL,
++        "the fixture must run the data phase past the TTL (clock={}, TTL={TTL})",
++        clock.load(Ordering::SeqCst),
++    );
++    assert_eq!(
++        outcome,
++        CommitOutcome::Committed,
++        "a buffered create making progress every TTL/4 must keep its leases live through a \
++         2 x TTL data phase and commit; without lease keeping the stamp reads 0 (expiry TTL) \
++         and the commit reads 2 x TTL, so it answers Conflict"
++    );
++    assert!(
++        read::resolve(meta, ROOT, KEY).await.unwrap().is_some(),
++        "the committed create must bind the key"
++    );
++    assert_eq!(
++        read::read_path(meta, chunks, ROOT, KEY)
++            .await
++            .unwrap()
++            .as_deref(),
++        Some(data),
++        "the committed object reads back byte-identical"
++    );
++    assert!(
++        meta.scan(b"pending:").await.unwrap().is_empty(),
++        "a winning commit releases every pending entry"
++    );
++}
++
++/// `write_new_object`: progress points `TTL/4` apart over a `2 × TTL` data phase commit.
++#[test]
++fn slow_buffered_create_keeps_its_leases_and_commits() {
++    block_on(async {
++        let (meta, chunks, clock, _dir) = backends(TTL / 4);
++        let data = payload();
++
++        let outcome = write::write_new_object(
++            &meta,
++            &chunks,
++            ROOT,
++            KEY,
++            1,
++            &data,
++            CHUNK,
++            EcScheme::None,
++            reader(&clock),
++            TTL,
++            ids_from(100),
++        )
++        .await
++        .unwrap();
++
++        assert_published(outcome, &meta, &chunks, &clock, &data).await;
++    });
++}
++
++/// `write_new_object_placed`: the same slow data phase through the failure-domain-placed helper.
++#[test]
++fn slow_buffered_placed_create_keeps_its_leases_and_commits() {
++    block_on(async {
++        let (meta, chunks, clock, _dir) = backends(TTL / 4);
++        let data = payload();
++        // A one-server topology: `EcScheme::None` places a single fragment per chunk.
++        let mut topo = Topology::default();
++        topo.register(0, "A");
++
++        let outcome = write::write_new_object_placed(
++            &meta,
++            &chunks,
++            ROOT,
++            KEY,
++            1,
++            &data,
++            CHUNK,
++            EcScheme::None,
++            &topo,
++            reader(&clock),
++            TTL,
++            ids_from(200),
++        )
++        .await
++        .unwrap();
++
++        assert_published(outcome, &meta, &chunks, &clock, &data).await;
++    });
++}
++
++/// The other side of the guarantee: progress points a full `TTL` apart are a stall. The first
++/// completed chunk lands exactly at its lease's expiry, so keeping the leases would have to
++/// revive a lapsed one, which is never done (issue #490): the create answers `Conflict`,
++/// publishes nothing, and leaves its pending entries for the sweep.
++#[test]
++fn stalled_buffered_create_still_fails_closed() {
++    block_on(async {
++        let (meta, chunks, clock, _dir) = backends(TTL);
++        let data = payload();
++
++        let outcome = write::write_new_object(
++            &meta,
++            &chunks,
++            ROOT,
++            KEY,
++            1,
++            &data,
++            CHUNK,
++            EcScheme::None,
++            reader(&clock),
++            TTL,
++            ids_from(300),
++        )
++        .await
++        .unwrap();
++
++        assert_eq!(
++            outcome,
++            CommitOutcome::Conflict,
++            "a writer stalled a full TTL between progress points must lose its leases and \
++             fail closed"
++        );
++        assert_eq!(
++            read::resolve(&meta, ROOT, KEY).await.unwrap(),
++            None,
++            "the refused create must publish nothing under the key"
++        );
++        assert!(
++            !meta.scan(b"pending:").await.unwrap().is_empty(),
++            "a refused create leaves its pending entries for the sweep"
++        );
++    });
++}

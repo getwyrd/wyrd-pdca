@@ -1,0 +1,718 @@
+diff --git a/crates/dst/tests/telemetry_release.rs b/crates/dst/tests/telemetry_release.rs
+new file mode 100644
+index 0000000..b35d1d0
+--- /dev/null
++++ b/crates/dst/tests/telemetry_release.rs
+@@ -0,0 +1,210 @@
++//! **The telemetry seam's meter provider, released inside the simulator** (#1264).
++//!
++//! `wyrd-telemetry` releases a meter provider only when the last `DurabilityTelemetry` handle is
++//! dropped. A `tracing` dispatch built over the provider holds no owning reference. So
++//! `tracing-core`, which drops dispatch handles while it holds its dispatcher-registry lock, never
++//! runs a release, and the release never logs under that lock (the deadlock of #1264). The release
++//! is inline. It spawns no thread and needs no runtime, so it runs inside a simulation as it runs
++//! in a role. That is worth pinning: inside a simulation madsim refuses OS threads (its
++//! `pthread_attr_init` returns -1, and std panics), so a release moved onto a thread panics here.
++//! An earlier attempt at #1264 did that, and no DST noticed, because every campaign so far reads
++//! metrics through a lightweight capture layer (`tests/custodian.rs`, `MetricCapture`) and none
++//! builds a provider.
++//!
++//! Per seed, this campaign builds a Prometheus provider. That is the only surface a simulation can
++//! build, because the OTLP reader runs a thread of its own. Simulated tasks record into it through
++//! both dispatch shapes the roles use: `metrics_dispatch()`, and a subscriber composed from
++//! `metrics_layer()`. Then every handle goes, the dispatches and a seed-drawn number of
++//! `DurabilityTelemetry` clones, each in its own task after a seed-drawn delay. Some seeds drop a
++//! dispatch last and some a handle. The property is checked:
++//!
++//! 1. every count recorded reached the provider, read back from its Prometheus surface;
++//! 2. whichever handle went last, the release ran inside the simulator without a panic, exactly
++//!    once, and completely: the SDK's `MeterProvider.Drop` through
++//!    `MeterProvider.Drop.ShutdownCompleted`.
++//!
++//! Which handle runs the release is pinned elsewhere, and so is the race itself. The release
++//! belongs to the last `DurabilityTelemetry`, never a dispatch (`wyrd-telemetry`'s unit test
++//! `only_the_last_telemetry_handle_releases_the_provider`). The race is
++//! `crates/telemetry/tests/meter_drop_under_dispatch_rebuild.rs`. This campaign pins the part only
++//! a simulation can, that the release path stays simulator-safe, so it holds for any owner.
++//!
++//! Requires `--cfg madsim` (set by `cargo xtask dst`, which sweeps 50 seeds over the
++//! `#[madsim::test]` entry point); without it this file compiles to nothing.
++
++#![forbid(unsafe_code)]
++#![cfg(madsim)]
++
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::{mpsc, Arc, Mutex};
++use std::time::Duration;
++
++use rand::seq::SliceRandom;
++use rand::{RngExt, SeedableRng};
++use rand_chacha::ChaCha8Rng;
++use tracing::Dispatch;
++use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
++use wyrd_custodian::{DurabilityTelemetry, ExporterConfig};
++use wyrd_dst::dst_campaign_test;
++
++/// The SDK's first and last line when it releases a provider (`opentelemetry_sdk` 0.33.1,
++/// `SdkMeterProviderInner::drop`).
++const DROP_STARTED: &str = "MeterProvider.Drop";
++const DROP_COMPLETED: &str = "MeterProvider.Drop.ShutdownCompleted";
++
++/// One handle the campaign drops.
++enum Held {
++    Telemetry(DurabilityTelemetry),
++    Dispatch(Dispatch),
++}
++
++/// What one drop ran.
++struct Dropped {
++    /// The handle was a `DurabilityTelemetry` clone, not a dispatch.
++    telemetry: bool,
++    /// It was the last `DurabilityTelemetry` clone alive.
++    last_handle: bool,
++    /// The OpenTelemetry log events its drop emitted.
++    events: Vec<&'static str>,
++}
++
++/// Passes on the names of the OpenTelemetry SDK's own log events.
++struct SdkEvents(mpsc::Sender<&'static str>);
++
++impl<S: tracing::Subscriber> Layer<S> for SdkEvents {
++    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
++        if event.metadata().target().starts_with("opentelemetry") {
++            let _ = self.0.send(event.metadata().name());
++        }
++    }
++}
++
++/// The OpenTelemetry log events `run` emitted, captured by a dispatch scoped around it. A
++/// release runs on the thread, and here in the task, that drops the provider's last handle.
++fn sdk_events_during(run: impl FnOnce()) -> Vec<&'static str> {
++    let (tx, rx) = mpsc::channel();
++    let recorder = Dispatch::new(tracing_subscriber::registry().with(SdkEvents(tx)));
++    tracing::dispatcher::with_default(&recorder, run);
++    rx.try_iter().collect()
++}
++
++/// The probe counter's total on the provider's Prometheus surface.
++fn recorded(telemetry: &DurabilityTelemetry) -> u64 {
++    let exposition = telemetry.gather_prometheus().expect("a Prometheus surface");
++    exposition
++        .lines()
++        .filter(|line| line.starts_with("dst_release_probe_total"))
++        .filter_map(|line| line.rsplit_once(char::is_whitespace))
++        .filter_map(|(_, value)| value.trim().parse::<f64>().ok())
++        .map(|value| value as u64)
++        .sum()
++}
++
++async fn prop_released_once_inside_the_simulator(rng: &mut ChaCha8Rng) {
++    let telemetry = DurabilityTelemetry::new(ExporterConfig::Prometheus)
++        .expect("a Prometheus provider builds inside the simulator");
++    let dispatches = [
++        telemetry.metrics_dispatch(),
++        Dispatch::new(tracing_subscriber::registry().with(telemetry.metrics_layer())),
++    ];
++
++    // 1. Simulated writers, each through one of the two dispatch shapes.
++    let mut expected = 0_u64;
++    let mut writers = Vec::new();
++    for _ in 0..rng.random_range(2..=6) {
++        let dispatch = dispatches[rng.random_range(0..dispatches.len())].clone();
++        let amount = rng.random_range(1..=9_u64);
++        let delays: Vec<u64> = (0..rng.random_range(1..=4))
++            .map(|_| rng.random_range(0..50))
++            .collect();
++        expected += amount * delays.len() as u64;
++        writers.push(madsim::task::spawn(async move {
++            for delay in delays {
++                madsim::time::sleep(Duration::from_millis(delay)).await;
++                tracing::dispatcher::with_default(&dispatch, || {
++                    tracing::info!(monotonic_counter.dst_release_probe = amount);
++                });
++            }
++        }));
++    }
++    for writer in writers {
++        writer.await.unwrap();
++    }
++    assert_eq!(
++        recorded(&telemetry),
++        expected,
++        "the counts recorded through the dispatches did not all reach the provider"
++    );
++
++    // 2. Every handle goes, each in its own task after a seed-drawn delay.
++    let clones = rng.random_range(0..=3);
++    let mut held: Vec<Held> = dispatches.into_iter().map(Held::Dispatch).collect();
++    held.extend((0..clones).map(|_| Held::Telemetry(telemetry.clone())));
++    held.push(Held::Telemetry(telemetry));
++    held.shuffle(rng);
++    let live = Arc::new(AtomicUsize::new(clones + 1));
++    let dropped = Arc::new(Mutex::new(Vec::new()));
++    let mut droppers = Vec::new();
++    for handle in held {
++        let delay = rng.random_range(0..50);
++        let live = Arc::clone(&live);
++        let dropped = Arc::clone(&dropped);
++        droppers.push(madsim::task::spawn(async move {
++            madsim::time::sleep(Duration::from_millis(delay)).await;
++            // No await from the count to the drop, and the simulator runs one task at a time,
++            // so `last_handle` is exact.
++            let (telemetry, last_handle) = match &handle {
++                Held::Telemetry(_) => (true, live.fetch_sub(1, Ordering::SeqCst) == 1),
++                Held::Dispatch(_) => (false, false),
++            };
++            let events = sdk_events_during(|| match handle {
++                Held::Telemetry(telemetry) => drop(telemetry),
++                Held::Dispatch(dispatch) => drop(dispatch),
++            });
++            dropped.lock().unwrap().push(Dropped {
++                telemetry,
++                last_handle,
++                events,
++            });
++        }));
++    }
++    for dropper in droppers {
++        dropper.await.unwrap();
++    }
++
++    // 3. Every drop returned, and between them they ran the release exactly once, completely.
++    let dropped = dropped.lock().unwrap();
++    let releases: Vec<&Dropped> = dropped.iter().filter(|d| !d.events.is_empty()).collect();
++    assert_eq!(
++        releases.len(),
++        1,
++        "the provider's release ran in {} drops, not exactly one",
++        releases.len()
++    );
++    let release = releases[0];
++    let which = match (release.telemetry, release.last_handle) {
++        (true, true) => "the last DurabilityTelemetry",
++        (true, false) => "a DurabilityTelemetry that was not the last",
++        (false, _) => "a dispatch",
++    };
++    for line in [DROP_STARTED, DROP_COMPLETED] {
++        assert_eq!(
++            release.events.iter().filter(|name| **name == line).count(),
++            1,
++            "the release, run by the drop of {which}, did not log `{line}` exactly once: {:?}",
++            release.events
++        );
++    }
++}
++
++/// A fresh ChaCha RNG seeded from the madsim run seed, so a failing seed replays the same
++/// writers, clones and drop order (ADR-0009).
++fn rand_seed() -> ChaCha8Rng {
++    ChaCha8Rng::seed_from_u64(madsim::runtime::Handle::current().seed())
++}
++
++dst_campaign_test! {
++    async fn telemetry_provider_released_once_inside_the_simulator() {
++        prop_released_once_inside_the_simulator(&mut rand_seed()).await;
++    }
++}
+diff --git a/crates/telemetry/src/lib.rs b/crates/telemetry/src/lib.rs
+index b48f533..31704c2 100644
+--- a/crates/telemetry/src/lib.rs
++++ b/crates/telemetry/src/lib.rs
+@@ -24,7 +24,11 @@
+ 
+ #![forbid(unsafe_code)]
+ 
++use std::sync::{Arc, Weak};
++
++use opentelemetry::metrics::noop::NoopMeterProvider;
+ use opentelemetry::metrics::{Meter, MeterProvider};
++use opentelemetry::InstrumentationScope;
+ use opentelemetry_otlp::{MetricExporter, WithExportConfig};
+ use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
+ use prometheus::Encoder;
+@@ -75,9 +79,28 @@ impl ExporterConfig {
+ /// export surface(s), plus the Prometheus registry (when a Prometheus surface is
+ /// configured) for in-process read-back. Named `DurabilityTelemetry` for the M3
+ /// consumer it was extracted from; the request/capacity planes share the same handle.
++///
++/// **These handles are the provider's only owners (#1264).** Every clone shares one provider,
++/// and the last clone to drop releases it. The release shuts the readers down, sends the final
++/// OTLP export and logs the SDK's drop lines, all on the dropping thread, before the drop
++/// returns. A [`metrics_layer`](Self::metrics_layer) bridge holds a [`WeakMeterProvider`]
++/// instead, so neither the layer nor any `tracing` dispatch built over it keeps the provider
++/// alive or releases it.
++///
++/// That split keeps the release out of `tracing`'s dispatcher registry. `tracing-core` 0.1.36
++/// drops dispatch handles while it holds the registry lock. To rebuild callsite interest it
++/// upgrades every registered dispatch to a temporary handle, and if another thread drops its own
++/// handle meanwhile, the temporary is the last one (tokio-rs/tracing#3269, #3644). Releasing a
++/// provider logs through `tracing`, and the first event from a callsite registers it under that
++/// same lock. So a release that ran in that drop waited forever on a lock its own thread held. A
++/// dispatch can still be dropped there, but dropping one no longer releases anything. `tracing`
++/// never holds or drops a `DurabilityTelemetry`, because it is not a subscriber. Keep it out of
++/// any layer, and hold it beside the dispatch.
+ #[derive(Clone)]
+ pub struct DurabilityTelemetry {
+-    provider: SdkMeterProvider,
++    /// The provider's only owning references. The `SdkMeterProvider` is never cloned out of the
++    /// `Arc`, because a clone would be a second owner, and its drop could release the provider.
++    provider: Arc<SdkMeterProvider>,
+     registry: Option<prometheus::Registry>,
+ }
+ 
+@@ -110,7 +133,7 @@ impl DurabilityTelemetry {
+         }
+ 
+         Ok(Self {
+-            provider: builder.build(),
++            provider: Arc::new(builder.build()),
+             registry,
+         })
+     }
+@@ -124,11 +147,16 @@ impl DurabilityTelemetry {
+     /// `tracing` subscriber so a `tracing` metric event (e.g.
+     /// `monotonic_counter.custodian_active = 1`) becomes an OTel counter, dual-
+     /// exported through this provider's readers.
+-    pub fn metrics_layer<S>(&self) -> MetricsLayer<S, SdkMeterProvider>
++    ///
++    /// The layer records into this handle's provider but does not keep it alive (#1264). It
++    /// exports while any clone of this handle lives. After the last clone is dropped, it records
++    /// into a released provider, which exports nothing. So hold a handle for as long as the
++    /// layer's metrics must reach an export surface, as every role does for its whole life.
++    pub fn metrics_layer<S>(&self) -> MetricsLayer<S, WeakMeterProvider>
+     where
+         S: tracing::Subscriber + for<'span> tracing_subscriber::registry::LookupSpan<'span>,
+     {
+-        MetricsLayer::new(self.provider.clone())
++        MetricsLayer::new(WeakMeterProvider(Arc::downgrade(&self.provider)))
+     }
+ 
+     /// A **metrics-only** `tracing` [`Dispatch`](tracing::Dispatch) over this handle's
+@@ -155,6 +183,9 @@ impl DurabilityTelemetry {
+     /// `fmt` layer in would only echo every metric onto stderr as a second log row — one
+     /// extra line per request on a hot path. Everything else a role logs keeps going to the
+     /// process-global subscriber (#527), untouched.
++    ///
++    /// Like the [`metrics_layer`](Self::metrics_layer) it carries, the dispatch does not keep
++    /// the provider alive. Hold this handle for as long as the dispatch must export.
+     pub fn metrics_dispatch(&self) -> tracing::Dispatch {
+         tracing::Dispatch::new(tracing_subscriber::registry().with(self.metrics_layer()))
+     }
+@@ -181,6 +212,26 @@ impl DurabilityTelemetry {
+     }
+ }
+ 
++/// The provider handle a [`metrics_layer`](DurabilityTelemetry::metrics_layer) carries. It
++/// makes meters from the provider while a [`DurabilityTelemetry`] handle keeps it alive. It owns
++/// nothing, so dropping the layer, or a dispatch the layer is composed into, never releases the
++/// provider (#1264).
++#[derive(Clone, Debug)]
++pub struct WeakMeterProvider(Weak<SdkMeterProvider>);
++
++impl MeterProvider for WeakMeterProvider {
++    /// A meter from the live provider. `tracing-opentelemetry` calls this once, from
++    /// `MetricsLayer::new`, while [`metrics_layer`](DurabilityTelemetry::metrics_layer) holds a
++    /// handle. So the owner it upgrades to here is never the last one. Once the provider is
++    /// released, the answer is a no-op meter, as the SDK gives for a provider it has shut down.
++    fn meter_with_scope(&self, scope: InstrumentationScope) -> Meter {
++        match self.0.upgrade() {
++            Some(provider) => provider.meter_with_scope(scope),
++            None => NoopMeterProvider::new().meter_with_scope(scope),
++        }
++    }
++}
++
+ /// Errors raised while wiring or flushing the telemetry seam.
+ #[derive(Debug, Clone)]
+ pub enum TelemetryError {
+@@ -203,3 +254,97 @@ impl std::fmt::Display for TelemetryError {
+ }
+ 
+ impl std::error::Error for TelemetryError {}
++
++#[cfg(test)]
++mod tests {
++    use std::sync::mpsc;
++
++    use tracing_subscriber::layer::{Context, Layer};
++
++    use super::*;
++
++    /// Passes on the names of the OpenTelemetry crates' own log events.
++    struct SdkEvents(mpsc::Sender<&'static str>);
++
++    impl<S: tracing::Subscriber> Layer<S> for SdkEvents {
++        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
++            if event.metadata().target().starts_with("opentelemetry") {
++                let _ = self.0.send(event.metadata().name());
++            }
++        }
++    }
++
++    /// The OpenTelemetry log events `run` emitted on this thread, which is where a provider
++    /// release runs: on the thread that drops its last handle.
++    fn sdk_events_during(run: impl FnOnce()) -> Vec<&'static str> {
++        let (tx, rx) = mpsc::channel();
++        let recorder = tracing::Dispatch::new(tracing_subscriber::registry().with(SdkEvents(tx)));
++        tracing::dispatcher::with_default(&recorder, run);
++        rx.try_iter().collect()
++    }
++
++    /// The forced race under the dispatcher lock is in `tests/meter_drop_under_dispatch_rebuild.rs`.
++    /// This pins the ownership that makes it safe. A dispatch never releases the provider, even
++    /// when it outlives every handle. The last handle does, completely, before its drop returns.
++    #[test]
++    fn only_the_last_telemetry_handle_releases_the_provider() {
++        let telemetry = DurabilityTelemetry::new(ExporterConfig::Prometheus).expect("telemetry");
++        let spare = telemetry.clone();
++        let dispatch = telemetry.metrics_dispatch();
++        let composed =
++            tracing::Dispatch::new(tracing_subscriber::registry().with(telemetry.metrics_layer()));
++        tracing::dispatcher::with_default(&dispatch, || {
++            tracing::info!(monotonic_counter.weak_layer_probe = 2_u64);
++        });
++        let exposition = telemetry.gather_prometheus().expect("prometheus surface");
++        assert!(
++            exposition.contains("weak_layer_probe"),
++            "the bridge did not record into the handle's provider:\n{exposition}"
++        );
++
++        let seen = sdk_events_during(|| drop(spare));
++        assert!(
++            seen.is_empty(),
++            "a handle that was not the last released the provider: {seen:?}"
++        );
++
++        let seen = sdk_events_during(|| drop(telemetry));
++        assert!(
++            seen.contains(&"MeterProvider.Drop")
++                && seen.contains(&"MeterProvider.Drop.ShutdownCompleted"),
++            "the last handle's drop did not release the provider before returning, with two \
++             dispatches still alive; SDK events seen: {seen:?}"
++        );
++
++        let seen = sdk_events_during(|| {
++            drop(dispatch);
++            drop(composed);
++        });
++        assert!(
++            seen.is_empty(),
++            "dropping a dispatch ran the SDK's release: {seen:?}"
++        );
++    }
++
++    /// Asked for a meter after the release, the layer's handle does not revive the provider:
++    /// it answers with a no-op meter, and nothing of the SDK's runs.
++    #[test]
++    fn a_released_provider_answers_with_a_no_op_meter() {
++        let telemetry = DurabilityTelemetry::new(ExporterConfig::Prometheus).expect("telemetry");
++        let handle = WeakMeterProvider(Arc::downgrade(&telemetry.provider));
++        drop(telemetry);
++
++        let seen = sdk_events_during(|| {
++            let counter = handle.meter(SCOPE).u64_counter("after_release").build();
++            counter.add(1, &[]);
++        });
++        assert!(
++            seen.contains(&"NoopMeterProvider.MeterCreation"),
++            "the released provider's handle did not answer with a no-op meter: {seen:?}"
++        );
++        assert!(
++            !seen.iter().any(|name| name.starts_with("MeterProvider.")),
++            "the released provider's handle ran the SDK's provider code: {seen:?}"
++        );
++    }
++}
+diff --git a/crates/telemetry/tests/meter_drop_under_dispatch_rebuild.rs b/crates/telemetry/tests/meter_drop_under_dispatch_rebuild.rs
+new file mode 100644
+index 0000000..ae908e4
+--- /dev/null
++++ b/crates/telemetry/tests/meter_drop_under_dispatch_rebuild.rs
+@@ -0,0 +1,287 @@
++//! A meter provider's last release must not run inside `tracing`'s dispatcher registry (#1264).
++//!
++//! `tracing-core` 0.1.36 holds its dispatcher-list lock while it rebuilds callsite interest, and
++//! inside that rebuild it upgrades every registered dispatch to a temporary handle (`callsite.rs`,
++//! `register_dispatch` and `Rebuilder::for_each`). If another thread drops its own handle
++//! meanwhile, the temporary is the last one, and dropping it drops every layer of that dispatch
++//! under the lock. If one of those layers is the last owner of a meter provider, the OpenTelemetry
++//! SDK logs as the provider goes (`MeterProvider.Drop`, then its shutdown lines). The first time
++//! such a callsite fires in a process it registers itself, which takes the same lock for reading.
++//! The thread then waits on itself, and every thread that touches `tracing` queues behind it.
++//!
++//! A random create/drop loop practically never hits that window, so this test forces it. A `Gate`
++//! layer parks the registering thread inside the rebuild, holding the temporary, while a second
++//! thread drops the last user-held handle to the dispatch the provider's bridge is composed into.
++//! The gate then lets the rebuild go on, and the temporary goes last, under the lock. The
++//! registration must come back, and the provider must still be released completely: the SDK's
++//! drop lines have to arrive.
++//!
++//! The race runs in a child process: this binary, re-run on this one test with [`SCENARIO_ENV`]
++//! set. A deadlocked thread never sees a panic, so the child's watchdog ends the child with
++//! `process::exit`. The parent never touches the race and turns that exit into an ordinary test
++//! failure. The child is also the only process the race runs in, and nothing in it drops a
++//! provider first. An earlier drop would register the drop callsites, and then a release under
++//! the lock would take no lock and pass for the wrong reason.
++
++#![forbid(unsafe_code)]
++
++use std::io::Write as _;
++use std::process::{Command, Stdio};
++use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
++use std::sync::{mpsc, Arc, Barrier, Mutex};
++use std::thread::{self, ThreadId};
++use std::time::{Duration, Instant};
++
++use tracing::subscriber::Interest;
++use tracing::{Dispatch, Event, Metadata, Subscriber};
++use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
++use wyrd_telemetry::{DurabilityTelemetry, ExporterConfig};
++
++/// Set in the child process, which runs the race instead of supervising it.
++const SCENARIO_ENV: &str = "WYRD_TELEMETRY_1264_SCENARIO";
++
++/// This test's own name, so the child can be told to run it alone.
++const TEST_NAME: &str = "a_provider_release_inside_a_dispatcher_rebuild_does_not_deadlock";
++
++/// The child prints this once every check has passed. The parent requires it, so a child that
++/// ran no test at all (a renamed test the filter no longer matches) cannot pass.
++const SCENARIO_DONE: &str = "meter-drop race: registration returned, provider released";
++
++/// How long the child's registration may take before its watchdog calls it a deadlock. A healthy
++/// registration returns in milliseconds.
++///
++/// This and the two bounds below are read on the std monotonic clock (`Instant`, `recv_timeout`).
++/// They decide only when the test stops waiting, never a correctness lifecycle (ADR-0009).
++const WATCHDOG: Duration = Duration::from_secs(5);
++
++/// How long the parent waits for the child, a backstop behind the child's own watchdog.
++const CHILD_DEADLINE: Duration = Duration::from_secs(10);
++
++/// How long, once the registration is back, the provider's release may still take to finish.
++const RELEASE_WAIT: Duration = Duration::from_secs(2);
++
++/// The SDK's first and last line when it drops a provider (`opentelemetry_sdk` 0.33.1,
++/// `SdkMeterProviderInner::drop`).
++const DROP_STARTED: &str = "MeterProvider.Drop";
++const DROP_COMPLETED: &str = "MeterProvider.Drop.ShutdownCompleted";
++
++/// Where the race got to, so the watchdog can say which step hung.
++const STAGE_SETUP: u8 = 0;
++const STAGE_REGISTERING: u8 = 1;
++const STAGE_GATE_ENTERED: u8 = 2;
++const STAGE_LAST_HANDLE_DROPPED: u8 = 3;
++const STAGE_REGISTERED: u8 = 4;
++
++#[test]
++fn a_provider_release_inside_a_dispatcher_rebuild_does_not_deadlock() {
++    if std::env::var_os(SCENARIO_ENV).is_some() {
++        race();
++        return;
++    }
++
++    let mut child = Command::new(std::env::current_exe().expect("this test binary"))
++        .args([TEST_NAME, "--exact", "--nocapture", "--test-threads=1"])
++        .env(SCENARIO_ENV, "1")
++        .stdout(Stdio::piped())
++        .stderr(Stdio::piped())
++        .spawn()
++        .expect("re-run this test in a child process");
++    let deadline = Instant::now() + CHILD_DEADLINE;
++    let status = loop {
++        if let Some(status) = child.try_wait().expect("the child's status") {
++            break Some(status);
++        }
++        if Instant::now() >= deadline {
++            let _ = child.kill();
++            break None;
++        }
++        thread::sleep(Duration::from_millis(20));
++    };
++    let output = child.wait_with_output().expect("the child's output");
++    let stdout = String::from_utf8_lossy(&output.stdout);
++    let stderr = String::from_utf8_lossy(&output.stderr);
++    // Indented, so the child's own libtest summary is not read as this binary's.
++    let report: String = stdout
++        .lines()
++        .chain(stderr.lines())
++        .map(|line| format!("    | {line}\n"))
++        .collect();
++    match status {
++        Some(status) if status.success() => assert!(
++            stdout.contains(SCENARIO_DONE),
++            "the child exited cleanly without running the race:\n{report}"
++        ),
++        Some(status) => panic!("the race failed in its child process ({status}):\n{report}"),
++        None => panic!(
++            "the race's child process was still running after {CHILD_DEADLINE:?} and was \
++             killed:\n{report}"
++        ),
++    }
++}
++
++/// State shared by the gate, the registering thread and the dropping thread.
++struct Shared {
++    /// Set by the registering thread just before it registers. The gate parks the first rebuild
++    /// call that sees it set, and clears it.
++    armed: AtomicBool,
++    /// The gate and the dropping thread meet here once the gate holds the rebuild.
++    entered: Barrier,
++    /// They meet again once the dropping thread has dropped its handle.
++    dropped: Barrier,
++    /// True while the registering thread is inside `Dispatch::new`.
++    registering: AtomicBool,
++    /// Which thread dropped the gate, and whether that thread was inside `Dispatch::new` then.
++    gate_dropped: Mutex<Option<(ThreadId, bool)>>,
++    stage: AtomicU8,
++}
++
++/// A layer that, once armed, holds the dispatcher rebuild until the last user-held handle to its
++/// own dispatch is gone. It sits beside the metrics bridge in one subscriber, so it is dropped in
++/// the same drop as the bridge, and its `Drop` records where that happened.
++struct Gate(Arc<Shared>);
++
++impl<S: Subscriber> Layer<S> for Gate {
++    fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
++        if self.0.armed.swap(false, Ordering::SeqCst) {
++            self.0.stage.store(STAGE_GATE_ENTERED, Ordering::SeqCst);
++            self.0.entered.wait();
++            self.0.dropped.wait();
++        }
++        Interest::always()
++    }
++}
++
++impl Drop for Gate {
++    fn drop(&mut self) {
++        let here = (
++            thread::current().id(),
++            self.0.registering.load(Ordering::SeqCst),
++        );
++        if let Ok(mut slot) = self.0.gate_dropped.lock() {
++            *slot = Some(here);
++        }
++    }
++}
++
++/// Passes on the names of the OpenTelemetry SDK's own log events.
++struct SdkEvents(mpsc::Sender<&'static str>);
++
++impl<S: Subscriber> Layer<S> for SdkEvents {
++    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
++        if event.metadata().target().starts_with("opentelemetry") {
++            let _ = self.0.send(event.metadata().name());
++        }
++    }
++}
++
++/// The race itself, run alone in the child process.
++fn race() {
++    let shared = Arc::new(Shared {
++        armed: AtomicBool::new(false),
++        entered: Barrier::new(2),
++        dropped: Barrier::new(2),
++        registering: AtomicBool::new(false),
++        gate_dropped: Mutex::new(None),
++        stage: AtomicU8::new(STAGE_SETUP),
++    });
++
++    // The watchdog. It exits the process: a deadlocked thread never observes a panic.
++    let (done_tx, done_rx) = mpsc::channel::<()>();
++    let watched = Arc::clone(&shared);
++    let watchdog = thread::spawn(move || {
++        if done_rx.recv_timeout(WATCHDOG).is_err() {
++            let stage = match watched.stage.load(Ordering::SeqCst) {
++                STAGE_SETUP => "setting up",
++                STAGE_REGISTERING => "registering, the gate not yet entered",
++                STAGE_GATE_ENTERED => "the gate holds the rebuild, the handle not yet dropped",
++                STAGE_LAST_HANDLE_DROPPED => {
++                    "the last user handle is dropped and the registration never returned: the \
++                     meter provider was released under the dispatcher lock and deadlocked"
++                }
++                _ => "registered, but the race did not finish",
++            };
++            // Straight to the handle, past libtest's capture.
++            let _ = writeln!(
++                std::io::stderr(),
++                "watchdog: no progress after {WATCHDOG:?} ({stage})"
++            );
++            std::process::exit(1);
++        }
++    });
++
++    // The SDK's own log lines, from whichever thread releases the provider: no thread here has a
++    // scoped default while it could, so the global one sees them all.
++    let (sdk_tx, sdk_rx) = mpsc::channel();
++    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(SdkEvents(sdk_tx)))
++        .expect("the race's process installs the only global subscriber");
++
++    // 1. A real provider, bridged into a dispatch next to the gate. One metric event under the
++    //    dispatch registers a callsite, so the rebuild below has one to visit, and proves the
++    //    bridge records into this provider.
++    let telemetry = DurabilityTelemetry::new(ExporterConfig::Prometheus).expect("telemetry");
++    let d1 = Dispatch::new(
++        tracing_subscriber::registry()
++            .with(telemetry.metrics_layer())
++            .with(Gate(Arc::clone(&shared))),
++    );
++    tracing::dispatcher::with_default(&d1, || {
++        tracing::info!(monotonic_counter.meter_drop_probe = 1_u64);
++    });
++    let exposition = telemetry.gather_prometheus().expect("prometheus surface");
++    assert!(
++        exposition.contains("meter_drop_probe"),
++        "the bridge did not record into the provider:\n{exposition}"
++    );
++    // The handle goes first; the dispatch outlives it.
++    drop(telemetry);
++
++    // 2. Another thread owns the dispatch. It drops it while the gate holds the rebuild.
++    let dropper_shared = Arc::clone(&shared);
++    let dropper = thread::spawn(move || {
++        dropper_shared.entered.wait();
++        drop(d1);
++        dropper_shared
++            .stage
++            .store(STAGE_LAST_HANDLE_DROPPED, Ordering::SeqCst);
++        dropper_shared.dropped.wait();
++    });
++
++    // 3. Register a new dispatch. The rebuild upgrades `d1` to a temporary, the gate parks it,
++    //    the other thread drops `d1`, and the temporary is dropped last, under the lock.
++    shared.stage.store(STAGE_REGISTERING, Ordering::SeqCst);
++    shared.registering.store(true, Ordering::SeqCst);
++    shared.armed.store(true, Ordering::SeqCst);
++    let _d2 = Dispatch::new(tracing_subscriber::registry());
++    shared.registering.store(false, Ordering::SeqCst);
++    shared.stage.store(STAGE_REGISTERED, Ordering::SeqCst);
++
++    dropper.join().expect("dropping thread");
++    let _ = done_tx.send(());
++    watchdog.join().expect("watchdog");
++
++    // The forced timing happened: the subscriber holding the bridge was dropped by this thread
++    // from inside `Dispatch::new`, under the dispatcher lock.
++    let gate_dropped = *shared.gate_dropped.lock().expect("gate record");
++    assert_eq!(
++        gate_dropped,
++        Some((thread::current().id(), true)),
++        "the dispatch was not dropped inside the registration, so the race was not forced"
++    );
++
++    // And the provider was not leaked to get there: its release ran to the end.
++    let deadline = Instant::now() + RELEASE_WAIT;
++    let mut seen = Vec::new();
++    while !seen.contains(&DROP_COMPLETED) {
++        match sdk_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
++            Ok(name) => seen.push(name),
++            Err(_) => break,
++        }
++    }
++    assert!(
++        seen.contains(&DROP_STARTED) && seen.contains(&DROP_COMPLETED),
++        "the provider's release did not finish within {RELEASE_WAIT:?} of the registration; \
++         SDK events seen: {seen:?}"
++    );
++
++    println!("{SCENARIO_DONE}");
++}

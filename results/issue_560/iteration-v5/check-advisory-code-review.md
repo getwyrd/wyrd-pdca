@@ -1,0 +1,5 @@
+- NEEDS-HUMAN [impl] — `crates/dst/tests/network.rs:1720`: The new late-write reclamation test excludes the overlap it needs to cover. GC stops at 1.5 TTL, before parked writes publish at 2 or 2.25 TTL; each parked chunk's fragments share one publication time (`crates/dst/tests/network.rs:1234`). The reclamation assertions then run another GC pass only after every write has landed (`crates/dst/tests/network.rs:1907`). This cannot detect GC reclaiming early fragments and retiring their chunk's pending entry before remaining fragments arrive, leaving those late bytes without reclamation evidence. Add a seeded case with staggered fragment publications within a chunk and GC active through the late arrivals; assert no object publication and that every late fragment remains evidenced or is reclaimed. This confirms the test gap recorded in the frozen T4 review; it is not an independently reproduced production failure.
+
+No additional production correctness defects or reuse, simplification, or efficiency findings identified. Reviewed the target source and frozen gate evidence; tests were not rerun.
+
+<!-- pdca:leaf-complete -->

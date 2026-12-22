@@ -1,0 +1,7 @@
+Assets: chunk fragments, metadata/namespace, commit authority and pending leases (§14.1); boundaries: gateway/core to D servers and zonal metadata, and writer to custodian reclamation (§14.2).
+
+- NEEDS-HUMAN [impl] — `crates/core/tests/buffered_lease_renewal.rs:176`, `crates/core/src/write.rs:315`: Missing seeded abuse-case coverage for buffered renewal racing reclamation. The new loop renews leases while other fragment writes can remain in flight, but the added tests use single-fragment chunks and synchronous FsChunkStore/redb operations under `pollster`, with no concurrent sweep. Existing DST helper calls use a fixed clock (`crates/dst/tests/network.rs:354`, `crates/dst/tests/custodian.rs:601`), so they never reach renewal. Add seeded Tier-0 coverage using one advancing clock and interleaving chunk completion, renewal and reclamation; assert that referenced fragments survive, expired/swept leases cannot publish, and failed writes remain reclaimable. This is the missing evidence for §14.5 “Premature GC” and “Torn write / half-commit observable,” and §§14.6–14.7 (ADR-0009, ADR-0011, ADR-0015).
+
+No additional defence weakening identified by inspection. Frozen C4-ci evidence reports the buffered and streaming lapse tests passing, and C4-verify confirms the renewal regression is red before the fix and green after it. The frozen T4 review independently reports the same coverage gap. No build or tests were run for this review.
+
+<!-- pdca:leaf-complete -->
