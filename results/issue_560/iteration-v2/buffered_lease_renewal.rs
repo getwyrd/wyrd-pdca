@@ -1,0 +1,311 @@
+//! Issue #560: a buffered create whose data phase outlasts the pending-lease TTL while it keeps
+//! making progress must still commit, and one that stalls must stop and fail closed.
+//!
+//! The whole-object helpers (`write::write_new_object` / `write::write_new_object_placed`, which
+//! back `wyrd put`) used to stamp every chunk's lease once, at `now + ttl`, write every fragment,
+//! and only then commit through the lease-conditional create (#490), evaluated at the commit
+//! instant. Nothing extended the leases in between, so any data phase longer than the TTL
+//! committed over a lapsed lease and answered `Conflict`, however steadily it progressed, and a
+//! retry failed the same way. They now keep their leases by the streaming path's rule: each chunk
+//! is leased from its own write time, and the in-flight leases are renewed a TTL ahead of the
+//! clock once half a TTL has passed since they were last stamped.
+//!
+//! The backend here is slow: every fragment write advances one shared logical clock (the clock
+//! the helper reads through `now_fn`), as a slow D server would. Under `EcScheme::None` each
+//! chunk is one fragment, so each fragment write completes one chunk, the progress point the
+//! lease rule counts.
+//!
+//! BINDING assertions:
+//!  * **progress keeps the leases** — eight chunks, each a quarter TTL apart (two TTLs of data
+//!    phase in all), commit through both helpers; the object reads back byte-identical and its
+//!    pending entries are released;
+//!  * **a stall stops the write** — when the first chunk's write takes a full TTL, the next
+//!    renewal finds its lease lapsed, the write stops there (no further fragment is written),
+//!    the create answers `Conflict`, nothing is published, the lapsed lease is not revived, and
+//!    the sweep reclaims what was left.
+
+#![forbid(unsafe_code)]
+
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use pollster::block_on;
+use wyrd_chunkstore_fs::FsChunkStore;
+use wyrd_core::metadata::{self, EcScheme, PendingEntry};
+use wyrd_core::placement::Topology;
+use wyrd_core::{read, write};
+use wyrd_metadata_redb::RedbMetadataStore;
+use wyrd_traits::{
+    ChunkId, ChunkStore, CommitOutcome, FragmentId, Health, MetadataStore, PlacementChunkStore,
+    Result,
+};
+
+const ROOT: u64 = 0;
+/// The pending-lease lifetime the helpers stamp.
+const TTL: u64 = 30_000;
+/// Logical time one fragment write takes on the slow backend: a quarter TTL, inside the
+/// half-TTL bound between progress points that keeps a writer's leases live.
+const STEP: u64 = TTL / 4;
+/// Chunk size and chunk count: eight one-fragment chunks, so the data phase takes
+/// `CHUNKS * STEP` = two TTLs of logical time.
+const CHUNK: usize = 16;
+const CHUNKS: usize = 8;
+const KEY: &str = "slow";
+
+/// The object body: exactly [`CHUNKS`] chunks of [`CHUNK`] bytes.
+fn payload() -> Vec<u8> {
+    (0..CHUNK * CHUNKS).map(|i| i as u8).collect()
+}
+
+/// A fresh chunk-id minter starting just above `base`.
+fn ids_from(base: u128) -> impl FnMut() -> ChunkId {
+    let mut n = base;
+    move || {
+        n += 1;
+        n
+    }
+}
+
+/// A slow backend over a real [`FsChunkStore`]: every fragment write advances the shared logical
+/// clock by the time it takes, the first by `first` and every later one by `step`, and the
+/// writes are counted.
+struct SlowChunks {
+    inner: FsChunkStore,
+    clock: Arc<AtomicU64>,
+    first: u64,
+    step: u64,
+    puts: AtomicUsize,
+}
+
+impl SlowChunks {
+    fn puts(&self) -> usize {
+        self.puts.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl ChunkStore for SlowChunks {
+    async fn put_fragment(
+        &self,
+        id: FragmentId,
+        fragment: Bytes,
+        deadline_millis: Option<u64>,
+    ) -> Result<()> {
+        let took = if self.puts.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.first
+        } else {
+            self.step
+        };
+        self.inner
+            .put_fragment(id, fragment, deadline_millis)
+            .await?;
+        self.clock.fetch_add(took, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn get_fragment(&self, id: FragmentId) -> Result<Option<Bytes>> {
+        self.inner.get_fragment(id).await
+    }
+
+    async fn list_fragments(&self) -> Result<Vec<FragmentId>> {
+        self.inner.list_fragments().await
+    }
+
+    async fn delete_fragment(&self, id: FragmentId) -> Result<()> {
+        self.inner.delete_fragment(id).await
+    }
+
+    async fn health(&self) -> Result<Health> {
+        self.inner.health().await
+    }
+}
+
+impl PlacementChunkStore for SlowChunks {}
+
+/// A redb store, a slow backend whose first fragment write takes `first` and every later one
+/// `step`, and the logical clock both share, starting at 0.
+fn backends(
+    first: u64,
+    step: u64,
+) -> (
+    RedbMetadataStore,
+    SlowChunks,
+    Arc<AtomicU64>,
+    tempfile::TempDir,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(0));
+    let chunks = SlowChunks {
+        inner: FsChunkStore::open(dir.path().join("frags")).unwrap(),
+        clock: Arc::clone(&clock),
+        first,
+        step,
+        puts: AtomicUsize::new(0),
+    };
+    let meta = RedbMetadataStore::in_memory().unwrap();
+    (meta, chunks, clock, dir)
+}
+
+/// The helper's `now_fn`: a read of the shared logical clock (`Fn + Send + Sync`).
+fn reader(clock: &Arc<AtomicU64>) -> impl Fn() -> u64 + Send + Sync {
+    let clock = Arc::clone(clock);
+    move || clock.load(Ordering::SeqCst)
+}
+
+/// What a create that kept its leases must leave: the object published and byte-identical, and
+/// its pending entries released.
+async fn assert_published(meta: &RedbMetadataStore, chunks: &SlowChunks, clock: &AtomicU64) {
+    assert!(
+        clock.load(Ordering::SeqCst) >= 2 * TTL,
+        "the data phase ran two TTLs of logical time, so a single stamp could not have covered it"
+    );
+    assert_eq!(chunks.puts(), CHUNKS, "one fragment write per chunk");
+    assert_eq!(
+        read::read_path(meta, chunks, ROOT, KEY)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(&payload()[..]),
+        "the committed object reads back byte-identical"
+    );
+    assert!(
+        meta.scan(b"pending:").await.unwrap().is_empty(),
+        "a winning commit releases every pending entry"
+    );
+}
+
+/// `write_new_object`: eight chunks a quarter TTL apart keep their leases through a two-TTL data
+/// phase and commit.
+#[test]
+fn slow_buffered_create_that_keeps_progressing_commits() {
+    block_on(async {
+        let (meta, chunks, clock, _dir) = backends(STEP, STEP);
+
+        let outcome = write::write_new_object(
+            &meta,
+            &chunks,
+            ROOT,
+            KEY,
+            1,
+            &payload(),
+            CHUNK,
+            EcScheme::None,
+            reader(&clock),
+            TTL,
+            ids_from(100),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            CommitOutcome::Committed,
+            "a buffered create that progresses every quarter TTL must keep its leases live \
+             through the commit — a single stamp at the start lapsed after one TTL"
+        );
+        assert_published(&meta, &chunks, &clock).await;
+    });
+}
+
+/// `write_new_object_placed`, over a one-server topology: the same slow data phase commits.
+#[test]
+fn slow_buffered_placed_create_that_keeps_progressing_commits() {
+    block_on(async {
+        let (meta, chunks, clock, _dir) = backends(STEP, STEP);
+        // A trivial one-server topology: EcScheme::None places a single fragment.
+        let mut topo = Topology::default();
+        topo.register(0, "A");
+
+        let outcome = write::write_new_object_placed(
+            &meta,
+            &chunks,
+            ROOT,
+            KEY,
+            1,
+            &payload(),
+            CHUNK,
+            EcScheme::None,
+            &topo,
+            reader(&clock),
+            TTL,
+            ids_from(200),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            CommitOutcome::Committed,
+            "the placed helper keeps its leases by the same rule"
+        );
+        assert_published(&meta, &chunks, &clock).await;
+    });
+}
+
+/// A stall of a full TTL on the first chunk's write: the renewal before the second chunk finds
+/// the first lease lapsed, so the write stops there and fails closed. Nothing more is written
+/// toward a commit that cannot land, nothing is published, the lapsed lease is not revived, and
+/// the sweep reclaims what the write left.
+#[test]
+fn stalled_buffered_create_stops_at_the_lapsed_lease_and_fails_closed() {
+    block_on(async {
+        let (meta, chunks, clock, _dir) = backends(TTL, STEP);
+
+        let outcome = write::write_new_object(
+            &meta,
+            &chunks,
+            ROOT,
+            KEY,
+            1,
+            &payload(),
+            CHUNK,
+            EcScheme::None,
+            reader(&clock),
+            TTL,
+            ids_from(300),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            CommitOutcome::Conflict,
+            "a stall of a full TTL lapses the lease and the create fails closed"
+        );
+        assert_eq!(
+            chunks.puts(),
+            1,
+            "the write stops at the lapsed lease: no fragment after the stalled chunk is written"
+        );
+        assert_eq!(
+            read::resolve(&meta, ROOT, KEY).await.unwrap(),
+            None,
+            "the refused create publishes nothing under the key"
+        );
+
+        let now = clock.load(Ordering::SeqCst);
+        let pending = meta.scan(b"pending:").await.unwrap();
+        assert!(
+            !pending.is_empty(),
+            "the refused create leaves its leases as leased garbage for the sweep"
+        );
+        for (key, value) in &pending {
+            let entry: PendingEntry = metadata::decode(value).unwrap();
+            assert!(
+                entry.lease_expiry_millis <= now,
+                "a lapsed lease is never revived ({} expires at {} > now {now})",
+                key.escape_ascii(),
+                entry.lease_expiry_millis,
+            );
+        }
+        let reclaimed = write::sweep_expired_leases(&meta, now).await.unwrap();
+        assert_eq!(
+            reclaimed.len(),
+            pending.len(),
+            "the sweep reclaims every lease the refused create left"
+        );
+        assert!(meta.scan(b"pending:").await.unwrap().is_empty());
+    });
+}

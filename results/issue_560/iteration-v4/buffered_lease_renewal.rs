@@ -1,0 +1,508 @@
+//! Issue #560: a buffered create whose data phase outlasts the pending-lease TTL while it keeps
+//! making progress must still commit, and one that stalls must stop and fail closed.
+//!
+//! The whole-object helpers (`write::write_new_object` / `write::write_new_object_placed`, which
+//! back `wyrd put`) used to stamp every chunk's lease once, at `now + ttl`, write every fragment,
+//! and only then commit through the lease-conditional create (#490), evaluated at the commit
+//! instant. Nothing extended the leases in between, so any data phase longer than the TTL
+//! committed over a lapsed lease and answered `Conflict`, however steadily it progressed, and a
+//! retry failed the same way. They now keep their leases by the streaming path's rule: each chunk
+//! is leased as it is dispatched, and as chunks complete the leases are renewed a TTL ahead of
+//! the clock once half a TTL has passed since they were last stamped.
+//!
+//! The backend here is slow: every fragment write advances one shared logical clock (the clock
+//! the helper reads through `now_fn`), as a slow D server would. Under `EcScheme::None` each
+//! chunk is one fragment, so each fragment write completes one chunk, the progress point the
+//! lease rule counts. `FsChunkStore` finishes a write on its first poll, so the chunks complete
+//! one at a time, each a write's worth of logical time after the last.
+//!
+//! BINDING assertions:
+//!  * **progress keeps the leases** — eight chunks, each a quarter TTL apart (two TTLs of data
+//!    phase in all), commit through both helpers; the object reads back byte-identical and its
+//!    pending entries are released;
+//!  * **the bound is half a TTL** — chunks completing one millisecond less than half a TTL apart,
+//!    out of phase with the lease stamp, still commit;
+//!  * **a stall stops the write** — when the first chunk's write takes a full TTL, the renewal at
+//!    that chunk finds its lease lapsed, the write stops there (no further fragment is written),
+//!    the create answers `Conflict`, nothing is published, the lapsed lease is not revived, and
+//!    the sweep reclaims what was left;
+//!  * **a renewal counts only if it lands before the deadline** — a renewal judged in time whose
+//!    batch lands at the earliest lease's expiry may have extended a lease the custodian GC had
+//!    already read as expired, so the write stops there and nothing is published; one that lands a
+//!    millisecond earlier keeps the write going to its commit.
+
+#![forbid(unsafe_code)]
+
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use pollster::block_on;
+use wyrd_chunkstore_fs::FsChunkStore;
+use wyrd_core::metadata::{self, EcScheme, PendingEntry};
+use wyrd_core::placement::Topology;
+use wyrd_core::{read, write};
+use wyrd_metadata_redb::RedbMetadataStore;
+use wyrd_traits::{
+    ChunkId, ChunkStore, CommitOutcome, FragmentId, Health, MetadataStore, PlacementChunkStore,
+    Result, ScanPage, WriteBatch,
+};
+
+const ROOT: u64 = 0;
+/// The pending-lease lifetime the helpers stamp.
+const TTL: u64 = 30_000;
+/// Logical time one fragment write takes on the slow backend: a quarter TTL, inside the
+/// half-TTL bound between progress points that keeps a writer's leases live.
+const STEP: u64 = TTL / 4;
+/// Chunk size and chunk count: eight one-fragment chunks, so the data phase takes
+/// `CHUNKS * STEP` = two TTLs of logical time.
+const CHUNK: usize = 16;
+const CHUNKS: usize = 8;
+const KEY: &str = "slow";
+
+/// The object body: `chunks` chunks of [`CHUNK`] bytes.
+fn payload(chunks: usize) -> Vec<u8> {
+    (0..CHUNK * chunks).map(|i| i as u8).collect()
+}
+
+/// A fresh chunk-id minter starting just above `base`.
+fn ids_from(base: u128) -> impl FnMut() -> ChunkId {
+    let mut n = base;
+    move || {
+        n += 1;
+        n
+    }
+}
+
+/// A slow backend over a real [`FsChunkStore`]: every fragment write advances the shared logical
+/// clock by the time it takes, the first by `first` and every later one by `step`, and the
+/// writes are counted.
+struct SlowChunks {
+    inner: FsChunkStore,
+    clock: Arc<AtomicU64>,
+    first: u64,
+    step: u64,
+    puts: AtomicUsize,
+}
+
+impl SlowChunks {
+    fn puts(&self) -> usize {
+        self.puts.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl ChunkStore for SlowChunks {
+    async fn put_fragment(
+        &self,
+        id: FragmentId,
+        fragment: Bytes,
+        deadline_millis: Option<u64>,
+    ) -> Result<()> {
+        let took = if self.puts.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.first
+        } else {
+            self.step
+        };
+        self.inner
+            .put_fragment(id, fragment, deadline_millis)
+            .await?;
+        self.clock.fetch_add(took, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn get_fragment(&self, id: FragmentId) -> Result<Option<Bytes>> {
+        self.inner.get_fragment(id).await
+    }
+
+    async fn list_fragments(&self) -> Result<Vec<FragmentId>> {
+        self.inner.list_fragments().await
+    }
+
+    async fn delete_fragment(&self, id: FragmentId) -> Result<()> {
+        self.inner.delete_fragment(id).await
+    }
+
+    async fn health(&self) -> Result<Health> {
+        self.inner.health().await
+    }
+}
+
+impl PlacementChunkStore for SlowChunks {}
+
+/// A redb store, a slow backend whose first fragment write takes `first` and every later one
+/// `step`, and the logical clock both share, starting at 0.
+fn backends(
+    first: u64,
+    step: u64,
+) -> (
+    RedbMetadataStore,
+    SlowChunks,
+    Arc<AtomicU64>,
+    tempfile::TempDir,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(0));
+    let chunks = SlowChunks {
+        inner: FsChunkStore::open(dir.path().join("frags")).unwrap(),
+        clock: Arc::clone(&clock),
+        first,
+        step,
+        puts: AtomicUsize::new(0),
+    };
+    let meta = RedbMetadataStore::in_memory().unwrap();
+    (meta, chunks, clock, dir)
+}
+
+/// The helper's `now_fn`: a read of the shared logical clock (`Fn + Send + Sync`).
+fn reader(clock: &Arc<AtomicU64>) -> impl Fn() -> u64 + Send + Sync {
+    let clock = Arc::clone(clock);
+    move || clock.load(Ordering::SeqCst)
+}
+
+/// A buffered create of `chunks` chunks through `write_new_object`, on the shared clock.
+async fn create(
+    meta: &RedbMetadataStore,
+    store: &SlowChunks,
+    clock: &Arc<AtomicU64>,
+    chunks: usize,
+    base: u128,
+) -> CommitOutcome {
+    write::write_new_object(
+        meta,
+        store,
+        ROOT,
+        KEY,
+        1,
+        &payload(chunks),
+        CHUNK,
+        EcScheme::None,
+        reader(clock),
+        TTL,
+        ids_from(base),
+    )
+    .await
+    .unwrap()
+}
+
+/// What a create of `chunks` chunks that kept its leases must leave: a data phase no single
+/// stamp could cover, the object published and byte-identical, and its pending entries released.
+async fn assert_published(
+    meta: &RedbMetadataStore,
+    store: &SlowChunks,
+    clock: &AtomicU64,
+    chunks: usize,
+) {
+    assert!(
+        clock.load(Ordering::SeqCst) >= 2 * TTL,
+        "the data phase ran two TTLs of logical time, so a single stamp could not have covered it"
+    );
+    assert_eq!(store.puts(), chunks, "one fragment write per chunk");
+    assert_eq!(
+        read::read_path(meta, store, ROOT, KEY)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(&payload(chunks)[..]),
+        "the committed object reads back byte-identical"
+    );
+    assert!(
+        meta.scan(b"pending:").await.unwrap().is_empty(),
+        "a winning commit releases every pending entry"
+    );
+}
+
+/// `write_new_object`: eight chunks a quarter TTL apart keep their leases through a two-TTL data
+/// phase and commit.
+#[test]
+fn slow_buffered_create_that_keeps_progressing_commits() {
+    block_on(async {
+        let (meta, chunks, clock, _dir) = backends(STEP, STEP);
+
+        let outcome = create(&meta, &chunks, &clock, CHUNKS, 100).await;
+
+        assert_eq!(
+            outcome,
+            CommitOutcome::Committed,
+            "a buffered create that progresses every quarter TTL must keep its leases live \
+             through the commit — a single stamp at the start lapsed after one TTL"
+        );
+        assert_published(&meta, &chunks, &clock, CHUNKS).await;
+    });
+}
+
+/// `write_new_object_placed`, over a one-server topology: the same slow data phase commits.
+#[test]
+fn slow_buffered_placed_create_that_keeps_progressing_commits() {
+    block_on(async {
+        let (meta, chunks, clock, _dir) = backends(STEP, STEP);
+        // A trivial one-server topology: EcScheme::None places a single fragment.
+        let mut topo = Topology::default();
+        topo.register(0, "A");
+
+        let outcome = write::write_new_object_placed(
+            &meta,
+            &chunks,
+            ROOT,
+            KEY,
+            1,
+            &payload(CHUNKS),
+            CHUNK,
+            EcScheme::None,
+            &topo,
+            reader(&clock),
+            TTL,
+            ids_from(200),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            CommitOutcome::Committed,
+            "the placed helper keeps its leases by the same rule"
+        );
+        assert_published(&meta, &chunks, &clock, CHUNKS).await;
+    });
+}
+
+/// The promise is "less than half a TTL apart", not a quarter: chunks completing one millisecond
+/// short of half a TTL apart keep their leases. The first chunk completes an eighth of a TTL in,
+/// so every later one lands out of phase with the stamp, and a renewal that waited longer than
+/// half a TTL to come due would meet a lease already lapsed.
+#[test]
+fn chunks_just_under_half_a_ttl_apart_keep_their_leases() {
+    block_on(async {
+        const UNDER_HALF: u64 = TTL / 2 - 1;
+        const SPACED: usize = 6;
+        let (meta, chunks, clock, _dir) = backends(TTL / 8, UNDER_HALF);
+
+        let outcome = create(&meta, &chunks, &clock, SPACED, 400).await;
+
+        assert_eq!(
+            outcome,
+            CommitOutcome::Committed,
+            "chunks completing less than half a TTL apart must keep every lease live"
+        );
+        assert_published(&meta, &chunks, &clock, SPACED).await;
+    });
+}
+
+/// A stall of a full TTL on the first chunk's write: the renewal at that chunk finds its lease
+/// lapsed, so the write stops there and fails closed. Nothing more is written toward a commit
+/// that cannot land, nothing is published, the lapsed lease is not revived, and the sweep
+/// reclaims what the write left.
+#[test]
+fn stalled_buffered_create_stops_at_the_lapsed_lease_and_fails_closed() {
+    block_on(async {
+        let (meta, chunks, clock, _dir) = backends(TTL, STEP);
+
+        let outcome = create(&meta, &chunks, &clock, CHUNKS, 300).await;
+
+        assert_eq!(
+            outcome,
+            CommitOutcome::Conflict,
+            "a stall of a full TTL lapses the lease and the create fails closed"
+        );
+        assert_eq!(
+            chunks.puts(),
+            1,
+            "the write stops at the lapsed lease: no fragment after the stalled chunk is written"
+        );
+        assert_eq!(
+            read::resolve(&meta, ROOT, KEY).await.unwrap(),
+            None,
+            "the refused create publishes nothing under the key"
+        );
+
+        let now = clock.load(Ordering::SeqCst);
+        let pending = meta.scan(b"pending:").await.unwrap();
+        assert!(
+            !pending.is_empty(),
+            "the refused create leaves its leases as leased garbage for the sweep"
+        );
+        for (key, value) in &pending {
+            let entry: PendingEntry = metadata::decode(value).unwrap();
+            assert!(
+                entry.lease_expiry_millis <= now,
+                "a lapsed lease is never revived ({} expires at {} > now {now})",
+                key.escape_ascii(),
+                entry.lease_expiry_millis,
+            );
+        }
+        let reclaimed = write::sweep_expired_leases(&meta, now).await.unwrap();
+        assert_eq!(
+            reclaimed.len(),
+            pending.len(),
+            "the sweep reclaims every lease the refused create left"
+        );
+        assert!(meta.scan(b"pending:").await.unwrap().is_empty());
+    });
+}
+
+/// A redb store over which the write's first lease **renewal** takes `delay` of the shared
+/// logical clock to land: its batch is applied only once the clock has advanced, as a slow
+/// metadata commit lands after the instant it was issued at. A renewal is the one batch whose
+/// every put rewrites a `pending:` entry it also requires as read (`metadata::renew_pending`):
+/// a lease is a blind put and the create puts the inode and its dirent.
+struct LateRenewal {
+    inner: RedbMetadataStore,
+    clock: Arc<AtomicU64>,
+    delay: u64,
+    delayed: AtomicBool,
+}
+
+impl LateRenewal {
+    fn new(clock: &Arc<AtomicU64>, delay: u64) -> Self {
+        Self {
+            inner: RedbMetadataStore::in_memory().unwrap(),
+            clock: Arc::clone(clock),
+            delay,
+            delayed: AtomicBool::new(false),
+        }
+    }
+}
+
+/// Whether `batch` is a lease renewal: it puts only `pending:` entries, each required as read.
+fn is_renewal(batch: &WriteBatch) -> bool {
+    !batch.puts.is_empty()
+        && batch.deletes.is_empty()
+        && batch.puts.iter().all(|(key, _)| {
+            key.starts_with(b"pending:")
+                && batch
+                    .preconditions
+                    .iter()
+                    .any(|pre| &pre.key == key && pre.expected.is_some())
+        })
+}
+
+#[async_trait]
+impl MetadataStore for LateRenewal {
+    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        self.inner.get(key).await
+    }
+
+    async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
+        self.inner.scan(prefix).await
+    }
+
+    async fn scan_page(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<ScanPage> {
+        self.inner.scan_page(prefix, after, limit).await
+    }
+
+    async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
+        if is_renewal(&batch) && !self.delayed.swap(true, Ordering::SeqCst) {
+            self.clock.fetch_add(self.delay, Ordering::SeqCst);
+        }
+        self.inner.commit(batch).await
+    }
+}
+
+/// A buffered create of [`CHUNKS`] chunks a quarter TTL apart whose first renewal takes `delay` to
+/// land. Every chunk is leased at 0, so the earliest lease lapses at `TTL`; the renewal comes due
+/// when the second chunk completes, at `TTL / 2`, and lands at `TTL / 2 + delay`.
+async fn create_with_late_renewal(
+    delay: u64,
+    base: u128,
+) -> (
+    CommitOutcome,
+    LateRenewal,
+    SlowChunks,
+    Arc<AtomicU64>,
+    tempfile::TempDir,
+) {
+    let (_, chunks, clock, dir) = backends(STEP, STEP);
+    let meta = LateRenewal::new(&clock, delay);
+    let outcome = write::write_new_object(
+        &meta,
+        &chunks,
+        ROOT,
+        KEY,
+        1,
+        &payload(CHUNKS),
+        CHUNK,
+        EcScheme::None,
+        reader(&clock),
+        TTL,
+        ids_from(base),
+    )
+    .await
+    .unwrap();
+    (outcome, meta, chunks, clock, dir)
+}
+
+/// A renewal judged at `TTL / 2`, with every lease live, whose batch lands at `TTL`, the earliest
+/// lease's expiry. By then the custodian GC may have read that lease as expired and begun deleting
+/// its chunk's fragments, and its pending entry, which GC deletes last, still matched the batch's
+/// preconditions. So the renewal does not count: the write stops there, writing no fragment after
+/// it, the create answers `Conflict` and publishes nothing, and the entries the late batch
+/// extended are left for the sweep.
+#[test]
+fn a_renewal_that_lands_at_the_deadline_stops_the_write() {
+    block_on(async {
+        let (outcome, meta, chunks, clock, _dir) = create_with_late_renewal(TTL / 2, 500).await;
+
+        assert_eq!(
+            outcome,
+            CommitOutcome::Conflict,
+            "a renewal that landed at the deadline may have extended a lapsed lease"
+        );
+        assert_eq!(
+            chunks.puts(),
+            2,
+            "the write stops at the late renewal: no fragment after it is written"
+        );
+        assert_eq!(
+            read::resolve(&meta, ROOT, KEY).await.unwrap(),
+            None,
+            "the refused create publishes nothing under the key"
+        );
+        let now = clock.load(Ordering::SeqCst);
+        let left = meta.scan(b"pending:").await.unwrap().len();
+        assert_eq!(left, CHUNKS, "every lease taken is left for the sweep");
+        let reclaimed = write::sweep_expired_leases(&meta, now + TTL).await.unwrap();
+        assert_eq!(
+            reclaimed.len(),
+            left,
+            "the sweep reclaims them once the late batch's expiry has passed"
+        );
+    });
+}
+
+/// The same renewal landing one millisecond before the deadline counts: every lease was live when
+/// it landed, so the write goes on, renewing as it goes, and commits.
+#[test]
+fn a_renewal_that_lands_just_before_the_deadline_keeps_the_write_going() {
+    block_on(async {
+        let (outcome, meta, chunks, clock, _dir) = create_with_late_renewal(TTL / 2 - 1, 600).await;
+
+        assert_eq!(
+            outcome,
+            CommitOutcome::Committed,
+            "a renewal that landed while every lease was live keeps the write going"
+        );
+        assert_eq!(chunks.puts(), CHUNKS, "one fragment write per chunk");
+        assert!(
+            clock.load(Ordering::SeqCst) >= 2 * TTL,
+            "the data phase ran past two TTLs"
+        );
+        assert_eq!(
+            read::read_path(&meta, &chunks, ROOT, KEY)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(&payload(CHUNKS)[..]),
+            "the committed object reads back byte-identical"
+        );
+        assert!(
+            meta.scan(b"pending:").await.unwrap().is_empty(),
+            "a winning commit releases every pending entry"
+        );
+    });
+}

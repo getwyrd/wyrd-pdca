@@ -188,7 +188,7 @@ def _request(d: Path, cfg: Config) -> tuple[str, str]:
             _documents(d, cfg) + "\n\nTriage this round's open findings.")
 
 
-def _input_key(d: Path, cfg: Config, request: tuple[str, str]) -> str:
+def _input_digest(d: Path, cfg: Config, request: tuple[str, str]) -> str:
     """A hash of the whole model input plus the settings and the gate record routing reads.
     Any edit, addition or removal of an input changes it, so a cached triage is reused only
     when it judged exactly what the model would see now."""
@@ -507,13 +507,13 @@ def run(d: Path, cfg: Config) -> bool:
             return False
         _refuse_outside_links(d)
         request = _request(d, cfg)
-        key = _input_key(d, cfg, request)
+        key = _input_digest(d, cfg, request)
         try:
             cached = json.loads(out.read_text(encoding="utf-8")) if out.is_file() else None
         except (OSError, ValueError):
             cached = None  # unreadable or truncated (an interrupted write): a cache miss
         try:
-            usable = (isinstance(cached, dict) and cached.get("input_key") == key
+            usable = (isinstance(cached, dict) and cached.get("input_digest") == key
                       and not cached.get("error") and bool(_validated(cached)))
         except (ValueError, TypeError, KeyError, AttributeError):
             usable = False   # a malformed record is a cache miss: ask the model again
@@ -533,7 +533,7 @@ def run(d: Path, cfg: Config) -> bool:
                                   cap_spent=autoiterate.count(d) >= cfg.max_auto_iters)
         result["today"] = _today(d, cfg)
         result["mode"] = cfg.finding_triage_mode
-        result["input_key"] = key
+        result["input_digest"] = key
         text = render(result)
     except Exception as exc:  # noqa: BLE001 — shadow mode must never stop a round
         result = {"error": f"{type(exc).__name__}: {exc}"}
@@ -585,7 +585,7 @@ def live_record(d: Path, cfg: Config) -> dict | None:
         t = json.loads((d / JSON).read_text(encoding="utf-8"))
         if not isinstance(t, dict) or t.get("error"):
             return None
-        if t.get("input_key") != _input_key(d, cfg, _request(d, cfg)):
+        if t.get("input_digest") != _input_digest(d, cfg, _request(d, cfg)):
             return None   # stale: made on other evidence
         v = _validated(t)
         if v.get("error"):
@@ -686,7 +686,7 @@ def section(d: Path, cfg: Config) -> str:
     try:
         t = json.loads((d / JSON).read_text(encoding="utf-8"))
         if (isinstance(t, dict) and not t.get("error")
-                and t.get("input_key") != _input_key(d, cfg, _request(d, cfg))):
+                and t.get("input_digest") != _input_digest(d, cfg, _request(d, cfg))):
             # Judged other evidence (a refresh that failed to write, e.g. after Pass B):
             # never show an old recommendation beside the final gate results.
             t = {"error": "the stored triage does not match this round's evidence (stale)"}
