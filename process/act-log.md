@@ -3405,3 +3405,100 @@ waits on #380.**
   (a run near the bound shows up first as an over-budget warning past 600 s).
 - **#1264:** once it lands, C4-ci records no more UNVERIFIABLE timeouts.
 - **#1267–#1270:** each is closed or scheduled before the 0.1 Alpha release gate.
+
+# Act review — 2026-12-21 — cycles considered: 560, 1021, 1264, 511, 975, 1098 (decided by Eduard Ralph in session)
+
+> 560, 1021 and 1264 were signed off merged-wider on 2026-12-21. 511, 975 and 1098 were signed
+> off on 2026-12-13, but no earlier review lists them: the 2026-12-13 and 2026-12-16 entries
+> counted them as already reviewed. The index holds 221; the other 215 were reviewed before. No
+> disposition is re-decided.
+
+## What the records exposed
+
+**One gate change: C4-diff-cov hangs on the same deadlock as C4-ci and still had the 2-hour
+default. Follow-ups from 560 and 975 had not been filed. Finding triage now works, and the
+C4-ci timeout did its job.**
+
+- **C4-diff-cov hangs run to the 7200 s default (661, 686, 803, 1083, 560).** All five stopped
+  in the `wyrd-server` test run. Eduard Ralph confirmed the cause in session: the tracing-core
+  deadlock, getwyrd/wyrd#1264. The slowest of 382 completed runs took 326 s.
+- **Sign-off follow-ups not filed (560, 975).** 560's §10 has five pieces of work and 975's has
+  three. 975's were missed because no review covered that bundle.
+- **Reviewers read an older base than the brief (975).** Their copy was at `01d4403` while the
+  brief and the PR were at `6a34d54`, so correct citations came back as "40 lines off" in four
+  rounds. The cause was not found.
+- **Already owned or by design, nothing new:**
+  - Size estimates far too low again (560: 14 → 57 KB of logic; 1098: 41 → 135 KB):
+    getwyrd/wyrd-pdca#310.
+  - C5-mutants never ran on 560: no settled round ran, by design
+    (`src/pdca_harness/settle.py:9-13`).
+  - A gating timeout handed to the human or the builder as work (560): eduralph/pdca-harness#1240.
+  - Plan-advisory findings stay in §6 after the brief was revised, and fitness-to-purpose is
+    always the human's call.
+- **Watched, not acted on:**
+  - C4-verify scored a real red leg UNVERIFIABLE (1264 round 1): the test's watchdog ended the
+    process before cargo printed a result line (`engine/scripts/run-verify.sh:533`). One case in
+    90 unverifiable runs, and the rebuilt test scored correctly.
+  - C5-mutants records "pass" when every mutant is unviable (1264, and 666 and 696 before it).
+    That is no evidence either way. The log does warn about it.
+
+## Process deltas
+
+- Gates: **C4-diff-cov gets its own 1800 s timeout.** `timeout_secs = 1800` on the C4-diff-cov
+  row (`pdca.toml:1697`, comment at `:1694-1696`), the same bound as C4-ci. Checked:
+  `gates._gate_timeout` resolves the row to 1800.
+
+## Follow-ups routed
+
+- **getwyrd/wyrd**, from 560 (draft PR #1273, lines cite `9607256`), in the "0.1 Alpha" milestone
+  as the sign-off asked:
+  - #1274 (https://github.com/getwyrd/wyrd/issues/1274): a metadata error mid-write abandons
+    in-flight fragment writes.
+  - #1275 (https://github.com/getwyrd/wyrd/issues/1275): the steady DST leg depends on an arrival
+    order it never checks. This kept T4 red on the last round.
+  - #1276 (https://github.com/getwyrd/wyrd/issues/1276): a streaming PUT trusts a renewal that
+    lands after the lease expired.
+  - #1277 (https://github.com/getwyrd/wyrd/issues/1277): the threat model says a failed write's
+    chunks are always collectable.
+  - #1278 (https://github.com/getwyrd/wyrd/issues/1278): choose the eight-chunk window from
+    measurements.
+- **getwyrd/wyrd**, from 975:
+  - #1279 (https://github.com/getwyrd/wyrd/issues/1279): code comments cite proposal 0016 by line
+    number, and the numbers have drifted.
+  - #1225 (https://github.com/getwyrd/wyrd/issues/1225): body updated. It now covers the in-place
+    rebuild, the damaged placement and 560's late plain-PUT fragment, and no longer says "forever".
+- **eduralph/pdca-harness**, from 975:
+  - #1247 (https://github.com/eduralph/pdca-harness/issues/1247): reviewers read the target at an
+    older base than the brief and the PR.
+- **getwyrd/wyrd-pdca:** size evidence added to #310.
+- **Open Act item. Owner: Eduard Ralph. Next step:** close getwyrd/wyrd#1021 with a comment naming
+  PR #1233, as its sign-off decided. It is still open.
+- **Open Act item. Owner: Eduard Ralph. Next step:** do not mark PR #1273 (560) ready until its
+  GitHub CI is green, because local CI timed out and the mutants never ran.
+- **Open Act item. Owner: Eduard Ralph. Next step:** decide whether getwyrd/wyrd#1237 needs
+  scheduling. PR #1236 merged on 2026-12-15 without the `deferred: #1237` marker that the
+  2026-12-13 review asked about, and the 2026-12-16 review did not carry the item.
+- **Closed Act item (from 2026-12-13 and 2026-12-16):** the triage SDK is installed on the PDCA
+  host.
+
+## Effect checks from earlier reviews
+
+- **C4-ci timeout (2026-12-16):** works. 560's hang stopped at 1800 s instead of 7200 s, and none
+  of the 8 other C4-ci runs in 560 and 1264 took more than 482 s.
+- **Triage (2026-12-13):** met. All 10 `finding-triage.json` files from 560, 1021 and 1264 hold a
+  classification. In the final round of each, triage and today's rule both stop for the human.
+  #380 stays open: a host without the SDK still shows no warning.
+- **#1264 (2026-12-16):** the fix is in draft PR #1272, not merged, so hangs can still happen.
+- **#384 (size guard and re-gate between waves):** both keys are on (`pdca.toml:294`, `:201`).
+  No batch with two or more waves has run yet, so the re-gate has no result to note.
+- **#1217–#1219, #1237–#1241, #1267–#1270:** all still open; the 0.1 Alpha release gate has not
+  been reached.
+
+## How effectiveness will be judged
+
+- **C4-diff-cov timeout:** no C4-diff-cov row records more than 1800 s, and no completing run is
+  cut off.
+- **#1264:** once PR #1272 merges, C4-ci and C4-diff-cov record no more timeouts.
+- **#1274–#1278:** each is closed or rescheduled before the 0.1 Alpha release gate.
+- **pdca-harness#1247:** no later bundle has a reviewer reporting a different base than the brief.
+- **Coverage of reviews:** the next review lists every frozen cycle that no earlier entry names.
