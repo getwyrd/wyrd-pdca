@@ -3502,3 +3502,119 @@ C4-ci timeout did its job.**
 - **#1274–#1278:** each is closed or rescheduled before the 0.1 Alpha release gate.
 - **pdca-harness#1247:** no later bundle has a reviewer reporting a different base than the brief.
 - **Coverage of reviews:** the next review lists every frozen cycle that no earlier entry names.
+
+# Act review — 2026-12-23 — cycles considered: 557, 690, 766, 1271, 1280 (decided by Eduard Ralph in session)
+
+> 557, 690, 766 and 1271 were signed off merged-wider on 2026-12-22, and 1280 on 2026-12-23. The
+> index holds 226; the other 221 were reviewed before. No disposition is re-decided.
+
+## What the records exposed
+
+**One process change: the adversary review ran out of memory on the last round of three of the five
+cycles, so its cap goes from 8G to 16G and its own mutation sweeps get limits. The rest is
+follow-up work, now filed.**
+
+- **The adversary was killed at its 8G cap (557, 766, 1280).** Each time it was running its own
+  `cargo mutants` sweep: 557 with 6 jobs, 766 over four crates with no job limit, 1280 two sweeps
+  at once with 8 and 6 jobs. These are its first memory deaths on record. The reviewer has a 16G
+  cap, and none of its 365 recorded runs was killed. The report told the human not to assume an
+  infrastructure problem, although the error log beside it showed the memory kill.
+- **Rebuild rounds spent on a failure only the human could clear (557).** The same existing test
+  failed C4-ci in all six of the first rounds. The brief barred editing it, and the build notes
+  said from round 1 that a human had to decide. In rounds 2, 4 and 5 it was the only finding sent
+  back as build work. No other bundle shows this pattern.
+- **Sign-off follow-ups not filed (557, 690, 766, 1271, 1280).** All were checked against wyrd
+  `478d125`. Two parts of 766's list were already done before its PR merged: copy refuses
+  destination conditions, and a seeded simulator test covers the copy path.
+- **Already owned or by design, nothing new:**
+  - Size estimates too low again (557: ~30 → 99 KB; 690: ~14 → 49 KB; 766: ~52 → 213 KB; 1280:
+    ~95 → 223 KB): getwyrd/wyrd-pdca#310.
+  - A count of red tests that is one too high (690): #298. A green-only pass recorded as a pass
+    (1271): #297. A sentence fragment from C4-verify in §6 (1280): #278. No advisory database in
+    the reviewer's copy (557, 690, 1271, 1280): #313.
+  - Plan-advisory findings stay in §6, and fitness-to-purpose is always the human's call.
+- **Watched, not acted on:**
+  - C5-mutants tested no mutants on 690: the unmutated test run hit its time limit, and the log
+    ends while `wyrd-server` is still compiling. Why the build was that slow is not known.
+  - 766's follow-up on ETag lists: copy refuses them, and the code documents them as out of scope
+    for GET and HEAD. No issue filed.
+
+## Process deltas
+
+- Config: **the adversary's memory cap goes from 8G to 16G.** `memory_max = "16G"` on the adversary
+  leaf (`pdca.toml:1006`). The comments that add up the caps now say 88G against 122 GiB
+  (`pdca.toml:56-62`, `:100-104`, `:231-236`, and at the code-review and security-review leaves).
+  Checked: `doctor.check_leaf_budget` answers OK, 44G per lane x 2 lanes = 88G against 123G.
+- Agents: **the adversary runs one narrow mutation sweep at a time, with 4 build jobs.** New section
+  "Mutation sweeps" (`.claude/agents/adversary.md:89`, `agents/adversary.md:77`):
+  `CARGO_BUILD_JOBS=4 cargo mutants --jobs 1`, the limits the C5-mutants gate uses. Eduard Ralph
+  decided to stay at 4 jobs for now. This is an instruction, not an enforced limit. Checked: the
+  two bodies are identical.
+
+## Follow-ups routed
+
+- **getwyrd/wyrd**, from 766:
+  - #1294 (https://github.com/getwyrd/wyrd/issues/1294): a PUT ignores `If-Match` and
+    `If-None-Match`, so a create-only PUT overwrites an existing object.
+  - #1295 (https://github.com/getwyrd/wyrd/issues/1295): server-side encryption headers are
+    silently ignored on writes.
+  - #1284 (https://github.com/getwyrd/wyrd/issues/1284#issuecomment-8009664234): comment.
+    aws-cli also needs `GetObjectTagging` for a copy of 8 MiB or more.
+- **getwyrd/wyrd**, from 690:
+  - #1296 (https://github.com/getwyrd/wyrd/issues/1296): the malformed-placement message can name
+    a reference that does not exist, and its counter has no test.
+  - #694 (https://github.com/getwyrd/wyrd/issues/694#issuecomment-8009664797): comment. Also cover
+    repairing a malformed placement.
+- **getwyrd/wyrd**, from 557:
+  - #1297 (https://github.com/getwyrd/wyrd/issues/1297): comments still describe the fixed bug as
+    live.
+  - #1298 (https://github.com/getwyrd/wyrd/issues/1298): `sweep_expired_leases` deletes a revoked
+    lease entry while its chunk still has fragments. Only tests call it.
+- **getwyrd/wyrd**, from 1271: #1299 (https://github.com/getwyrd/wyrd/issues/1299): the
+  `fence_reads` doc comment is wrong across a DeleteBucket.
+- **getwyrd/wyrd**, from 1280: #1282
+  (https://github.com/getwyrd/wyrd/issues/1282#issuecomment-8009663733): comment. Five readers
+  answer differently for a refused value, and a second existing test will go red.
+- **eduralph/pdca-harness:**
+  - #1263 (https://github.com/eduralph/pdca-harness/issues/1263), from 557: a gate failure the
+    builder has declared human-only is rebuilt until the round cap.
+  - #510 (https://github.com/eduralph/pdca-harness/issues/510#issuecomment-8009665297): comment
+    with the three memory kills.
+- **Open Act item. Owner: Eduard Ralph. Next step:** decide on 1280's five readers before 1282 is
+  built. `results/issue_1282/brief.md` dates from 2026-12-22 and does not mention them, and the
+  builder reads the brief, not the issue.
+- **Open Act item. Owner: Eduard Ralph. Next step:** decide whether to file three gate notes in
+  getwyrd/wyrd-pdca: 766's case on #282 (`engine/scripts/run-verify.sh:144` takes an added
+  `src/tests/*.rs` module for an integration test, so C4-verify and C4-diff-cov tested nothing), the
+  C5-mutants baseline timeout on 690, and the new size figures on #310.
+- **Open Act item. Owner: Eduard Ralph. Next step:** commit or drop the size-budget step in
+  `.claude/agents/planner.md`. It was already uncommitted when this session started and is not a
+  delta of this review.
+- **Open Act item (carried). Owner: Eduard Ralph. Next step:** close getwyrd/wyrd#1021 with a
+  comment naming PR #1233, as its sign-off decided. It is still open.
+- **Open Act item (carried). Owner: Eduard Ralph. Next step:** decide whether getwyrd/wyrd#1237
+  needs scheduling. It is open with no milestone.
+- **Closed Act item (from 2026-12-21):** PR #1273 (560) merged on 2026-12-22, after its two failed
+  CI checks passed on a re-run.
+
+## Effect checks from earlier reviews
+
+- **C4-diff-cov timeout (2026-12-21):** no timeout in these five cycles; the slowest run took 366 s.
+- **C4-ci timeout (2026-12-16):** no timeout; the slowest run took 861 s.
+- **#1264:** PR #1272 is merged and the issue is closed. No C4-ci or C4-diff-cov timeout in
+  these five cycles.
+- **Triage (2026-12-13):** all five cycles hold a classification. #380 is still open.
+- **pdca-harness#1247:** open. No base mismatch reported in these five summaries.
+- **#384 (re-gate between waves):** still open. The batch 1280, 1281, 1282 is the first with several
+  waves, so the next review can judge it.
+- **#1217–#1219, #1225, #1226, #1238–#1241, #1267–#1270, #1274–#1279:** all still open.
+
+## How effectiveness will be judged
+
+- **Adversary cap and sweep limits:** no adversary run is killed for memory in the next ten cycles
+  run with the new settings, and none runs two sweeps at once. If one is killed at 16G while keeping
+  to the limits, lower the job count before raising the cap again.
+- **#1294, #1295:** each is closed or rescheduled before the 0.1 Alpha release gate.
+- **pdca-harness#1263:** once it ships, no cycle spends a round on a failure its build notes already
+  gave to the human.
+- **Coverage of reviews:** the next review lists every frozen cycle that no earlier entry names.

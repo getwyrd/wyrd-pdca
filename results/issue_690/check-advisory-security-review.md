@@ -1,0 +1,10 @@
+Assets: metadata/chunk maps, fragment durability, audit/event log; boundaries: metadata/control plane → custodian (L4), custodian → D servers, custodian → admin/operator output (§14.1–§14.2).
+
+No security findings. The diff strengthens malformed-placement reporting without weakening an existing defence.
+
+- **Premature-GC protection remains intact.** `crates/custodian/src/restore.rs:1501` still validates placement before expansion; the attributed collection still protects every fragment of a malformed chunk through `crates/custodian/src/restore.rs:1420` and the mark gate at `crates/custodian/src/restore.rs:794`. This preserves §14.5 “Premature GC” and ADR-0040 decision 4.
+- **Audit and operator reporting improve.** Malformed references now withhold a clean verdict (`crates/custodian/src/restore.rs:448`), use escaped record names (`crates/custodian/src/restore.rs:1595`), and emit identifiers and length counts on the existing audit channel (`crates/custodian/src/restore.rs:1807`). No key material, credentials or object contents are added to output (§14.4 Repudiation / Information disclosure; ADR-0011). The runbook describes the new outcome at `docs/design/architecture/m4-first-deployment-blueprint.md:652`; no threat-model boundary changes require an update.
+- **Relevant abuse-case assertions remain.** `crates/custodian/tests/restore_malformed_placement.rs:319` checks the exact orphan-mark set; `crates/custodian/tests/restore_malformed_placement.rs:425` checks protection when only the second reading finds malformed placement. The existing multipart refusal test remains at `crates/server/tests/s3_multipart_complete.rs:2283` (§14.6–§14.7 Premature GC / Multipart publication from a restored image). No missing abuse-case test identified for this diff.
+
+Reading review only; no build or tests run. Frozen C4-ci evidence records the relevant tests passing. C4-verify records all eight new tests passing with the fix, and seven assertion failures plus one passing control without it.
+<!-- pdca:leaf-complete -->

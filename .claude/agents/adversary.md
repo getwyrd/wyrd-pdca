@@ -86,6 +86,19 @@ rather than the cause, the brief asked for the wrong thing, the toolchain was un
 the verdict is provisional. Decide which for every bullet: an untagged bullet is read as
 `[human]`, and a mismarked `[impl]` buys a wasted rebuild.
 
+## Mutation sweeps — one at a time, narrow, 4 build jobs
+
+Your memory is capped, and the cap counts everything you start. Going over it kills you, and the
+whole review is lost with nothing written. That happened on issues 557, 766 and 1280, each time
+during a `cargo mutants` sweep of your own.
+
+The `C5-mutants` gate owns the sweep of the whole diff; read its row in `check-gates.json` first.
+Run your own only for a specific doubt that row does not settle, and then:
+
+- **One sweep at a time.** Never start a second, or another cargo build, while one is running.
+- **Narrow.** Name the function or file in doubt (`--file`, `--re`), never whole crates.
+- **Bounded.** `CARGO_BUILD_JOBS=4 cargo mutants --jobs 1 …`, the same limits the gate uses.
+
 ## Scratch discipline — throwaway work never lands on /tmp
 
 A writable clone of the read-only `$PDCA_TARGET` plus its cargo `target/` cache runs to

@@ -1,0 +1,9 @@
+Assets: metadata/namespace and chunk-map integrity, commit atomicity, pending leases and orphan-ledger safety; boundaries: gateway/core ↔ zonal metadata and metadata ↔ maintenance/GC (§14.1–§14.2).
+
+- NEEDS-HUMAN [impl] — `crates/core/tests/oversized_value_readers.rs:895`: the oversized retirement-gate test asserts only that 900 orphan keys exist. It can pass with incorrect fragment identities or stale mark timestamps, so it does not establish complete retirement coverage or the reader-safe grace required by §14.5 **Premature GC** and §14.6–§14.7. Assert the exact expected fragment-key set and each mark's `T0` timestamp for both oversized gate records on both stores. This is the same test gap already recorded in the frozen `T4-batch-review` evidence, with its reclamation-safety consequence identified here.
+- Minor hardening — `crates/traits/src/lib.rs:352`: derived `Debug` includes every key and full value in `ValueCeilingExceeded.admissible` (`crates/traits/src/lib.rs:360`), although `Display` emits only a refusal summary. This exposes unrelated metadata through diagnostic formatting (§14.1 **Metadata / namespace**, §14.4 **Information disclosure**). Use a summary-only `Debug` implementation and assert that a sentinel admissible value is absent from its output. No shipped backend raises this error yet, so this is a latent diagnostic exposure, not an observed production leak.
+
+No other weakening identified: refused records remain occupied or unreadable, bucket fences still block writes, name checks remain enforced, and typed resolver faults leave GC's reference set incomplete rather than permitting reclamation. No dependency, TLS, authorization or clock-source changes appear in the diff.
+
+Reading review only; no build or tests run. Frozen evidence reports CI passing and the red leg unverifiable because the new error symbols are absent before the patch. This report is advisory and does not determine acceptance.
+<!-- pdca:leaf-complete -->
