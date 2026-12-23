@@ -385,8 +385,21 @@ your **own** initiative — the human should never have to ask for it:
    Fix the **brief** — never paper over it by weakening the criterion. A criterion no gate
    can evaluate is a Plan-blocking gap of the same class as step 3's.
 
+5. **Check the size budget, and write the override line if it is needed.** The budget is
+   `logic_kb` / `logic_files` under `[driver.size_signal]` in `pdca.toml` (production code
+   only, tests excluded). With `size_budget_guard = "hold"`, a brief the sizer puts over it
+   stops the flow before Do. For each brief:
+   - **Estimate.** List the production files Do will have to change and compare the count and
+     the likely diff size with the budget. On a re-plan or a repair, also read `sizing.json`
+     and the last `iteration-v*/patch.diff`: the real patch beats your estimate. A count
+     close to the cap counts as over.
+   - **If over, ask the human:** split it, or keep it whole. Never accept for them.
+   - **Kept whole:** put `- **Size budget:** accepted — <why it must ship as one>` with the
+     other field lines, ABOVE any `## Iteration … carry-forward` section (the driver ignores
+     it there). A bare `accepted` does not count.
+
 Conclude with one line stating you ran this pass and what it changed (or "verified, no
-gaps"). It is unconditional and applies to **every** brief — distinct from the
+gaps"), and the size result: "within budget", "over, split" or "over, accepted in brief". It is unconditional and applies to **every** brief — distinct from the
 category-gated Plan-exit gate above, which gates the brief's *shape* for structural
 defects; this gates claim accuracy, completeness, **and gate-evaluability**. In batch mode,
 run it per `brief.md`, and run the file-set-vs-wave-order check across the batch as a whole.
