@@ -1,0 +1,7 @@
+- NEEDS-HUMAN [impl] — `crates/core/src/multipart/commit.rs:1052`: The first session read in `settle` still uses `Doubt::read`, so `ValueCeilingExceeded` immediately returns `InDoubt`. Returned undecodable bytes instead pass through `seen_session` without ending the lap. If a landed commit's session is temporarily oversized and repaired before the final session read, plain redb can prove `Committed` from the missing slot and restored session, while the refusing store exits before that proof. Handle this read through the stored-value adapter, preserving the existing deferred judgment, and add a two-store regression for this interleaving.
+
+- NEEDS-HUMAN [impl] — `crates/core/src/multipart/abort.rs:537`: The retry-conflict path cannot carry a refused session into the new `Doubt::settle` handling: `lost_any` calls `lost`, whose session reads at `crates/core/src/multipart/abort.rs:610` and `crates/core/src/multipart/abort.rs:618` propagate the refusal. After an earlier `CommitUnknownResult { may_still_commit: true }`, a retry that conflicts with an oversized session therefore returns `InDoubt` with the flag retained; the same unreadable bytes on plain redb reach `Lost::Moved`, clear the held doubt, and return `Stopped`. Route a refusal naming the session through the same settlement and add an unknown-outcome → unchanged read → retry-conflict regression on both stores.
+
+No additional reuse, simplification, or efficiency findings. Findings were checked against the read-only target and frozen gate evidence; tests were not rerun.
+
+<!-- pdca:leaf-complete -->

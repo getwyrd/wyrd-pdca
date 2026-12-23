@@ -1,0 +1,2332 @@
+diff --git a/crates/core/src/inode_alloc.rs b/crates/core/src/inode_alloc.rs
+index 0c4e08d..4e3155f 100644
+--- a/crates/core/src/inode_alloc.rs
++++ b/crates/core/src/inode_alloc.rs
+@@ -68,7 +68,7 @@ use std::future::Future;
+ use bytes::Bytes;
+ use wyrd_traits::{CommitOutcome, MetadataStore, Result, WriteBatch};
+ 
+-use crate::metadata::{inode_key, InodeId};
++use crate::metadata::{inode_key, page_under, value_at, InodeId};
+ use crate::multipart::{retire_generation_range, RetireMode};
+ 
+ /// The persisted counter: where the next allocation starts its walk.
+@@ -311,7 +311,9 @@ async fn is_free(
+     if spent(runtime, deadline) {
+         return Ok(None);
+     }
+-    if meta.get(&inode_key(id)).await?.is_some() {
++    // Presence is all either read asks for, so a value the store refuses as too large to read
++    // occupies its id as any other does.
++    if value_at(meta, &inode_key(id)).await?.is_some() {
+         return Ok(Some(false));
+     }
+     if spent(runtime, deadline) {
+@@ -320,9 +322,13 @@ async fn is_free(
+     // One key is enough to know the range is not empty. A precondition cannot pin a range, so
+     // an obligation installed after this read and before the claim commit is not seen (the
+     // module docs, "What is left open") — deferred: #1249
+-    let (obligations, _) = meta
+-        .scan_page(&retire_generation_range(RetireMode::Bytes, id), None, 1)
+-        .await?;
++    let (obligations, _) = page_under(
++        meta,
++        &retire_generation_range(RetireMode::Bytes, id),
++        None,
++        1,
++    )
++    .await?;
+     Ok(Some(obligations.is_empty()))
+ }
+ 
+diff --git a/crates/core/src/metadata.rs b/crates/core/src/metadata.rs
+index 2aebe43..ca42356 100644
+--- a/crates/core/src/metadata.rs
++++ b/crates/core/src/metadata.rs
+@@ -33,6 +33,7 @@ mod pending;
+ mod resolve;
+ mod retirement;
+ mod segmented;
++mod stored_value;
+ 
+ pub use chunk_map::*;
+ pub use identity_marker::{Marker, MARKER_KEY};
+@@ -45,6 +46,7 @@ pub use retirement::{Unretirable, UnretirableGeneration};
+ pub use segmented::*;
+ 
+ pub(crate) use retirement::prove_retirable;
++pub(crate) use stored_value::{page_under, rows_under, value_at, StoredValue};
+ 
+ /// An inode identifier.
+ pub type InodeId = u64;
+@@ -243,7 +245,7 @@ impl BucketPin {
+     pub async fn read_name(store: &impl MetadataStore, name: &str) -> Result<Option<Self>> {
+         let marker = store.get(&bucket_key(name)).await?;
+         let creation = store.get(&bucket_creation_key(name)).await?;
+-        if store.get(&bucket_fence_key(name)).await?.is_some() {
++        if value_at(store, &bucket_fence_key(name)).await?.is_some() {
+             return Ok(None);
+         }
+         Ok(Some(Self {
+@@ -504,10 +506,9 @@ pub fn parse_desired_dserver_key(key: &[u8]) -> Option<DServerId> {
+ /// format itself.
+ pub const MAX_ROOT_SEGMENTS: usize = 512;
+ 
+-/// The value ceiling every backend inherits — FoundationDB's, the tightest in play
+-/// (`crates/traits/src/lib.rs:746-752`). **Decimal**, not the binary rounding of "100
+-/// KB": FoundationDB's hard limit is 100 000 bytes, not `100 * 1024`.
+-pub const MAX_VALUE_BYTES: usize = 100_000;
++/// The value ceiling every backend inherits: the seam's own constant, so the length this model
++/// weighs a record against and the length a store refuses a value past cannot drift apart.
++pub use wyrd_traits::MAX_VALUE_BYTES;
+ 
+ /// The byte budget the **segment table and the root's own fields** must fit: half
+ /// [`MAX_VALUE_BYTES`], the 2× headroom `0016:1467` requires of [`MAX_ROOT_SEGMENTS`]
+diff --git a/crates/core/src/metadata/chunk_map.rs b/crates/core/src/metadata/chunk_map.rs
+index 93071dc..d63e64e 100644
+--- a/crates/core/src/metadata/chunk_map.rs
++++ b/crates/core/src/metadata/chunk_map.rs
+@@ -329,6 +329,8 @@ pub enum ChunkMapError {
+     /// the seam's, not this function's (the trait inherits each backend's native value
+     /// limit and surfaces it as `Err`, `crates/traits/src/lib.rs:995-999`); it is
+     /// tracked as getwyrd/wyrd#674 and is deliberately not chased with a mechanism here.
++    /// A store that refuses the value itself ([`wyrd_traits::ValueCeilingExceeded`]) is
++    /// answered with this same variant, carrying the length and ceiling the store named.
+     ///
+     /// The ceiling is the **value** ceiling `V`, twice the `V / 2` a publishable segment
+     /// value is bounded by (`0016:1467`, the `MAX_SEG_CHUNKS` row), so no record a
+@@ -366,11 +368,16 @@ pub enum ChunkMapError {
+     /// which stops every *healthy* object's protection over one damaged record
+     /// (`crates/custodian/src/gc.rs`'s reference build).
+     ///
++    /// A root the store itself refuses as past the value ceiling
++    /// ([`wyrd_traits::ValueCeilingExceeded`]) is the same fault on the re-reads by **id**. A
++    /// lookup by name reports the store's own error for it instead, since its caller acts on
++    /// the bytes and none were returned.
++    ///
+     /// Fail closed, never "this object owns no bytes": a by-id caller's own first decode of a
+     /// root is its own to classify, and this covers only the reads the resolver makes for
+     /// itself.
+     RootRecordUndecodable {
+-        /// What the decode could not do with the bytes.
++        /// What the decode could not do with the bytes, or how the store refused them.
+         detail: String,
+     },
+     /// A resolve that kept meeting a **superseded** generation: each restart re-read the
+diff --git a/crates/core/src/metadata/ops.rs b/crates/core/src/metadata/ops.rs
+index d054852..f43fc2a 100644
+--- a/crates/core/src/metadata/ops.rs
++++ b/crates/core/src/metadata/ops.rs
+@@ -662,7 +662,7 @@ fn parse_inode_key(key: &[u8]) -> Option<InodeId> {
+ }
+ 
+ /// The `action` of an [`attribute_unaccounted_inode_row`] event for a row whose **value**
+-/// does not decode into an [`InodeRecord`] at all.
++/// does not decode into an [`InodeRecord`] at all, or is too large for the store to return.
+ const UNDECODABLE_INODE_RECORD: &str = "undecodable-inode-record";
+ /// The `action` for a row whose value decodes into a **segmented** root — a shape this walk
+ /// has no resolver for, so it can account for the record's id but for nothing inside it
+@@ -752,7 +752,8 @@ fn attribute_unaccounted_inode_row(action: &str, key: &[u8], detail: impl std::f
+ ///   act on.
+ /// * A value this walk cannot account for is **attributed**
+ ///   ([`attribute_unaccounted_inode_row`], above) and the walk **continues**, instead of
+-///   `?`-propagating: bytes that do not decode at all, and a structurally valid **segmented**
++///   `?`-propagating: bytes that do not decode at all, a value the store refuses as too large
++///   to read ([`wyrd_traits::ValueCeilingExceeded`]), and a structurally valid **segmented**
+ ///   root, which this walk has no resolver for. #648 enforces the segmented root's structural
+ ///   invariants at decode (ADR-0045), which widens the set of values that can fail the
+ ///   decode, so the hazard is live rather than latent. This is the containment this same
+@@ -834,6 +835,14 @@ pub async fn high_water_marks(store: &impl MetadataStore) -> Result<InodeId> {
+         // reader can decode, and one whose chunk map this build has no resolver for, are
+         // both named here instead of surfacing later as one object's unexplained failure.
+         // Failing on either, as this walk used to, is what let one record stop the gateway.
++        let value = match value {
++            StoredValue::Read(value) => value,
++            // Too large for the store to return: no reader can decode it either.
++            StoredValue::Refused(refused) => {
++                attribute_unaccounted_inode_row(UNDECODABLE_INODE_RECORD, &key, refused);
++                continue;
++            }
++        };
+         match decode::<InodeRecord>(&value) {
+             Ok(record) if record.chunk_map.as_flat().is_none() => attribute_unaccounted_inode_row(
+                 UNRESOLVED_SEGMENTED_ROOT,
+diff --git a/crates/core/src/metadata/paging.rs b/crates/core/src/metadata/paging.rs
+index 190f2d3..a656625 100644
+--- a/crates/core/src/metadata/paging.rs
++++ b/crates/core/src/metadata/paging.rs
+@@ -1,7 +1,8 @@
+ //! The check a paged walk of the metadata store makes of each page before it reads a row.
+ 
++use super::stored_value::StoredRows;
+ use super::*;
+-use wyrd_traits::{BoxError, ScanPage};
++use wyrd_traits::BoxError;
+ 
+ /// One page of `prefix` after `after` from [`MetadataStore::scan_page`], refused unless it keeps
+ /// that method's contract (the page bound and clauses 1 to 3, `crates/traits/src/lib.rs`). A
+@@ -15,22 +16,27 @@ use wyrd_traits::{BoxError, ScanPage};
+ ///   Rows that move forward are not enough: a `next` behind the last row sends the walk back
+ ///   over it forever, and one past it skips the keys between.
+ ///
++/// A row whose value the store refused as too large is a row of the page like any other: it comes
++/// back in its place in key order, as [`StoredValue::Refused`], and the clauses hold over all the
++/// page's keys together.
++///
+ /// A walk that resumes only from a `next` this returned moves strictly forward, so it ends on
+ /// a finite store. The shape follows the custodian's `checked_page`
+ /// (`crates/custodian/src/gc.rs`), which checks only the bound and the last row.
+ ///
+ /// # Errors
+ ///
+-/// The store's own error, unchanged; or an error naming the walk (`walk`), the page (`prefix`
+-/// and `after`, rendered with the injective [`slice::escape_ascii`]) and the clause it breaks.
++/// The store's own error, unchanged, unless it is the refusal above; or an error naming the
++/// walk (`walk`), the page (`prefix` and `after`, rendered with the injective
++/// [`slice::escape_ascii`]) and the clause it breaks.
+ pub(crate) async fn checked_page(
+     store: &(impl MetadataStore + ?Sized),
+     prefix: &[u8],
+     walk: &str,
+     after: Option<&[u8]>,
+     limit: usize,
+-) -> Result<ScanPage> {
+-    let (page, next) = store.scan_page(prefix, after, limit).await?;
++) -> Result<(StoredRows, Option<Vec<u8>>)> {
++    let (page, next) = page_under(store, prefix, after, limit).await?;
+     match contract_breach(&page, next.as_deref(), prefix, after, limit) {
+         None => Ok((page, next)),
+         Some(breach) => Err(BoxError::from(format!(
+@@ -45,8 +51,8 @@ pub(crate) async fn checked_page(
+ }
+ 
+ /// How one page breaks the contract [`checked_page`] holds it to, or `None` if it does not.
+-fn contract_breach(
+-    page: &[(Vec<u8>, Bytes)],
++fn contract_breach<V>(
++    page: &[(Vec<u8>, V)],
+     next: Option<&[u8]>,
+     prefix: &[u8],
+     after: Option<&[u8]>,
+diff --git a/crates/core/src/metadata/resolve.rs b/crates/core/src/metadata/resolve.rs
+index 0b425e0..10261db 100644
+--- a/crates/core/src/metadata/resolve.rs
++++ b/crates/core/src/metadata/resolve.rs
+@@ -1,5 +1,6 @@
+ use std::future::Future;
+ 
++use super::stored_value::{refusal_of, RefusedValue};
+ use super::*;
+ 
+ // ---------------------------------------------------------------------------
+@@ -28,7 +29,9 @@ use super::*;
+ //   inherited and surface as `Err` (`crates/traits/src/lib.rs:995-999`) — and it is
+ //   tracked as getwyrd/wyrd#674. `SegmentValueOverCeiling` below is therefore exactly
+ //   what its doc says: this resolver will not decode or retain an over-ceiling row. It
+-//   is NOT a claim that no memory was spent on one.
++//   is NOT a claim that no memory was spent on one. A store that refuses such a value
++//   itself (`ValueCeilingExceeded`) hands back its key and length instead, and every read
++//   here gives that row the answer it gives an over-ceiling or undecodable one.
+ // * The TIME an await may take is the BACKEND's: "a backend must bound its own waiting
+ //   rather than block a caller forever on an unreachable cluster"
+ //   (`crates/traits/src/lib.rs:1000-1012`), which is why each networked driver imposes
+@@ -126,8 +129,9 @@ impl<T> Resolution<T> {
+ ///
+ /// A root whose own bytes will not **decode** is neither answer: nothing can be said about
+ /// which generation it names. That is the object's own fault and no store's, so it fails
+-/// closed as [`ChunkMapError::RootRecordUndecodable`] ([`decode_root_record`]) — typed, so
++/// closed as [`ChunkMapError::RootRecordUndecodable`] ([`read_root_record`]) — typed, so
+ /// a maintenance pass contains it to this object instead of reading it as a store outage.
++/// One the store refuses as too large to read is the same.
+ ///
+ /// Generic in the answer type it never produces: with no `T` in scope this cannot build a
+ /// [`Resolution::Answer`], so "the root re-read decided the map" is unrepresentable, and
+@@ -137,13 +141,12 @@ async fn root_dropped<T>(
+     root_key: &[u8],
+     group: &SegmentGroup,
+ ) -> Result<Option<Resolution<T>>> {
+-    let Some(bytes) = store.get(root_key).await? else {
++    let Some(current) = read_root_record(store, root_key).await? else {
+         // Deleted, not overwritten. A restart would re-read the same absent root, so
+         // spending one buys nothing — and on the last allowed attempt it would report an
+         // ordinary delete as a map that will not settle.
+         return Ok(Some(Resolution::Gone));
+     };
+-    let current = decode_root_record(&bytes)?;
+     if current.chunk_map.segmented().map(SegmentedMap::group) == Some(group) {
+         return Ok(None);
+     }
+@@ -240,9 +243,9 @@ async fn read_group_range(
+     let mut rows: BTreeMap<u32, Bytes> = BTreeMap::new();
+     let mut after: Option<Vec<u8>> = None;
+     loop {
+-        let (page, next) = store
+-            .scan_page(&prefix, after.as_deref(), SEGMENT_PAGE_LIMIT)
+-            .await?;
++        // A row the store refused as too large is walked in its place, by its key, so the
++        // checks below meet it in the order they meet every other row.
++        let (page, next) = page_under(store, &prefix, after.as_deref(), SEGMENT_PAGE_LIMIT).await?;
+         for (key, value) in page {
+             // A key under the range this module's own grammar cannot parse is an anomaly
+             // of the range, NOT a verdict: `Ok(Anomaly)`, so the retired-versus-corrupt
+@@ -274,16 +277,10 @@ async fn read_group_range(
+             // (`crates/traits/src/lib.rs:995-999`): this resolver neither decodes nor
+             // retains it. Described, not raised — an oversized row is one more shape a
+             // retired generation can show a reader.
+-            if value.len() > MAX_VALUE_BYTES {
+-                return Ok(GroupRange::Anomaly(
+-                    ChunkMapError::SegmentValueOverCeiling {
+-                        index,
+-                        bytes: value.len(),
+-                        ceiling: MAX_VALUE_BYTES,
+-                    },
+-                ));
+-            }
+-            rows.insert(index, value);
++            match segment_value(index, value) {
++                Ok(value) => rows.insert(index, value),
++                Err(over_ceiling) => return Ok(GroupRange::Anomaly(over_ceiling)),
++            };
+         }
+         // Clause 3 of the paging contract: `next` is `None` only when the prefix is
+         // exhausted, and the cursor is exclusive, so the walk strictly advances.
+@@ -294,6 +291,38 @@ async fn read_group_range(
+     }
+ }
+ 
++/// The bytes stored as segment `index`, or [`ChunkMapError::SegmentValueOverCeiling`] when they
++/// are past the value ceiling, whether the store returned them or refused to.
++fn segment_value(index: u32, value: StoredValue) -> std::result::Result<Bytes, ChunkMapError> {
++    let (bytes, ceiling) = match value {
++        StoredValue::Read(value) if value.len() <= MAX_VALUE_BYTES => return Ok(value),
++        StoredValue::Read(value) => (value.len(), MAX_VALUE_BYTES),
++        StoredValue::Refused(RefusedValue { bytes, ceiling }) => (bytes, ceiling),
++    };
++    Err(ChunkMapError::SegmentValueOverCeiling {
++        index,
++        bytes,
++        ceiling,
++    })
++}
++
++/// Re-read the root at `root_key` for a resolve: its record, or `None` when it is absent. A root
++/// that will not decode ([`decode_root_record`]) and one the store refused as too large to read
++/// are the same fault of that object, [`ChunkMapError::RootRecordUndecodable`].
++async fn read_root_record(
++    store: &dyn MetadataStore,
++    root_key: &[u8],
++) -> Result<Option<InodeRecord>> {
++    match value_at(store, root_key).await? {
++        None => Ok(None),
++        Some(StoredValue::Read(bytes)) => Ok(Some(decode_root_record(&bytes)?)),
++        Some(StoredValue::Refused(refused)) => Err(ChunkMapError::RootRecordUndecodable {
++            detail: refused.to_string(),
++        }
++        .into()),
++    }
++}
++
+ /// Decode a **root** record the resolver re-read for itself, attributing any failure —
+ /// structural or plain-unparsable bytes alike — to that object via
+ /// [`ChunkMapError::RootRecordUndecodable`].
+@@ -613,20 +642,20 @@ async fn resolve_snapshot_owned(
+ /// first.
+ ///
+ /// A root the restart lands on whose bytes will not **decode** — the object was replaced
+-/// under the read by a record this build cannot parse — is likewise typed
+-/// ([`ChunkMapError::RootRecordUndecodable`]), so it stays this object's fault at every
+-/// consumer rather than arriving as an unattributable error.
++/// under the read by a record this build cannot parse, or one the store refuses as too large
++/// to read — is likewise typed ([`ChunkMapError::RootRecordUndecodable`]), so it stays this
++/// object's fault at every consumer rather than arriving as an unattributable error.
+ pub async fn resolve_current_chunk_map(
+     store: &dyn MetadataStore,
+     root_key: &[u8],
+ ) -> Result<Option<ResolvedChunkMap<'static>>> {
+     for _ in 0..MAX_RESOLVE_RESTARTS {
+-        let Some(bytes) = store.get(root_key).await? else {
++        // Typed, not raw: the root this restart landed on is one object's record, so bytes
++        // that will not parse, or that the store will not return, are that object's fault —
++        // see [`read_root_record`].
++        let Some(record) = read_root_record(store, root_key).await? else {
+             return Ok(None);
+         };
+-        // Typed, not raw: the root this restart landed on is one object's record, so bytes
+-        // that will not parse are that object's fault — see [`decode_root_record`].
+-        let record = decode_root_record(&bytes)?;
+         if record.state != InodeState::Committed {
+             return Ok(None);
+         }
+@@ -710,7 +739,7 @@ impl NamePin {
+     /// Whether the name's dirent holds the bytes this pin read, now. One read: it says nothing
+     /// about any other key at the same instant ([`Self::binds`] does).
+     pub async fn holds(&self, store: &dyn MetadataStore) -> Result<bool> {
+-        Ok(store.get(&self.key).await?.as_ref() == Some(&self.bytes))
++        holds_bytes(store, &self.key, &self.bytes).await
+     }
+ 
+     /// Whether, at **one instant**, the name's dirent holds the bytes this pin read and the id
+@@ -746,8 +775,22 @@ impl NamePin {
+     /// [`NamedPrior::Dangling`], and bytes that will not decode are their decode error. If the
+     /// name has moved, the answer is [`NamedPrior::Moved`]. If the check fails, its own error is
+     /// returned, never the finding it could not confirm.
++    ///
++    /// A record the store refuses as too large to read has no bytes to put to that check, so it
++    /// is never reported as this name's record: the answer is [`NamedPrior::Moved`] if the
++    /// name's dirent has changed, and the store's own error unchanged if it has not.
+     pub async fn prior(&self, store: &dyn MetadataStore) -> Result<NamedPrior> {
+-        let root = store.get(&inode_key(self.inode)).await?;
++        let root_key = inode_key(self.inode);
++        let root = match store.get(&root_key).await {
++            Err(refused) if refusal_of(&refused, &root_key).is_some() => {
++                return if self.holds(store).await? {
++                    Err(refused)
++                } else {
++                    Ok(NamedPrior::Moved)
++                };
++            }
++            read => read?,
++        };
+         let decoded = root
+             .as_ref()
+             .map(|bytes| decode::<InodeRecord>(bytes))
+@@ -765,6 +808,14 @@ impl NamePin {
+     }
+ }
+ 
++/// Whether `key` holds exactly `bytes`, now. A value the store refuses is not `bytes`, which some
++/// read returned.
++async fn holds_bytes(store: &dyn MetadataStore, key: &[u8], bytes: &Bytes) -> Result<bool> {
++    Ok(value_at(store, key)
++        .await?
++        .is_some_and(|found| found.is(bytes)))
++}
++
+ /// What a pinned name's id holds, for a commit by the name ([`NamePin::prior`]).
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub enum NamedPrior {
+@@ -857,7 +908,9 @@ pub async fn resolve_named_record(
+ /// still binds the record. If the name has moved, the error was about an object the name no
+ /// longer binds, and the read starts again from the name. If the check itself fails, the
+ /// check's own error is reported, never the one it was asked about: that error is not known to
+-/// be about the name's object.
++/// be about the name's object. A root the store refuses as too large to read leaves no bytes to
++/// check: the read starts again if the name's dirent has changed, and otherwise the store's own
++/// error is reported unchanged, never as the record's fault.
+ ///
+ /// **The restart.** A segmented generation found retired mid-resolve (decision 7(h)) restarts
+ /// from the **name**, never from the root's key: an overwrite of the name is served from its
+@@ -911,7 +964,18 @@ where
+             return Ok(None);
+         };
+         let root_key = inode_key(pin.inode());
+-        let Some(root) = store.get(&root_key).await? else {
++        let root = match store.get(&root_key).await {
++            // No bytes, so nothing `binds` could confirm: the store's own error while the
++            // dirent still reads as it did, and a restart from the name once it does not.
++            Err(refused) if refusal_of(&refused, &root_key).is_some() => {
++                if pin.holds(store).await? {
++                    return Err(refused);
++                }
++                continue;
++            }
++            read => read?,
++        };
++        let Some(root) = root else {
+             return Ok(None);
+         };
+         // Typed, not raw, as on the by-id restart: the root is one object's record, so bytes
+@@ -932,7 +996,7 @@ where
+                 let confirmed = if repeatable {
+                     pin.binds(store, Some(&root)).await?
+                 } else {
+-                    pin.holds(store).await? && store.get(&root_key).await?.as_ref() == Some(&root)
++                    pin.holds(store).await? && holds_bytes(store, &root_key, &root).await?
+                 };
+                 if confirmed {
+                     return Ok(Some(answer));
+@@ -1152,21 +1216,18 @@ pub async fn repoint_chunk(
+         // Infallible for a table that decoded: `SegmentedMap::new` refused every index
+         // this could reject.
+         let key = seg_key(group, segment.index)?;
+-        let fault = match store.get(&key).await? {
++        let stored = value_at(store, &key)
++            .await?
++            .map(|value| segment_value(segment.index, value));
++        let fault = match stored {
+             None => ChunkMapError::SegmentAbsent {
+                 nonce: group.nonce().to_string(),
+                 epoch: group.epoch(),
+                 index: segment.index,
+             },
+             // `read_group_range`'s own refusal: never decoded, so never rewritten either.
+-            Some(bytes) if bytes.len() > MAX_VALUE_BYTES => {
+-                ChunkMapError::SegmentValueOverCeiling {
+-                    index: segment.index,
+-                    bytes: bytes.len(),
+-                    ceiling: MAX_VALUE_BYTES,
+-                }
+-            }
+-            Some(bytes) => match decode_segment_record(segment.index, &bytes) {
++            Some(Err(over_ceiling)) => over_ceiling,
++            Some(Ok(bytes)) => match decode_segment_record(segment.index, &bytes) {
+                 Err(undecodable) => undecodable,
+                 Ok(record)
+                     if record.byte_offset() != segment.byte_offset
+diff --git a/crates/core/src/metadata/retirement.rs b/crates/core/src/metadata/retirement.rs
+index e0143c5..5331cdf 100644
+--- a/crates/core/src/metadata/retirement.rs
++++ b/crates/core/src/metadata/retirement.rs
+@@ -199,15 +199,20 @@ pub(super) struct RoutingGate {
+ 
+ impl RoutingGate {
+     /// Two keyed reads, the marker's first: with no marker the fence record is not read. A fence
+-    /// record that does not decode names no generation, so no marker is valid under it.
++    /// record that does not decode names no generation, so no marker is valid under it. A record
++    /// the store refuses as too large to read is one that does not decode, for both.
+     async fn read(store: &impl MetadataStore) -> Result<Option<Self>> {
+-        let Some(marker) = store.get(MARKER_KEY).await? else {
++        let Some(StoredValue::Read(marker)) = value_at(store, MARKER_KEY).await? else {
+             return Ok(None);
+         };
+         let Some(decoded) = Marker::decode(&marker) else {
+             return Ok(None);
+         };
+-        let fence = store.get(MPUFENCE_KEY).await?;
++        let fence = match value_at(store, MPUFENCE_KEY).await? {
++            None => None,
++            Some(StoredValue::Read(value)) => Some(value),
++            Some(StoredValue::Refused(_)) => return Ok(None),
++        };
+         let current = match fence.as_deref() {
+             None => None,
+             Some(value) => match decode_fence_generation(value) {
+diff --git a/crates/core/src/metadata/stored_value.rs b/crates/core/src/metadata/stored_value.rs
+new file mode 100644
+index 0000000..f13f601
+--- /dev/null
++++ b/crates/core/src/metadata/stored_value.rs
+@@ -0,0 +1,309 @@
++//! A stored value as a read met it: its bytes, or the length of one the store refused to return.
++//!
++//! A store may refuse a value past [`MAX_VALUE_BYTES`] with [`ValueCeilingExceeded`]. That is a
++//! fault of the row, not of the store, so a reader gives it the branch an undecodable value under
++//! the same key takes and handles the other rows of the read as before. The reads here put each
++//! refused key back in its place among the rows, so a reader decides that once per row and never
++//! handles the error itself. Any other error, and a refusal that does not name what was read, is
++//! the store's own and passes through unchanged.
++
++use wyrd_traits::{BoxError, OversizedValue, ValueCeilingExceeded};
++
++use super::*;
++use crate::multipart::RecordError;
++
++/// One stored value, as a read of its key answered.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) enum StoredValue {
++    /// The store returned its bytes.
++    Read(Bytes),
++    /// The store refused it as past its ceiling.
++    Refused(RefusedValue),
++}
++
++/// What is known of a value the store refused: how long it is, and the ceiling it passed.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) struct RefusedValue {
++    pub(crate) bytes: usize,
++    pub(crate) ceiling: usize,
++}
++
++impl fmt::Display for RefusedValue {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        let Self { bytes, ceiling } = self;
++        write!(
++            f,
++            "the store refused the value: {bytes} bytes, over the {ceiling}-byte value ceiling"
++        )
++    }
++}
++
++impl StoredValue {
++    /// Whether the value is exactly `bytes`. A refused value never is: `bytes` came from a read
++    /// or an encoder, and this value is one no read returns.
++    pub(crate) fn is(&self, bytes: &Bytes) -> bool {
++        matches!(self, Self::Read(found) if found == bytes)
++    }
++
++    /// The value as `decoder` reads a record of `namespace`. A refused value is a malformed
++    /// record of that namespace, as bytes that do not decode are.
++    pub(crate) fn record<T>(
++        &self,
++        namespace: &'static str,
++        decoder: impl FnOnce(&[u8]) -> std::result::Result<T, RecordError>,
++    ) -> std::result::Result<T, RecordError> {
++        match self {
++            Self::Read(value) => decoder(value),
++            Self::Refused(refused) => Err(RecordError::MalformedRecordValue {
++                namespace,
++                detail: refused.to_string(),
++            }),
++        }
++    }
++}
++
++/// Rows of one read, each key with its value or its refusal.
++pub(crate) type StoredRows = Vec<(Vec<u8>, StoredValue)>;
++
++/// The value under `key` ([`MetadataStore::get`]).
++pub(crate) async fn value_at(
++    store: &(impl MetadataStore + ?Sized),
++    key: &[u8],
++) -> Result<Option<StoredValue>> {
++    match store.get(key).await {
++        Ok(found) => Ok(found.map(StoredValue::Read)),
++        Err(fault) => match refusal_of(&fault, key) {
++            Some(refused) => Ok(Some(StoredValue::Refused(refused))),
++            None => Err(fault),
++        },
++    }
++}
++
++/// What `fault`, raised by a `get` of `key`, says of the value there, if it is that value's
++/// refusal.
++pub(super) fn refusal_of(fault: &BoxError, key: &[u8]) -> Option<RefusedValue> {
++    let refusal = fault.downcast_ref::<ValueCeilingExceeded>()?;
++    let oversized = refusal.oversized.iter().find(|value| value.key == key)?;
++    Some(RefusedValue {
++        bytes: oversized.bytes,
++        ceiling: refusal.ceiling,
++    })
++}
++
++/// Every row under `prefix` ([`MetadataStore::scan`]).
++pub(crate) async fn rows_under(
++    store: &(impl MetadataStore + ?Sized),
++    prefix: &[u8],
++) -> Result<StoredRows> {
++    match store.scan(prefix).await {
++        Ok(rows) => Ok(all_read(rows)),
++        Err(fault) => with_refused(fault).map(|(rows, _)| rows),
++    }
++}
++
++/// One page of `prefix` after `after` ([`MetadataStore::scan_page`]), with its cursor. A refused
++/// row is a row of the page.
++pub(crate) async fn page_under(
++    store: &(impl MetadataStore + ?Sized),
++    prefix: &[u8],
++    after: Option<&[u8]>,
++    limit: usize,
++) -> Result<(StoredRows, Option<Vec<u8>>)> {
++    match store.scan_page(prefix, after, limit).await {
++        Ok((rows, next)) => Ok((all_read(rows), next)),
++        Err(fault) => with_refused(fault),
++    }
++}
++
++fn all_read(rows: Vec<(Vec<u8>, Bytes)>) -> StoredRows {
++    rows.into_iter()
++        .map(|(key, value)| (key, StoredValue::Read(value)))
++        .collect()
++}
++
++/// The rows a refused `scan` or `scan_page` met, admissible and oversized merged by key, and its
++/// cursor. The merge keeps each list's own order, so a list that is out of order or repeats a key
++/// still is after it, where [`super::paging::checked_page`] refuses it.
++fn with_refused(fault: BoxError) -> Result<(StoredRows, Option<Vec<u8>>)> {
++    let refusal = fault.downcast::<ValueCeilingExceeded>()?;
++    if refusal.oversized.is_empty() {
++        return Err(refusal);
++    }
++    let ValueCeilingExceeded {
++        ceiling,
++        oversized,
++        admissible,
++        next,
++    } = *refusal;
++    let mut rows = Vec::with_capacity(admissible.len() + oversized.len());
++    let mut refused = oversized
++        .into_iter()
++        .map(|OversizedValue { key, bytes }| {
++            let refused = RefusedValue { bytes, ceiling };
++            (key, StoredValue::Refused(refused))
++        })
++        .peekable();
++    for (key, value) in admissible {
++        while let Some(row) = refused.next_if(|(oversized, _)| *oversized <= key) {
++            rows.push(row);
++        }
++        rows.push((key, StoredValue::Read(value)));
++    }
++    rows.extend(refused);
++    Ok((rows, next))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::super::paging::checked_page;
++    use super::*;
++
++    /// A store every read of which fails with the refusal it holds.
++    struct Raising(ValueCeilingExceeded);
++
++    #[async_trait::async_trait]
++    impl MetadataStore for Raising {
++        async fn get(&self, _: &[u8]) -> Result<Option<Bytes>> {
++            Err(Box::new(self.0.clone()))
++        }
++
++        async fn scan(&self, _: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
++            Err(Box::new(self.0.clone()))
++        }
++
++        async fn scan_page(
++            &self,
++            _: &[u8],
++            _: Option<&[u8]>,
++            _: usize,
++        ) -> Result<wyrd_traits::ScanPage> {
++            Err(Box::new(self.0.clone()))
++        }
++
++        async fn commit(&self, _: WriteBatch) -> Result<CommitOutcome> {
++            unreachable!("a read commits nothing")
++        }
++    }
++
++    fn raising(oversized: &[&str], admissible: &[&str], next: Option<&str>) -> Raising {
++        let key = |key: &&str| key.as_bytes().to_vec();
++        Raising(ValueCeilingExceeded {
++            ceiling: 10,
++            oversized: oversized
++                .iter()
++                .map(|name| OversizedValue {
++                    key: key(name),
++                    bytes: 11,
++                })
++                .collect(),
++            admissible: admissible
++                .iter()
++                .map(|name| (key(name), Bytes::from_static(b"small")))
++                .collect(),
++            next: next.as_ref().map(key),
++        })
++    }
++
++    /// The keys of `rows` in order, a refused one marked.
++    fn names(rows: &StoredRows) -> Vec<String> {
++        rows.iter()
++            .map(|(key, value)| {
++                let mark = match value {
++                    StoredValue::Read(_) => "",
++                    StoredValue::Refused(refused) => {
++                        assert_eq!((refused.bytes, refused.ceiling), (11, 10));
++                        "!"
++                    }
++                };
++                format!("{}{mark}", key.escape_ascii())
++            })
++            .collect()
++    }
++
++    /// A refusal of `asked` says so and nothing else; one that names no such value is the store's
++    /// own error, whatever its type.
++    #[test]
++    fn only_a_refusal_that_names_what_was_read_is_a_value() {
++        let refused = pollster::block_on(value_at(&raising(&["p:1"], &[], None), b"p:1"));
++        assert_eq!(
++            refused.unwrap(),
++            Some(StoredValue::Refused(RefusedValue {
++                bytes: 11,
++                ceiling: 10
++            }))
++        );
++        for store in [raising(&["p:2"], &[], None), raising(&[], &[], None)] {
++            let fault = pollster::block_on(value_at(&store, b"p:1")).unwrap_err();
++            assert_eq!(
++                fault.downcast_ref::<ValueCeilingExceeded>(),
++                Some(&store.0),
++                "unchanged"
++            );
++        }
++        let store = raising(&[], &["p:1"], None);
++        let fault = pollster::block_on(rows_under(&store, b"p:")).unwrap_err();
++        assert_eq!(
++            fault.downcast_ref::<ValueCeilingExceeded>(),
++            Some(&store.0),
++            "unchanged"
++        );
++    }
++
++    /// The oversized rows go back among the admissible ones where their keys put them: first,
++    /// between, last, and alone.
++    #[test]
++    fn refused_rows_come_back_in_key_order() {
++        for (oversized, admissible, rows) in [
++            (
++                &["p:1", "p:3", "p:4", "p:6"][..],
++                &["p:2", "p:5"][..],
++                &["p:1!", "p:2", "p:3!", "p:4!", "p:5", "p:6!"][..],
++            ),
++            (&["p:1", "p:2"], &[], &["p:1!", "p:2!"]),
++        ] {
++            let found =
++                pollster::block_on(rows_under(&raising(oversized, admissible, None), b"p:"));
++            assert_eq!(names(&found.unwrap()), rows);
++        }
++    }
++
++    /// The page contract holds over the two lists as one page: a refused row may be the cursor,
++    /// uses a slot of the limit, and breaks a clause as any row does.
++    #[test]
++    fn a_page_is_held_to_its_contract_over_refused_rows_too() {
++        let page = |oversized: &[&str], admissible: &[&str], next: Option<&str>| {
++            let store = raising(oversized, admissible, next);
++            pollster::block_on(checked_page(&store, b"p:", "a walk", Some(b"p:2"), 3))
++        };
++        let (rows, next) = page(&["p:4", "p:5"], &["p:3"], Some("p:5")).unwrap();
++        assert_eq!(names(&rows), ["p:3", "p:4!", "p:5!"]);
++        assert_eq!(next.as_deref(), Some(&b"p:5"[..]));
++
++        for (oversized, admissible, next, refusal) in [
++            (
++                &["p:4", "p:6"][..],
++                &["p:3", "p:5"][..],
++                Some("p:6"),
++                "4 rows for a limit of 3",
++            ),
++            (&["p:2"], &["p:3"], Some("p:3"), "p:2 at or behind p:2"),
++            (&["p:3"], &["p:3"], Some("p:3"), "p:3 at or behind p:3"),
++            (
++                &["p:5", "p:4"],
++                &["p:3"],
++                Some("p:4"),
++                "p:4 at or behind p:5",
++            ),
++            (&["zz"], &["p:3"], Some("zz"), "zz, outside the prefix"),
++            (
++                &["p:4"],
++                &["p:3"],
++                Some("p:3"),
++                "ending at p:4 with the cursor p:3",
++            ),
++        ] {
++            let breach = page(oversized, admissible, next).unwrap_err().to_string();
++            assert!(breach.contains(refusal), "{oversized:?}: {breach}");
++        }
++    }
++}
+diff --git a/crates/core/src/multipart/abort.rs b/crates/core/src/multipart/abort.rs
+index ebeb0ae..72f2aa2 100644
+--- a/crates/core/src/multipart/abort.rs
++++ b/crates/core/src/multipart/abort.rs
+@@ -603,7 +603,8 @@ pub async fn lost(
+     if now.as_deref() != Some(read) {
+         return Ok(Lost::Moved(now));
+     }
+-    if store.get(obligation_key).await?.is_none() {
++    // Presence alone, so a record the store refuses as too large to read holds the key too.
++    if metadata::value_at(store, obligation_key).await?.is_none() {
+         return Ok(Lost::Unexplained);
+     }
+     let now = store.get(session_key).await?;
+diff --git a/crates/core/src/multipart/commit.rs b/crates/core/src/multipart/commit.rs
+index 90211fe..6d0b8f8 100644
+--- a/crates/core/src/multipart/commit.rs
++++ b/crates/core/src/multipart/commit.rs
+@@ -377,7 +377,7 @@ use super::{
+     Refusal, RetireObligation, UploadId, UploadPartAnswer, UploadPartOutcome, E_TX_MILLIS,
+     MAX_COMPLETE_ATTEMPTS, MAX_PART_CHUNKS, MAX_STAGED_CHUNKS,
+ };
+-use crate::metadata;
++use crate::metadata::{self, StoredValue};
+ 
+ /// The lease a part commit must have left at the moment it is sent, and so the cover the quiesce
+ /// renewal asks for: `E_tx`'s five seconds, the number 0016 chose for how much lease a commit should
+@@ -937,6 +937,20 @@ impl Doubt {
+             .map_err(|fault| self.end(upload_id, Stop::Store(fault)))
+     }
+ 
++    /// [`Self::read`] of the attempt's `part:` key. A value the store refuses as too large to read
++    /// is no fault of the store but a damaged record, which a lap judges only after the reads that
++    /// follow it.
++    async fn read_part(
++        &self,
++        store: &impl MetadataStore,
++        upload_id: &UploadId,
++        key: &[u8],
++    ) -> Result<Option<StoredValue>, CommitError> {
++        metadata::value_at(store, key)
++            .await
++            .map_err(|fault| self.end(upload_id, Stop::Store(fault)))
++    }
++
+     /// With a compensation in doubt, read `obligation`'s key, which the round put under
+     /// `require_absent`: whether it holds the exact bytes the round put. The key names this
+     /// attempt and the epoch the round required (`0016:358-366`), and of this attempt's batches
+@@ -985,6 +999,12 @@ async fn gone_in_doubt(
+     })
+ }
+ 
++/// What a settle lap reads a `part:` value as: one that does not decode, or that the store refuses,
++/// is damage (ADR-0045).
++fn as_part_record(found: &StoredValue) -> Result<PartRecord, RecordError> {
++    found.record("part:", decode_part_record)
++}
++
+ /// **Settle a part commit answered `CommitUnknownResult`** (the module doc's *A commit in doubt*):
+ /// send nothing more, read at most [`SETTLE_LAPS`] laps, and answer
+ /// [`UploadPartOutcome::Committed`] only on the own-commit proof, the slot found gone and the
+@@ -1006,12 +1026,17 @@ async fn settle(
+         laps += 1;
+         // The lap's four reads, in order. Each is folded into the doubt before the next is made,
+         // so a read that fails later in the lap keeps what the earlier ones showed.
+-        let part = doubt.read(store, upload_id, &part_at).await?;
++        let part = doubt.read_part(store, upload_id, &part_at).await?;
+         // A changed part key is another writer's record only if it decodes (ADR-0045). Damage
+         // there is answered below, once the own-commit proof has been tried.
+         let mut torn = None;
+-        if part.as_ref() != required {
+-            match part.as_deref().map(decode_part_record).transpose() {
++        let unchanged = match (&part, required) {
++            (Some(found), Some(prior)) => found.is(prior),
++            (None, None) => true,
++            _ => false,
++        };
++        if !unchanged {
++            match part.as_ref().map(as_part_record).transpose() {
+                 // A record where the commit required none: it cannot land from now on, since a
+                 // `part:` record goes only after the session leaves `Open` (`0016:351`).
+                 Ok(Some(_)) if required.is_none() => doubt.cannot_land(),
+@@ -1033,8 +1058,8 @@ async fn settle(
+         // What it found that keeps the proof from answering, if anything, is the doubt's cause.
+         let mut disproof = None;
+         if required.is_none() && matches!(slot, Ok(SlotSeen::Gone)) {
+-            let found = doubt.read(store, upload_id, &part_at).await?;
+-            match found.as_deref().map(decode_part_record).transpose() {
++            let found = doubt.read_part(store, upload_id, &part_at).await?;
++            match found.as_ref().map(as_part_record).transpose() {
+                 // No record: with `Open@E` read next, no commit of this attempt landed, and
+                 // damage took the slot.
+                 Ok(None) => disproof = Some(slot_lost_at(attempt)),
+@@ -1151,8 +1176,7 @@ async fn staged_elsewhere(
+     attempt: &StagedAttempt,
+ ) -> Result<u64, Stop> {
+     let mut total = 0u64;
+-    for (key, value) in store
+-        .scan(&psum_range(attempt.upload_id()))
++    for (key, value) in metadata::rows_under(store, &psum_range(attempt.upload_id()))
+         .await
+         .map_err(Stop::Store)?
+     {
+@@ -1160,7 +1184,9 @@ async fn staged_elsewhere(
+         if part_number == attempt.part_number() {
+             continue;
+         }
+-        let summary = decode_part_summary(&value).map_err(Stop::Record)?;
++        let summary = value
++            .record("psum:", decode_part_summary)
++            .map_err(Stop::Record)?;
+         total = total.saturating_add(u64::from(summary.chunks));
+     }
+     Ok(total)
+diff --git a/crates/core/src/multipart/create.rs b/crates/core/src/multipart/create.rs
+index 7f6b5aa..0bf3b00 100644
+--- a/crates/core/src/multipart/create.rs
++++ b/crates/core/src/multipart/create.rs
+@@ -41,7 +41,9 @@ use super::{
+     AdmissionRecord, Backpressure, Budget, CreateOutcome, RecordError, Refusal, SessionRecord,
+     UploadId, MAX_UPLOAD_ID_ATTEMPTS, MPUCTL_KEY,
+ };
+-use crate::metadata::{self, InodeId, SegmentNonce, MAX_VALUE_BYTES, SEGGRP_MARKER};
++use crate::metadata::{
++    self, value_at, InodeId, SegmentNonce, StoredValue, MAX_VALUE_BYTES, SEGGRP_MARKER,
++};
+ 
+ /// What one `CreateMultipartUpload` asks for. Every field is the caller's: core composes no
+ /// name and reads no clock.
+@@ -508,14 +510,14 @@ impl Identity {
+     }
+ 
+     /// What a read of this identity's `mpu:<id>` found.
+-    fn judge(&self, found: Option<&Bytes>) -> Found {
++    fn judge(&self, found: Option<&StoredValue>) -> Found {
+         match found {
+-            Some(bytes) if *bytes == self.session => Found::Exact,
+-            Some(bytes) => match decode_session_record(bytes) {
++            Some(StoredValue::Read(bytes)) if *bytes == self.session => Found::Exact,
++            Some(StoredValue::Read(bytes)) => match decode_session_record(bytes) {
+                 Ok(record) if self.record.same_session(&record) => Found::Moved,
+                 _ => Found::Other,
+             },
+-            None => Found::Other,
++            Some(StoredValue::Refused(_)) | None => Found::Other,
+         }
+     }
+ 
+@@ -604,14 +606,14 @@ enum Found {
+     /// Not R, but this identity's own session moved on (`SessionRecord::same_session`): the
+     /// same nonce and request, at a later epoch or state.
+     Moved,
+-    /// Nothing, or a record that is not this identity's session: another nonce or request, or
+-    /// bytes that do not decode as a session.
++    /// Nothing, or a record that is not this identity's session: another nonce or request, bytes
++    /// that do not decode as a session, or a value the store refuses as too large to read.
+     Other,
+ }
+ 
+ /// The settling read: one read of this identity's `mpu:<id>`.
+ async fn read_own(store: &impl MetadataStore, identity: &Identity) -> Result<Found, BoxError> {
+-    Ok(identity.judge(store.get(&identity.session_key).await?.as_ref()))
++    Ok(identity.judge(value_at(store, &identity.session_key).await?.as_ref()))
+ }
+ 
+ /// End a create that did not admit, by the settling rule. While held or unsettled it first
+@@ -648,8 +650,8 @@ async fn finish(
+ 
+ /// The four records one attempt decides on, each read fresh.
+ struct View {
+-    session: Option<Bytes>,
+-    group: Option<Bytes>,
++    session: Option<StoredValue>,
++    group: Option<StoredValue>,
+     ledger: Option<Bytes>,
+     /// The bucket as a write pins it: `None` when it has no record or a delete holds it.
+     bucket: Option<metadata::BucketPin>,
+@@ -665,8 +667,8 @@ impl View {
+         bucket: &str,
+     ) -> Result<Self, BoxError> {
+         Ok(Self {
+-            session: store.get(&identity.session_key).await?,
+-            group: store.get(&identity.group_key).await?,
++            session: value_at(store, &identity.session_key).await?,
++            group: value_at(store, &identity.group_key).await?,
+             ledger: store.get(MPUCTL_KEY).await?,
+             bucket: metadata::BucketPin::read(store, bucket).await?,
+         })
+diff --git a/crates/core/src/multipart/stage.rs b/crates/core/src/multipart/stage.rs
+index 02dd81b..bb15503 100644
+--- a/crates/core/src/multipart/stage.rs
++++ b/crates/core/src/multipart/stage.rs
+@@ -1116,14 +1116,16 @@ async fn read_session(store: &impl MetadataStore, upload_id: &UploadId) -> Resul
+     judge_session(found).map_err(Stop::Record)
+ }
+ 
+-/// Every D server with a drain record, whatever its value: `require_absent` tests presence.
++/// Every D server with a drain record, whatever its value, one the store refuses as too large to
++/// read included: `require_absent` tests presence.
+ async fn draining(store: &impl MetadataStore) -> Result<BTreeSet<DServerId>, BoxError> {
+-    Ok(store
+-        .scan(metadata::DESIRED_DSERVER_PREFIX)
+-        .await?
+-        .into_iter()
+-        .filter_map(|(key, _)| metadata::parse_desired_dserver_key(&key))
+-        .collect())
++    Ok(
++        metadata::rows_under(store, metadata::DESIRED_DSERVER_PREFIX)
++            .await?
++            .into_iter()
++            .filter_map(|(key, _)| metadata::parse_desired_dserver_key(&key))
++            .collect(),
++    )
+ }
+ 
+ /// A chunk's placement: `fragments` servers on distinct failure domains, none draining — the
+@@ -1311,7 +1313,9 @@ async fn reserve(
+                 if probes == request.max_inflight_parts {
+                     return full();
+                 }
+-                let taken: BTreeSet<Vec<u8>> = match store.scan(&slot_range(upload_id)).await {
++                // By key alone: a slot whose value the store refuses is taken too.
++                let slots = metadata::rows_under(store, &slot_range(upload_id)).await;
++                let taken: BTreeSet<Vec<u8>> = match slots {
+                     Ok(found) => found.into_iter().map(|(key, _)| key).collect(),
+                     Err(fault) => return Err(doubt.end(upload_id, Stop::Store(fault))),
+                 };
+diff --git a/crates/core/src/repair.rs b/crates/core/src/repair.rs
+index 3dba18c..0a12acb 100644
+--- a/crates/core/src/repair.rs
++++ b/crates/core/src/repair.rs
+@@ -19,7 +19,7 @@
+ use wyrd_chunk_format::{EcSchemeType, FragmentHeader};
+ use wyrd_traits::{ChunkId, FragmentId, MetadataStore, Result, WriteBatch};
+ 
+-use crate::metadata::EcScheme;
++use crate::metadata::{self, EcScheme};
+ 
+ /// Key prefix for the **repair queue** ledger — the chunks a corruption finding has
+ /// flagged for reconstruction. Mirrors the `pending:` / `orphan:` ledger pattern
+@@ -150,7 +150,9 @@ pub async fn enqueue_repair(
+ /// producers feed the **same** queue.
+ pub async fn queued_repairs(meta: &dyn MetadataStore) -> Result<Vec<ChunkId>> {
+     let mut chunks = Vec::new();
+-    for (key, _value) in meta.scan(REPAIR_PREFIX).await? {
++    // The key is the whole obligation, so one whose value the store refuses as too large to read
++    // is queued like any other.
++    for (key, _value) in metadata::rows_under(meta, REPAIR_PREFIX).await? {
+         if let Some(chunk) = parse_repair_key(&key) {
+             chunks.push(chunk);
+         }
+diff --git a/crates/core/src/write.rs b/crates/core/src/write.rs
+index 37a52a0..cbb6a86 100644
+--- a/crates/core/src/write.rs
++++ b/crates/core/src/write.rs
+@@ -905,25 +905,25 @@ where
+ /// chunk-store delete (a later milestone).
+ ///
+ /// A value it cannot read as an **ordinary** pending lease — an owned multipart staging entry
+-/// filed under `pending:`, a torn or malformed value — is **skipped**: neither reclaimed nor
+-/// deleted, while the sweep goes on for every other entry and still commits their reclaim. The
+-/// skip is then reported, never passed off as success: the call returns
+-/// [`WriteError::UnreadablePendingEntries`], naming each skipped key and carrying the chunk ids
+-/// the sweep did reclaim. That is ADR-0045 decision 3 for a maintenance sweep — classify, skip
+-/// and surface the record, never act on it — through the one channel this module has, its
+-/// result (it has no `tracing` seam), so what reaches a human is whatever the caller does with
+-/// that error. Aborting on the first such value instead would leave one misfiled record stalling
+-/// the reclaim of every expired lease beside it, in any scan order.
++/// filed under `pending:`, a torn or malformed value, one the store refuses as too large to read
++/// — is **skipped**: neither reclaimed nor deleted, while the sweep goes on for every other entry
++/// and still commits their reclaim. The skip is then reported, never passed off as success: the
++/// call returns [`WriteError::UnreadablePendingEntries`], naming each skipped key and carrying the
++/// chunk ids the sweep did reclaim. That is ADR-0045 decision 3 for a maintenance sweep —
++/// classify, skip and surface the record, never act on it — through the one channel this module
++/// has, its result (it has no `tracing` seam), so what reaches a human is whatever the caller does
++/// with that error. Aborting on the first such value instead would leave one misfiled record
++/// stalling the reclaim of every expired lease beside it, in any scan order.
+ pub async fn sweep_expired_leases(
+     meta: &impl MetadataStore,
+     now_millis: u64,
+ ) -> Result<Vec<ChunkId>> {
+-    let pending = meta.scan(b"pending:").await?;
++    let pending = metadata::rows_under(meta, b"pending:").await?;
+     let mut batch = WriteBatch::new();
+     let mut reclaimed = Vec::new();
+     let mut skipped = Vec::new();
+     for (key, value) in pending {
+-        let entry = match metadata::decode_pending_entry(&value) {
++        let entry = match value.record("pending:", metadata::decode_pending_entry) {
+             Ok(entry) => entry,
+             Err(fault) => {
+                 skipped.push((key, fault));
+diff --git a/crates/core/tests/oversized_value_readers.rs b/crates/core/tests/oversized_value_readers.rs
+new file mode 100644
+index 0000000..1702bf8
+--- /dev/null
++++ b/crates/core/tests/oversized_value_readers.rs
+@@ -0,0 +1,1028 @@
++//! What each `wyrd-core` reader does with a value a store refuses as past the value ceiling
++//! (#1280): a [`ValueCeilingExceeded`], raised by `get`, `scan` and `scan_page`, that names the
++//! oversized rows and carries the others.
++//!
++//! The rule under test: an oversized row takes the branch an **undecodable** value under the same
++//! key takes, and every other row is handled as if the oversized one had not been there. So each
++//! case runs on two stores holding the same rows, among them a value of 100,001 bytes that does
++//! not decode either, and states one outcome for both:
++//!
++//! * [`Refusing`], redb behind a wrapper that raises the typed error for such a value. No shipped
++//!   store raises it yet;
++//! * plain in-memory redb, which hands the value over, so the reader meets bytes it cannot decode.
++//!
++//! Where a reader stops on both, the first may report the store's own error and the second the
++//! damaged record. Two cases meet that: a read **by name** whose root is oversized, and a create
++//! whose admission ledger is.
++
++#![forbid(unsafe_code)]
++
++use std::collections::VecDeque;
++use std::future::Future;
++use std::sync::{Arc, Mutex, Once};
++
++use async_trait::async_trait;
++use bytes::Bytes;
++use pollster::block_on;
++use wyrd_core::inode_alloc::{self, AllocRuntime};
++use wyrd_core::metadata::{
++    self, bucket_fence_key, bucket_key, decode, desired_dserver_key, dirent_key, encode, inode_key,
++    pending_key, repoint_chunk, resolve_chunk_map, resolve_current_chunk_map,
++    resolve_named_chunk_map, resolve_named_record, seg_key, seggrp_key, BucketPin, ChunkMap,
++    ChunkMapError, ChunkRef, DirentRecord, EcScheme, InodeRecord, InodeState, Marker, NamePin,
++    NamedPrior, PendingEntry, Repoint, SegmentGroup, SegmentNonce, SegmentRecord, SegmentRef,
++    SegmentedMap, MARKER_KEY,
++};
++use wyrd_core::multipart::abort::{lost, Lost};
++use wyrd_core::multipart::commit::{upload_part, CommitError, Stop, UploadPartError};
++use wyrd_core::multipart::create::{create_session, CreateError, CreateRequest, CreateRuntime};
++use wyrd_core::multipart::stage::{StageClock, StageRequest, StageRuntime};
++use wyrd_core::multipart::{
++    mpu_key, part_key, psum_key, retire_key, slot_key, AttemptId, Budget, CreateOutcome,
++    PartNumber, RecordError, RetireMode, RetireToken, SlotIndex, UploadId, UploadPartOutcome,
++    MAX_PART_CHUNKS, MPUCTL_KEY, MPUFENCE_KEY,
++};
++use wyrd_core::placement::Topology;
++use wyrd_core::repair::{queued_repairs, repair_key};
++use wyrd_core::write::{sweep_expired_leases, WriteError};
++use wyrd_metadata_redb::RedbMetadataStore;
++use wyrd_traits::{
++    BoxError, ChunkId, ChunkStore, CommitOutcome, CommitUnknownResult, FragmentId, Health,
++    MetadataStore, OversizedValue, PlacementChunkStore, Result, ScanPage, ValueCeilingExceeded,
++    WriteBatch,
++};
++
++/// The ceiling, spelled out so that a change to the shipped constant fails here.
++const CEILING: usize = 100_000;
++const _: () = assert!(CEILING == wyrd_traits::MAX_VALUE_BYTES);
++const _: () = assert!(CEILING == wyrd_core::metadata::MAX_VALUE_BYTES);
++
++/// One byte past the ceiling, and no record of any namespace.
++fn oversized() -> Bytes {
++    Bytes::from(vec![b'x'; CEILING + 1])
++}
++
++// ─────────────────────────────── the two stores ───────────────────────────────
++
++/// A store one leg of a case runs on. The rows are seeded and inspected on the redb store itself,
++/// so neither depends on what the leg's reads refuse.
++trait Leg: MetadataStore {
++    /// Whether this store refuses an oversized value.
++    const REFUSES: bool;
++
++    fn over(redb: RedbMetadataStore) -> Self;
++    fn redb(&self) -> &RedbMetadataStore;
++}
++
++impl Leg for RedbMetadataStore {
++    const REFUSES: bool = false;
++
++    fn over(redb: RedbMetadataStore) -> Self {
++        redb
++    }
++
++    fn redb(&self) -> &RedbMetadataStore {
++        self
++    }
++}
++
++/// redb, returning no value past the ceiling: a read that meets one is refused with the typed
++/// error, carrying the rows it would have returned beside it.
++struct Refusing(RedbMetadataStore);
++
++impl Leg for Refusing {
++    const REFUSES: bool = true;
++
++    fn over(redb: RedbMetadataStore) -> Self {
++        Self(redb)
++    }
++
++    fn redb(&self) -> &RedbMetadataStore {
++        &self.0
++    }
++}
++
++/// `rows` and their cursor, or the refusal of the read that met them.
++fn refuse_oversized(rows: Vec<(Vec<u8>, Bytes)>, next: Option<Vec<u8>>) -> Result<ScanPage> {
++    let (oversized, admissible): (Vec<_>, Vec<_>) = rows
++        .into_iter()
++        .partition(|(_, value)| value.len() > CEILING);
++    if oversized.is_empty() {
++        return Ok((admissible, next));
++    }
++    Err(Box::new(ValueCeilingExceeded {
++        ceiling: CEILING,
++        oversized: oversized
++            .into_iter()
++            .map(|(key, value)| OversizedValue {
++                key,
++                bytes: value.len(),
++            })
++            .collect(),
++        admissible,
++        next,
++    }))
++}
++
++#[async_trait]
++impl MetadataStore for Refusing {
++    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
++        let Some(value) = self.0.get(key).await? else {
++            return Ok(None);
++        };
++        let (mut row, _) = refuse_oversized(vec![(key.to_vec(), value)], None)?;
++        Ok(row.pop().map(|(_, value)| value))
++    }
++
++    async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
++        refuse_oversized(self.0.scan(prefix).await?, None).map(|(rows, _)| rows)
++    }
++
++    async fn scan_page(
++        &self,
++        prefix: &[u8],
++        after: Option<&[u8]>,
++        limit: usize,
++    ) -> Result<ScanPage> {
++        let (rows, next) = self.0.scan_page(prefix, after, limit).await?;
++        refuse_oversized(rows, next)
++    }
++
++    async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
++        self.0.commit(batch).await
++    }
++}
++
++/// A leg whose rows change under a read: after the answer to each `get` of `key`, whether bytes or
++/// a refusal, the next queued batch lands.
++struct Changing<'a, S> {
++    leg: &'a S,
++    key: Vec<u8>,
++    changes: Mutex<VecDeque<WriteBatch>>,
++    /// The commit whose outcome is reported as unknown and out of flight, if any.
++    unknown: Mutex<Option<Unknown>>,
++}
++
++/// The first commit putting `key` is answered with an unknown outcome, once `lands` has turned
++/// its batch into what lands instead.
++struct Unknown {
++    key: Vec<u8>,
++    lands: fn(WriteBatch) -> Vec<WriteBatch>,
++}
++
++impl<'a, S: Leg> Changing<'a, S> {
++    fn after_each_get(
++        leg: &'a S,
++        key: Vec<u8>,
++        changes: impl IntoIterator<Item = WriteBatch>,
++    ) -> Self {
++        Self {
++            leg,
++            key,
++            changes: Mutex::new(changes.into_iter().collect()),
++            unknown: Mutex::new(None),
++        }
++    }
++
++    fn at_an_unknown_commit(
++        leg: &'a S,
++        key: Vec<u8>,
++        lands: fn(WriteBatch) -> Vec<WriteBatch>,
++    ) -> Self {
++        Self {
++            unknown: Mutex::new(Some(Unknown { key, lands })),
++            ..Self::after_each_get(leg, Vec::new(), [])
++        }
++    }
++
++    /// Every queued change landed, so the read went through the window the case is about.
++    fn assert_spent(&self) {
++        assert!(self.changes.lock().unwrap().is_empty());
++        assert!(self.unknown.lock().unwrap().is_none());
++    }
++}
++
++#[async_trait]
++impl<S: Leg> MetadataStore for Changing<'_, S> {
++    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
++        let answer = self.leg.get(key).await;
++        if key == self.key {
++            let change = self.changes.lock().unwrap().pop_front();
++            if let Some(change) = change {
++                land(self.leg, change);
++            }
++        }
++        answer
++    }
++
++    async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
++        self.leg.scan(prefix).await
++    }
++
++    async fn scan_page(
++        &self,
++        prefix: &[u8],
++        after: Option<&[u8]>,
++        limit: usize,
++    ) -> Result<ScanPage> {
++        self.leg.scan_page(prefix, after, limit).await
++    }
++
++    async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
++        let unknown = self
++            .unknown
++            .lock()
++            .unwrap()
++            .take_if(|unknown| batch.puts.iter().any(|(key, _)| *key == unknown.key));
++        let Some(Unknown { lands, .. }) = unknown else {
++            return self.leg.commit(batch).await;
++        };
++        for batch in lands(batch) {
++            land(self.leg, batch);
++        }
++        Err(Box::new(CommitUnknownResult {
++            backend: "scripted",
++            code: None,
++            detail: "scripted unknown outcome".into(),
++            may_still_commit: false,
++        }))
++    }
++}
++
++fn land(leg: &impl Leg, batch: WriteBatch) {
++    assert_eq!(
++        block_on(leg.redb().commit(batch)).unwrap(),
++        CommitOutcome::Committed
++    );
++}
++
++/// A batch putting `rows`.
++fn puts(rows: impl IntoIterator<Item = (Vec<u8>, Bytes)>) -> WriteBatch {
++    rows.into_iter()
++        .fold(WriteBatch::new(), |batch, (key, value)| {
++            batch.put(key, value)
++        })
++}
++
++/// A store holding exactly `rows`.
++fn holding<S: Leg>(rows: impl IntoIterator<Item = (Vec<u8>, Bytes)>) -> S {
++    let leg = S::over(RedbMetadataStore::in_memory().unwrap());
++    land(&leg, puts(rows));
++    leg
++}
++
++/// Every key the store holds under `prefix`.
++fn keys(leg: &impl Leg, prefix: &[u8]) -> Vec<Vec<u8>> {
++    let rows = block_on(leg.redb().scan(prefix)).unwrap();
++    rows.into_iter().map(|(key, _)| key).collect()
++}
++
++/// Each case as two tests, one per store.
++macro_rules! on_both_stores {
++    ($($case:ident)*) => {$(
++        mod $case {
++            #[test]
++            fn on_a_store_that_refuses_the_value() {
++                super::cases::$case::<super::Refusing>();
++            }
++
++            #[test]
++            fn on_plain_redb() {
++                super::cases::$case::<super::RedbMetadataStore>();
++            }
++        }
++    )*};
++}
++
++on_both_stores! {
++    an_oversized_inode_sets_the_floor_and_is_named
++    a_startup_walk_resumes_past_an_oversized_row_at_a_page_boundary
++    the_lease_sweep_skips_an_oversized_entry_and_reclaims_the_rest
++    an_oversized_segment_is_over_the_ceiling
++    an_oversized_segment_of_a_retired_generation_restarts_the_resolve
++    an_oversized_root_on_a_re_read_by_id_is_undecodable
++    an_oversized_root_under_a_name_that_holds_is_reported
++    an_oversized_root_under_a_name_that_moved_restarts_the_read
++    a_value_oversized_only_at_the_confirming_read_restarts_the_read
++    the_allocator_passes_an_id_an_oversized_row_occupies
++    an_oversized_queued_repair_is_still_queued
++    an_unlink_under_an_oversized_gate_record_marks_inline
++    an_oversized_bucket_fence_still_stands
++    a_create_mints_again_past_an_oversized_record
++    a_create_settles_its_doubt_on_an_oversized_record
++    an_abort_finds_an_oversized_obligation_in_its_way
++    an_upload_goes_around_oversized_presence_records
++    an_upload_stops_on_another_parts_oversized_summary
++    a_part_commit_is_proved_by_its_slot_past_an_oversized_part_record
++}
++
++// ─────────────────────────────── fixtures ───────────────────────────────
++
++const NONCE: &str = "0123456789abcdef0123456789abcdef";
++const INODE: u64 = 5;
++const PARENT: u64 = 0;
++const NAME: &str = "photos/object";
++const T0: u64 = 1_000_000;
++
++fn chunk(id: ChunkId) -> ChunkRef {
++    ChunkRef {
++        id,
++        scheme: EcScheme::None,
++        len: 4,
++        placement: vec![0],
++    }
++}
++
++fn root(chunk_map: ChunkMap, size: u64, version: u64) -> InodeRecord {
++    InodeRecord {
++        size,
++        chunk_map,
++        state: InodeState::Committed,
++        version,
++        ..Default::default()
++    }
++}
++
++/// A committed root of one chunk.
++fn flat(id: ChunkId, version: u64) -> InodeRecord {
++    root(vec![chunk(id)].into(), 4, version)
++}
++
++/// A committed root over two one-chunk segments, chunks 1 and 2, and their rows.
++fn segmented() -> (InodeRecord, [(Vec<u8>, Bytes); 2]) {
++    let group = SegmentGroup::new(NONCE, 7).unwrap();
++    let rows = [0u32, 1].map(|index| {
++        let offset = u64::from(index) * 4;
++        let record = SegmentRecord::new(vec![chunk(u128::from(index) + 1)], offset).unwrap();
++        (seg_key(&group, index).unwrap(), encode(&record))
++    });
++    let refs = [0u32, 1].map(|index| SegmentRef {
++        index,
++        byte_offset: u64::from(index) * 4,
++        byte_len: 4,
++    });
++    let map = SegmentedMap::new(group, refs.to_vec()).unwrap();
++    (root(ChunkMap::Segmented(map), 8, 7), rows)
++}
++
++fn dirent(inode: u64) -> (Vec<u8>, Bytes) {
++    (dirent_key(PARENT, NAME), encode(&DirentRecord { inode }))
++}
++
++/// The chunk-map fault `answer` failed with.
++fn chunk_map_fault<T: std::fmt::Debug>(answer: Result<T>) -> ChunkMapError {
++    let fault = answer.expect_err("the read must fail");
++    match fault.downcast::<ChunkMapError>() {
++        Ok(fault) => *fault,
++        Err(other) => panic!("not a chunk-map fault of the object: {other}"),
++    }
++}
++
++/// `fault` is the refusal of `key`'s value exactly as the store raised it.
++fn assert_the_stores_own_refusal(fault: &BoxError, key: &[u8]) {
++    assert_eq!(
++        fault.downcast_ref::<ValueCeilingExceeded>(),
++        Some(&ValueCeilingExceeded {
++            ceiling: CEILING,
++            oversized: vec![OversizedValue {
++                key: key.to_vec(),
++                bytes: CEILING + 1,
++            }],
++            admissible: Vec::new(),
++            next: None,
++        }),
++        "{fault}"
++    );
++}
++
++/// What `tracing` emitted while `run` ran, one JSON event a line.
++fn audited<T>(run: impl FnOnce() -> T) -> (T, String) {
++    use tracing_subscriber::layer::SubscriberExt;
++
++    #[derive(Clone, Default)]
++    struct Sink(Arc<Mutex<Vec<u8>>>);
++    impl std::io::Write for Sink {
++        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
++            self.0.lock().unwrap().extend_from_slice(bytes);
++            Ok(bytes.len())
++        }
++        fn flush(&mut self) -> std::io::Result<()> {
++            Ok(())
++        }
++    }
++
++    // An enabled default for the whole process, so no callsite is first met with none and
++    // disabled for every later test.
++    static ENABLED: Once = Once::new();
++    ENABLED.call_once(|| {
++        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
++    });
++    let sink = Sink::default();
++    let writer = sink.clone();
++    let layer = tracing_subscriber::fmt::layer()
++        .json()
++        .with_writer(move || writer.clone());
++    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
++    let answer = tracing::dispatcher::with_default(&dispatch, run);
++    let logged = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
++    (answer, logged)
++}
++
++/// The keys the startup walk's audit events name, in the order they were emitted.
++fn audited_inode_rows(logged: &str) -> Vec<String> {
++    logged
++        .lines()
++        .filter(|line| line.contains("wyrd.metadata.recovery.audit"))
++        .map(|line| {
++            assert!(line.contains("undecodable-inode-record"), "{line}");
++            let (_, rest) = line
++                .split_once(r#""key":""#)
++                .expect("the event names a key");
++            rest.split('"').next().unwrap().to_owned()
++        })
++        .collect()
++}
++
++// ─────────────────────────────── multipart fixtures ───────────────────────────────
++
++const BUCKET: &str = "photos";
++const BUCKET_RECORD: &[u8] = br#"{"name":"photos","created_at_millis":1}"#;
++
++fn upload_id(n: u128) -> UploadId {
++    UploadId::new(format!("{n:032x}")).unwrap()
++}
++
++fn nonce(n: u128) -> SegmentNonce {
++    SegmentNonce::new(format!("{:032x}", n ^ 0x5a5a_5a5a)).unwrap()
++}
++
++/// Mints identity 1, then 2, and so on; waits for nothing.
++struct Minting(u128);
++
++impl CreateRuntime for Minting {
++    fn mint(&mut self) -> (UploadId, SegmentNonce) {
++        self.0 += 1;
++        (upload_id(self.0), nonce(self.0))
++    }
++
++    fn jitter(&mut self) -> u64 {
++        0
++    }
++
++    fn wait(&mut self, _millis: u64) -> impl Future<Output = ()> + Send {
++        std::future::ready(())
++    }
++}
++
++/// Create a session in [`BUCKET`].
++fn create(store: &impl MetadataStore) -> std::result::Result<CreateOutcome, CreateError> {
++    let profile: Budget = decode(
++        br#"{"w_ref":16,"max_part_chunks":1,"max_parts_per_session":1,"max_inflight_parts":1,"max_staged_chunks":1}"#,
++    )
++    .unwrap();
++    let request = CreateRequest {
++        bucket: BUCKET,
++        parent: PARENT,
++        object: NAME,
++        content_type: None,
++        created_at_millis: T0,
++        clock_source: "wall",
++    };
++    block_on(create_session(store, &profile, &request, &mut Minting(0)))
++}
++
++/// The id of a session created in [`BUCKET`].
++fn created(leg: &impl Leg) -> UploadId {
++    match create(leg) {
++        Ok(CreateOutcome::Created { upload_id }) => upload_id,
++        other => panic!("expected Created, got {other:?}"),
++    }
++}
++
++/// A clock that stands still, and a timer that never fires.
++struct Staging(ChunkId);
++
++impl StageClock for Staging {
++    fn now_millis(&self) -> u64 {
++        T0
++    }
++}
++
++impl StageRuntime for Staging {
++    fn next_chunk_id(&mut self) -> ChunkId {
++        self.0 += 1;
++        self.0
++    }
++
++    fn wait(&self, _millis: u64) -> impl Future<Output = ()> + Send {
++        std::future::pending()
++    }
++}
++
++/// D servers that accept every fragment and record where each one went.
++#[derive(Default)]
++struct Fleet(Mutex<Vec<u64>>);
++
++#[async_trait]
++impl ChunkStore for Fleet {
++    async fn put_fragment(&self, _: FragmentId, _: Bytes, _: Option<u64>) -> Result<()> {
++        Err("a staged write must address a D server".into())
++    }
++
++    async fn get_fragment(&self, _: FragmentId) -> Result<Option<Bytes>> {
++        Ok(None)
++    }
++
++    async fn list_fragments(&self) -> Result<Vec<FragmentId>> {
++        Ok(Vec::new())
++    }
++
++    async fn delete_fragment(&self, _: FragmentId) -> Result<()> {
++        Ok(())
++    }
++
++    async fn health(&self) -> Result<Health> {
++        Ok(Health::Healthy)
++    }
++}
++
++#[async_trait]
++impl PlacementChunkStore for Fleet {
++    async fn put_fragment_at(
++        &self,
++        dserver: u64,
++        _: FragmentId,
++        _: Bytes,
++        _: Option<u64>,
++    ) -> Result<()> {
++        self.0.lock().unwrap().push(dserver);
++        Ok(())
++    }
++}
++
++/// Upload one chunk as part 1 of `upload`, on a fleet of D servers 0 and 1: the session's
++/// `attempt`th attempt at it.
++async fn upload_part_1(
++    store: &impl MetadataStore,
++    fleet: &Fleet,
++    upload: &UploadId,
++    attempt: u128,
++) -> std::result::Result<UploadPartOutcome, UploadPartError> {
++    let mut topology = Topology::default();
++    topology.register(0, "d0".to_owned());
++    topology.register(1, "d1".to_owned());
++    let mut staging = Staging(attempt * 100);
++    let attempt = AttemptId::new(format!("{attempt:032x}")).unwrap();
++    let request = StageRequest {
++        upload_id: upload,
++        part_number: PartNumber::new(1).unwrap(),
++        attempt_id: &attempt,
++        max_inflight_parts: 2,
++        lease_ttl_millis: 10_000,
++        chunk_size: 64,
++        scheme: EcScheme::None,
++        topology: &topology,
++        write_window_millis: 3_000,
++        max_part_chunks: MAX_PART_CHUNKS,
++        body_idle_millis: 1_000_000,
++    };
++    let body = futures_util::stream::iter([Ok::<_, BoxError>(Bytes::from_static(b"part one"))]);
++    upload_part(store, fleet, &mut staging, &request, body).await
++}
++
++/// The allocator's clock, standing still.
++struct Allocating;
++
++impl AllocRuntime for Allocating {
++    fn now_millis(&mut self) -> u64 {
++        T0
++    }
++
++    fn wait(&mut self, _millis: u64) -> impl Future<Output = ()> + Send {
++        std::future::ready(())
++    }
++}
++
++// ─────────────────────────────── the cases ───────────────────────────────
++
++mod cases {
++    use super::*;
++
++    /// (a) The mark comes from the key, so an oversized row raises it like any other, and it is
++    /// named. Each arrangement puts a healthy row on both sides of it in the store's key order
++    /// (`inode:1` < `inode:10` < `inode:2`), and in the last two the mark is one of those.
++    pub fn an_oversized_inode_sets_the_floor_and_is_named<S: Leg>() {
++        for (before, large, after, floor) in [(1, 10, 2, 10), (1, 5, 9, 9), (10, 5, 6, 10)] {
++            let leg: S = holding([
++                (inode_key(before), encode(&flat(1, 1))),
++                (inode_key(large), oversized()),
++                (inode_key(after), encode(&flat(2, 1))),
++            ]);
++            let (mark, logged) = audited(|| block_on(metadata::high_water_marks(&leg)));
++            assert_eq!(mark.expect("one damaged row never fails the walk"), floor);
++            assert_eq!(audited_inode_rows(&logged), [format!("inode:{large}")]);
++        }
++    }
++
++    /// An oversized row uses a slot of its page and may be the page's cursor: with one on each
++    /// side of the first page's end, the walk neither stops, nor skips a row, nor sees one twice.
++    pub fn a_startup_walk_resumes_past_an_oversized_row_at_a_page_boundary<S: Leg>() {
++        // The walk's page size, spelled here: if it moves, the rows below no longer sit on the
++        // boundary.
++        const PAGE: usize = 1024;
++        let mut ids: Vec<u64> = (1..=PAGE as u64 + 10).collect();
++        ids.sort_by_key(|&id| inode_key(id));
++        let large = [ids[PAGE - 2], ids[PAGE - 1], ids[PAGE]];
++        let healthy = encode(&flat(1, 1));
++        let leg: S = holding(ids.iter().map(|&id| {
++            let value = if large.contains(&id) {
++                oversized()
++            } else {
++                healthy.clone()
++            };
++            (inode_key(id), value)
++        }));
++        let (mark, logged) = audited(|| block_on(metadata::high_water_marks(&leg)));
++        assert_eq!(mark.unwrap(), PAGE as u64 + 10);
++        assert_eq!(
++            audited_inode_rows(&logged),
++            large.map(|id| format!("inode:{id}"))
++        );
++    }
++
++    /// (b) An oversized entry is listed as skipped and left in place, and the expired leases on
++    /// both sides of it are reclaimed. A live one stays.
++    pub fn the_lease_sweep_skips_an_oversized_entry_and_reclaims_the_rest<S: Leg>() {
++        let lease = |expiry| {
++            encode(&PendingEntry {
++                lease_expiry_millis: expiry,
++                owner: None,
++                staged: None,
++            })
++        };
++        let leg: S = holding([
++            (pending_key(1), lease(T0 - 1)),
++            (pending_key(2), oversized()),
++            (pending_key(3), lease(T0 - 1)),
++            (pending_key(4), lease(T0 + 1)),
++        ]);
++        let fault = block_on(sweep_expired_leases(&leg, T0)).expect_err("a skip is reported");
++        let Some(WriteError::UnreadablePendingEntries { reclaimed, skipped }) =
++            fault.downcast_ref::<WriteError>()
++        else {
++            panic!("the sweep stopped instead of skipping one entry: {fault}");
++        };
++        assert_eq!(reclaimed, &[1, 3]);
++        let skipped: Vec<_> = skipped.iter().map(|(key, _)| key.clone()).collect();
++        assert_eq!(skipped, [pending_key(2)]);
++        assert_eq!(keys(&leg, b"pending:"), [pending_key(2), pending_key(4)]);
++    }
++
++    /// (c) Under the root that names it, an oversized segment is that segment's fault, with its
++    /// index and length, from a resolve and from a placement move.
++    pub fn an_oversized_segment_is_over_the_ceiling<S: Leg>() {
++        for index in [0, 1] {
++            let (record, mut rows) = segmented();
++            rows[index].1 = oversized();
++            let root_row = (inode_key(INODE), encode(&record));
++            let leg: S = holding(rows.into_iter().chain([root_row]));
++            let expected = ChunkMapError::SegmentValueOverCeiling {
++                index: index as u32,
++                bytes: CEILING + 1,
++                ceiling: CEILING,
++            };
++            assert_eq!(
++                chunk_map_fault(block_on(resolve_chunk_map(
++                    &leg,
++                    &inode_key(INODE),
++                    &record
++                ))),
++                expected
++            );
++            assert_eq!(
++                chunk_map_fault(move_chunk(&leg, &record, index as u64)),
++                expected
++            );
++        }
++    }
++
++    /// Move the one chunk of `record`'s segment `index` to D server 9.
++    fn move_chunk(store: &dyn MetadataStore, record: &InodeRecord, index: u64) -> Result<Repoint> {
++        let prior = chunk(u128::from(index) + 1);
++        block_on(repoint_chunk(
++            store,
++            INODE,
++            record,
++            index * 4,
++            &prior,
++            vec![9],
++        ))
++    }
++
++    /// (c) Under a root that has moved on, the same row is a generation being retired: the resolve
++    /// restarts onto the live root, or finds the object gone, and a placement move has lost.
++    pub fn an_oversized_segment_of_a_retired_generation_restarts_the_resolve<S: Leg>() {
++        let (record, mut rows) = segmented();
++        rows[1].1 = oversized();
++        let live = flat(3, 8);
++        for successor in [Some(&live), None] {
++            let root_row = successor.map(|root| (inode_key(INODE), encode(root)));
++            let leg: S = holding(rows.clone().into_iter().chain(root_row));
++            let resolved = block_on(resolve_chunk_map(&leg, &inode_key(INODE), &record)).unwrap();
++            assert_eq!(
++                resolved.map(|found| found.record.into_owned()).as_ref(),
++                successor
++            );
++            assert!(matches!(
++                move_chunk(&leg, &record, 1).unwrap(),
++                Repoint::Conflict
++            ));
++        }
++    }
++
++    /// (d) A root met oversized on a read the resolver makes for itself is that object's damaged
++    /// record: on the read a restart begins with, and on the one that settles whether a segment
++    /// that is there, missing or itself oversized belongs to a live generation.
++    pub fn an_oversized_root_on_a_re_read_by_id_is_undecodable<S: Leg>() {
++        let undecodable = |fault| matches!(fault, ChunkMapError::RootRecordUndecodable { .. });
++        let key = inode_key(INODE);
++        let (record, rows) = segmented();
++        let mut damaged = rows.clone();
++        damaged[1].1 = oversized();
++        for segments in [&rows[..], &rows[..1], &damaged[..]] {
++            let root_row = (key.clone(), oversized());
++            let leg: S = holding(segments.iter().cloned().chain([root_row]));
++            let settled = block_on(resolve_chunk_map(&leg, &key, &record));
++            assert!(undecodable(chunk_map_fault(settled)));
++            let restarted = block_on(resolve_current_chunk_map(&leg, &key));
++            assert!(undecodable(chunk_map_fault(restarted)));
++        }
++        let leg: S = holding(damaged.into_iter().chain([(key, oversized())]));
++        assert!(undecodable(chunk_map_fault(move_chunk(&leg, &record, 1))));
++    }
++
++    /// A read or a commit by a name that still binds the oversized root reports it. A store that
++    /// refuses it returned no bytes to confirm the name binds, so its own error comes back
++    /// unchanged and never as a finding about the record.
++    pub fn an_oversized_root_under_a_name_that_holds_is_reported<S: Leg>() {
++        let key = inode_key(INODE);
++        let leg: S = holding([dirent(INODE), (key.clone(), oversized())]);
++        let record = block_on(resolve_named_record(&leg, PARENT, NAME));
++        let map = block_on(resolve_named_chunk_map(&leg, PARENT, NAME));
++        let pin = block_on(NamePin::read(&leg, PARENT, NAME))
++            .unwrap()
++            .unwrap();
++        let prior = block_on(pin.prior(&leg)).expect_err("the record cannot be read");
++        if S::REFUSES {
++            assert_the_stores_own_refusal(&record.unwrap_err(), &key);
++            assert_the_stores_own_refusal(&map.expect_err("the read must fail"), &key);
++            assert_the_stores_own_refusal(&prior, &key);
++        } else {
++            for fault in [chunk_map_fault(record), chunk_map_fault(map.map(|_| ()))] {
++                assert!(matches!(fault, ChunkMapError::RootRecordUndecodable { .. }));
++            }
++        }
++    }
++
++    /// A name that moves right after the oversized root was read no longer binds it: a read starts
++    /// again from the name and serves what it binds now, and a commit's finding is that it moved.
++    pub fn an_oversized_root_under_a_name_that_moved_restarts_the_read<S: Leg>() {
++        let live = flat(3, 1);
++        // The name binds the oversized root until the first read of that root returns.
++        let moving = |leg: &S| {
++            land(leg, puts([dirent(INODE)]));
++            let moved = puts([dirent(6), (inode_key(6), encode(&live))]);
++            [moved]
++        };
++        let leg: S = holding([(inode_key(INODE), oversized())]);
++
++        let store = Changing::after_each_get(&leg, inode_key(INODE), moving(&leg));
++        let record = block_on(resolve_named_record(&store, PARENT, NAME)).unwrap();
++        assert_eq!(record.as_ref(), Some(&live));
++        store.assert_spent();
++
++        let store = Changing::after_each_get(&leg, inode_key(INODE), moving(&leg));
++        let map = block_on(resolve_named_chunk_map(&store, PARENT, NAME)).unwrap();
++        assert_eq!(
++            map.expect("the name binds the live object").chunks,
++            [chunk(3)]
++        );
++        store.assert_spent();
++
++        let store = Changing::after_each_get(&leg, inode_key(INODE), moving(&leg));
++        let pin = block_on(NamePin::read(&store, PARENT, NAME)).unwrap();
++        let prior = block_on(pin.expect("the name is bound").prior(&store)).unwrap();
++        assert_eq!(prior, NamedPrior::Moved);
++        store.assert_spent();
++    }
++
++    /// The name's entry, or the root it bound, is oversized when a lookup reads it again to
++    /// confirm its answer: it is no longer the value the answer rests on, so the read starts again
++    /// from the name. The entry and the root are readable by then, and they are the answer.
++    pub fn a_value_oversized_only_at_the_confirming_read_restarts_the_read<S: Leg>() {
++        let live = flat(3, 3);
++        for (key, value) in [dirent(INODE), (inode_key(INODE), encode(&live))] {
++            let leg: S = holding([dirent(INODE), (inode_key(INODE), encode(&flat(1, 1)))]);
++            let store = Changing::after_each_get(
++                &leg,
++                key.clone(),
++                [
++                    puts([(key.clone(), oversized())]),
++                    puts([(inode_key(INODE), encode(&live)), (key, value)]),
++                ],
++            );
++            let record = block_on(resolve_named_record(&store, PARENT, NAME)).unwrap();
++            assert_eq!(record, Some(live.clone()));
++            store.assert_spent();
++        }
++    }
++
++    /// The allocator asks only whether a row is there: an oversized inode record occupies its id,
++    /// and an oversized retirement obligation owes the one it names.
++    pub fn the_allocator_passes_an_id_an_oversized_row_occupies<S: Leg>() {
++        let owed = RetireToken::Generation {
++            inode: 2,
++            version: 1,
++        };
++        let leg: S = holding([
++            (inode_key(1), oversized()),
++            (retire_key(RetireMode::Bytes, &owed), oversized()),
++        ]);
++        let id = block_on(inode_alloc::allocate(&leg, &mut Allocating)).unwrap();
++        assert_eq!(id, 3);
++    }
++
++    /// The key of a queued repair is the whole obligation.
++    pub fn an_oversized_queued_repair_is_still_queued<S: Leg>() {
++        let empty = Bytes::new();
++        let leg: S = holding([
++            (repair_key(1), empty.clone()),
++            (repair_key(2), oversized()),
++            (repair_key(3), empty),
++        ]);
++        assert_eq!(block_on(queued_repairs(&leg)).unwrap(), [1, 2, 3]);
++    }
++
++    /// The gate that lets a removal of a large map go through one retirement obligation is shut
++    /// while either of its records cannot be read, so the removal marks every fragment in its own
++    /// commit, as it does with no marker at all.
++    pub fn an_unlink_under_an_oversized_gate_record_marks_inline<S: Leg>() {
++        // 900 marks, past what one batch holds beside an obligation: only then is the gate read.
++        let scheme = EcScheme::ReedSolomon { k: 6, m: 3 };
++        let chunks: Vec<_> = (1..=100)
++            .map(|id| ChunkRef {
++                scheme,
++                placement: (0..9).collect(),
++                ..chunk(id)
++            })
++            .collect();
++        let record = root(chunks.into(), 400, 1);
++        let marker = Bytes::from(Marker::new(None, 7).unwrap().encode());
++        for gate in [
++            vec![(MARKER_KEY.to_vec(), oversized())],
++            vec![
++                (MARKER_KEY.to_vec(), marker),
++                (MPUFENCE_KEY.to_vec(), oversized()),
++            ],
++        ] {
++            let object = [dirent(INODE), (inode_key(INODE), encode(&record))];
++            let leg: S = holding(gate.into_iter().chain(object));
++            let removed = block_on(metadata::unlink(&leg, None, PARENT, NAME, T0)).unwrap();
++            assert_eq!(
++                removed.expect("the name was bound").outcome,
++                CommitOutcome::Committed
++            );
++            assert_eq!(keys(&leg, b"orphan:").len(), 900);
++            assert_eq!(keys(&leg, b"retire:"), Vec::<Vec<u8>>::new());
++            assert_eq!(keys(&leg, b"dirent:"), Vec::<Vec<u8>>::new());
++        }
++    }
++
++    /// A fence a delete holds is read by its presence.
++    pub fn an_oversized_bucket_fence_still_stands<S: Leg>() {
++        let leg: S = holding([
++            (bucket_key(BUCKET), Bytes::from_static(BUCKET_RECORD)),
++            (bucket_fence_key(BUCKET), oversized()),
++        ]);
++        assert_eq!(block_on(BucketPin::read_name(&leg, BUCKET)).unwrap(), None);
++    }
++
++    /// A record at a minted identity that is not this create's own is a collision, readable or
++    /// not: the create mints again.
++    pub fn a_create_mints_again_past_an_oversized_record<S: Leg>() {
++        for taken in [mpu_key(&upload_id(1)), seggrp_key(&nonce(1))] {
++            let leg: S = holding([
++                (bucket_key(BUCKET), Bytes::from_static(BUCKET_RECORD)),
++                (taken, oversized()),
++            ]);
++            assert_eq!(created(&leg), upload_id(2));
++        }
++    }
++
++    /// A record at the create's own identity that is not its session shows that a commit of
++    /// unknown outcome did not land, readable or not: whatever then stops the create, here an
++    /// admission ledger that cannot be read either, it is not left in doubt.
++    pub fn a_create_settles_its_doubt_on_an_oversized_record<S: Leg>() {
++        let leg: S = holding([(bucket_key(BUCKET), Bytes::from_static(BUCKET_RECORD))]);
++        let store = Changing::at_an_unknown_commit(&leg, mpu_key(&upload_id(1)), |_| {
++            vec![puts([
++                (mpu_key(&upload_id(1)), oversized()),
++                (MPUCTL_KEY.to_vec(), oversized()),
++            ])]
++        });
++        let stopped = create(&store).expect_err("the ledger cannot be read");
++        store.assert_spent();
++        assert!(
++            matches!(stopped, CreateError::Store(_) | CreateError::Ledger(_)),
++            "{stopped:?}"
++        );
++    }
++
++    /// A fence that lost to an obligation already at its key is told so by the key's presence.
++    pub fn an_abort_finds_an_oversized_obligation_in_its_way<S: Leg>() {
++        let session = Bytes::from_static(b"the session as read");
++        let obligation = RetireToken::Session {
++            upload_id: upload_id(1),
++            epoch: 2,
++            part: None,
++        };
++        let obligation = retire_key(RetireMode::Bytes, &obligation);
++        let key = mpu_key(&upload_id(1));
++        let leg: S = holding([
++            (key.clone(), session.clone()),
++            (obligation.clone(), oversized()),
++        ]);
++        let found = block_on(lost(&leg, &key, &session, &obligation)).unwrap();
++        assert_eq!(found, Lost::Taken);
++    }
++
++    /// A drain record keeps its D server out of a placement, a slot record keeps its index taken,
++    /// and the summary of the part being replaced is not counted: none of the three values is
++    /// read, so none of them being oversized stops the upload.
++    pub fn an_upload_goes_around_oversized_presence_records<S: Leg>() {
++        let leg: S = holding([(bucket_key(BUCKET), Bytes::from_static(BUCKET_RECORD))]);
++        let upload = created(&leg);
++        let slot = |index| slot_key(&upload, SlotIndex::new(index).unwrap());
++        land(
++            &leg,
++            puts([
++                (desired_dserver_key(0), oversized()),
++                (slot(0), oversized()),
++                (psum_key(&upload, PartNumber::new(1).unwrap()), oversized()),
++            ]),
++        );
++        let fleet = Fleet::default();
++        let outcome = block_on(upload_part_1(&leg, &fleet, &upload, 1)).unwrap();
++        assert!(matches!(outcome, UploadPartOutcome::Committed { .. }));
++        assert_eq!(*fleet.0.lock().unwrap(), [1], "D server 0 is draining");
++        // The attempt's own slot, index 1, went with its commit.
++        assert_eq!(keys(&leg, b"slot:"), [slot(0)]);
++        assert_eq!(
++            block_on(leg.redb().get(&slot(0))).unwrap(),
++            Some(oversized())
++        );
++    }
++
++    /// Another part's summary is counted, so one that cannot be read stops the commit as that
++    /// record's fault, never as the store's.
++    pub fn an_upload_stops_on_another_parts_oversized_summary<S: Leg>() {
++        let leg: S = holding([(bucket_key(BUCKET), Bytes::from_static(BUCKET_RECORD))]);
++        let upload = created(&leg);
++        let other = psum_key(&upload, PartNumber::new(2).unwrap());
++        land(&leg, puts([(other, oversized())]));
++        let outcome = block_on(upload_part_1(&leg, &Fleet::default(), &upload, 1));
++        let Err(UploadPartError::Commit(CommitError::Stopped { cause, .. })) = outcome else {
++            panic!("expected the commit to stop, got {outcome:?}");
++        };
++        assert!(
++            matches!(
++                cause,
++                Stop::Record(RecordError::MalformedRecordValue {
++                    namespace: "psum:",
++                    ..
++                })
++            ),
++            "{cause:?}"
++        );
++    }
++
++    /// A part commit of unknown outcome is proved by its own slot, gone under an unchanged
++    /// session. A replacing commit does not read the part record for that proof, so the record
++    /// being oversized by then does not keep the part from being reported committed.
++    pub fn a_part_commit_is_proved_by_its_slot_past_an_oversized_part_record<S: Leg>() {
++        fn part_record() -> Vec<u8> {
++            part_key(&upload_id(1), PartNumber::new(1).unwrap())
++        }
++
++        let leg: S = holding([(bucket_key(BUCKET), Bytes::from_static(BUCKET_RECORD))]);
++        let upload = created(&leg);
++        let first = block_on(upload_part_1(&leg, &Fleet::default(), &upload, 1)).unwrap();
++        assert!(matches!(first, UploadPartOutcome::Committed { .. }));
++        let store = Changing::at_an_unknown_commit(&leg, part_record(), |landed| {
++            vec![landed, puts([(part_record(), oversized())])]
++        });
++        let again = block_on(upload_part_1(&store, &Fleet::default(), &upload, 2)).unwrap();
++        store.assert_spent();
++        assert_eq!(again, first);
++    }
++}
+diff --git a/crates/core/tests/segmented_map_record.rs b/crates/core/tests/segmented_map_record.rs
+index 4e83574..b93ef3c 100644
+--- a/crates/core/tests/segmented_map_record.rs
++++ b/crates/core/tests/segmented_map_record.rs
+@@ -16,11 +16,12 @@
+ //! the falsifiability this test binds — never a compile error.
+ //!
+ //! The one place a number from the patched module is needed — criterion 3's
+-//! `MAX_ROOT_SEGMENTS`, `MAX_VALUE_BYTES` and the `MAX_ROOT_VALUE_BYTES` budget the
+-//! table is sized against (`0016:1467`) — reads it out of the module's **source text**
+-//! ([`production_constant`]) instead of copying it, so the ceiling this test measures is
+-//! the ceiling that ships, and a later slice moving any of those constants is judged
+-//! here rather than in production.
++//! `MAX_ROOT_SEGMENTS` and the `MAX_ROOT_VALUE_BYTES` budget the table is sized against
++//! (`0016:1467`) — reads it out of the module's **source text** ([`production_constant`])
++//! instead of copying it, so the ceiling this test measures is the ceiling that ships, and
++//! a later slice moving either constant is judged here rather than in production. The value
++//! ceiling itself, `MAX_VALUE_BYTES`, is the metadata store seam's (`wyrd-traits`) and is
++//! read as the symbol this crate re-exports.
+ //!
+ //! Criterion 3 is then asserted against an upper bound over **every** root at that
+ //! segment count ([`encoded_upper_bound`]) rather than against one hand-built table:
+@@ -357,13 +358,14 @@ fn a_segment_table_whose_tiling_leaves_u64_is_err() {
+ 
+ /// The module whose constants are under judgment, read as **text** at compile time.
+ ///
+-/// The two numbers criterion 3 weighs — how many segments a root may name, and the value
+-/// ceiling it must fit — live in `crates/core/src/metadata.rs`, and they are symbols this
++/// The two numbers criterion 3 weighs — how many segments a root may name, and the size
++/// its value must fit — live in `crates/core/src/metadata.rs`, and they are symbols this
+ /// patch ADDS, so this file cannot `use` them without becoming a compile red on
+ /// `origin/main` (see the file doc comment). Reading the source text keeps the test
+-/// **patch-aware anyway**: it measures whatever `MAX_ROOT_SEGMENTS` and `MAX_VALUE_BYTES`
+-/// actually say today, so raising the ceiling past what fits fails HERE rather than in
+-/// production, and a hard-coded 512 can never drift away from the constant it stands for.
++/// **patch-aware anyway**: it measures whatever `MAX_ROOT_SEGMENTS` and
++/// `MAX_ROOT_VALUE_BYTES` actually say today, so raising either past what fits fails HERE
++/// rather than in production, and a hard-coded 512 can never drift away from the constant it
++/// stands for.
+ /// On `origin/main` the constants are absent and [`production_constant`] fails as an
+ /// assertion — the same red as the rest of this file.
+ const METADATA_SOURCE: &str = include_str!("../src/metadata.rs");
+@@ -548,7 +550,7 @@ fn segmented_root_at_max_root_segments_stays_inside_the_value_ceiling() {
+     // Every bound comes from the production module itself, so this test judges the shape
+     // that actually ships rather than a copy of its numbers.
+     let max_root_segments = production_constant("MAX_ROOT_SEGMENTS");
+-    let max_value_bytes = production_constant("MAX_VALUE_BYTES");
++    let max_value_bytes = wyrd_core::metadata::MAX_VALUE_BYTES as u64;
+     // The budget `MAX_ROOT_SEGMENTS` is actually sized against: HALF the value ceiling
+     // (`0016:1467`, `max_segref_bytes × MAX_ROOT_SEGMENTS ≤ V / 2`). Asserting only the
+     // full ceiling would pass a table at 50–100 KB — legal today, and unwritable after any
+diff --git a/crates/traits/src/lib.rs b/crates/traits/src/lib.rs
+index d6cb740..b1b3092 100644
+--- a/crates/traits/src/lib.rs
++++ b/crates/traits/src/lib.rs
+@@ -323,6 +323,68 @@ impl fmt::Display for ScanCapExceeded {
+ 
+ impl std::error::Error for ScanCapExceeded {}
+ 
++/// The largest value a [`MetadataStore`] read answers whole: 100 000 bytes, FoundationDB's hard
++/// limit on a value and the tightest of the backends in play. **Decimal**, not `100 * 1024`. A
++/// value of exactly this length is admissible; one byte more is not ([`ValueCeilingExceeded`]).
++///
++/// It lives here for the reason [`SCAN_CAP`] does: a store that refuses a value and a reader or
++/// writer that weighs one must not disagree about the length.
++pub const MAX_VALUE_BYTES: usize = 100_000;
++
++/// One stored value a read refused as past the ceiling: its key and its length, never the value.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct OversizedValue {
++    /// The full key the value is stored under.
++    pub key: Vec<u8>,
++    /// The value's length in bytes.
++    pub bytes: usize,
++}
++
++/// A [`MetadataStore`] read met values longer than [`MAX_VALUE_BYTES`] and refused to return
++/// them: a fault of those **rows**, never of the store.
++///
++/// Like [`ScanCapExceeded`] it lives in the seam crate so every store raises the *same* type:
++/// `err.downcast_ref::<ValueCeilingExceeded>()` tells "these rows are too large to read" from
++/// "the store is failing" whichever store the caller holds. It carries what the read learned
++/// about every row it met, so a caller can attribute each oversized one and handle the others as
++/// if it had not been there. No store raises it yet; the contract clause that makes each of them
++/// do so is getwyrd/wyrd#674.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct ValueCeilingExceeded {
++    /// The ceiling the values passed.
++    pub ceiling: usize,
++    /// Every oversized value the read met, in key order. For a `get`, the one asked for.
++    pub oversized: Vec<OversizedValue>,
++    /// For a `scan` or a `scan_page`, every admissible row of the same read, in key order: the
++    /// rows it would have returned had the oversized keys been absent. Empty for a `get`.
++    pub admissible: Vec<(Vec<u8>, Bytes)>,
++    /// For a `scan_page`, the page's cursor. An oversized row counts as a row of the page: it
++    /// uses a slot of `limit`, and this is the cursor the page would have carried had the value
++    /// been small, so it may name an oversized key. `None` for a `get` or a `scan`.
++    pub next: Option<Vec<u8>>,
++}
++
++impl fmt::Display for ValueCeilingExceeded {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        let Self {
++            ceiling, oversized, ..
++        } = self;
++        write!(
++            f,
++            "metadata read met {} value(s) over the {ceiling}-byte value ceiling and returned \
++             none of them",
++            oversized.len(),
++        )?;
++        // Escaped, never lossy: two damaged keys must not print the same.
++        if let Some(OversizedValue { key, bytes }) = oversized.first() {
++            write!(f, " (first: {}, {bytes} bytes)", key.escape_ascii())?;
++        }
++        Ok(())
++    }
++}
++
++impl std::error::Error for ValueCeilingExceeded {}
++
+ /// One page of a [`MetadataStore::scan_page`] walk: the page's `(key, value)`
+ /// pairs in raw byte-lexicographic order, plus the cursor to resume from —
+ /// `Some(last key returned)` while more may remain, `None` only when the prefix
+@@ -2192,3 +2254,50 @@ mod page_bound_tests {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod value_ceiling_tests {
++    use super::*;
++
++    fn refusal(keys: &[&[u8]]) -> ValueCeilingExceeded {
++        ValueCeilingExceeded {
++            ceiling: MAX_VALUE_BYTES,
++            oversized: keys
++                .iter()
++                .map(|key| OversizedValue {
++                    key: key.to_vec(),
++                    bytes: MAX_VALUE_BYTES + 1,
++                })
++                .collect(),
++            admissible: vec![(b"inode:1".to_vec(), Bytes::from_static(b"healthy"))],
++            next: None,
++        }
++    }
++
++    /// The message names the first oversized key and how many there were, and says nothing of
++    /// the rows beside them.
++    #[test]
++    fn the_message_names_the_first_key_and_the_count() {
++        assert_eq!(
++            refusal(&[b"inode:3", b"inode:9"]).to_string(),
++            "metadata read met 2 value(s) over the 100000-byte value ceiling and returned none \
++             of them (first: inode:3, 100001 bytes)"
++        );
++    }
++
++    /// Two keys that differ only in bytes that are not UTF-8 are told apart.
++    #[test]
++    fn the_key_is_rendered_injectively() {
++        let (one, other) = (refusal(&[b"inode:\xfe"]), refusal(&[b"inode:\xff"]));
++        assert!(one.to_string().contains(r"inode:\xfe"), "{one}");
++        assert_ne!(one.to_string(), other.to_string());
++    }
++
++    /// Raised through the boxed trait error, it is told from a store failure by one downcast.
++    #[test]
++    fn it_downcasts_from_the_boxed_trait_error() {
++        let raised = refusal(&[b"inode:9"]);
++        let boxed = BoxError::from(raised.clone());
++        assert_eq!(boxed.downcast_ref::<ValueCeilingExceeded>(), Some(&raised));
++    }
++}
+diff --git a/docs/design/architecture/06-runtime-view.md b/docs/design/architecture/06-runtime-view.md
+index 4a11905..9dad03a 100644
+--- a/docs/design/architecture/06-runtime-view.md
++++ b/docs/design/architecture/06-runtime-view.md
+@@ -30,7 +30,7 @@ The headline scenario; see `diagrams/write-path-sequence.mermaid`. Detailed step
+ See `diagrams/read-path-sequence.mermaid`.
+ 
+ 1. **Resolve the home zone (L2).** Resolve the path/key against the global namespace → file identity, **home zone**, and an ACL check (cached after first use). Consistency-sensitive reads route to the home zone (section 6.6); stale-tolerant reads may target a nearer replica.
+-2. **Fetch the chunk map (L4).** From the home zone's metadata store — or a version-fenced replica — get the chunk list, fragment locations, and EC scheme (cached after first read). In steady state both metadata hops are cached, so a hot read goes straight to the data path. One metadata value has a size ceiling, so a large object's map is **segmented**: the root carries the group identity and a segment table, and the chunks live in that group's own records. Resolving one is the root plus **one bounded range read** of that group's records — scoped to that group *and* that epoch, never a global scan — assembled in **parsed-index** order. The work that read may cost is the reader's number, not the record's: a table naming more segments than the reader's ceiling allows is refused **unread**, and each page asks for a fixed number of rows the reader chooses. (How many *bytes* a value costs to receive is the metadata store's bound, not the reader's — the store seam inherits each backend's native value limit.) Resolution is **single-sourced**: one resolver turns a committed root into that ordered list, so every consumer that can resolve — the whole-object, streaming and ranged read paths, and the maintenance passes that build the protected reference set (section 6.3) — learns which chunks an object owns the same way, and a consumer that has not yet adopted it refuses a segmented map outright rather than answering from the root alone. Three arms close the race with retirement, told apart by what a single re-read of the root sees: a generation **superseded** mid-resolve drops the stale resolution and **restarts against the live root** — never a torn or empty answer; a root found **gone** is a deletion, answered as "no such object" where it is seen rather than retried, since no later generation exists to restart onto; and an anomaly on a generation the root **still names** (an absent, undecodable, or mismatched segment — or a root record one of those re-reads cannot parse at all) **fails closed** with a typed error, scoped to that one object. Every fault a resolve raises about an object's own bytes is typed that way, so a maintenance consumer can tell "this object is unreadable" (contain it, keep walking) from "the store is failing" (end the pass). Restarts are budgeted, and running out is a typed error about that object — never "it owns no bytes". A read that came by **name** (every GET and HEAD) holds the name as well, because an id is issued again once its object is gone: it restarts from the name, never from the root it last read, and it answers only once the name is confirmed to bind the root it read. A root that names chunks or a segment group is confirmed by reading the name's entry and the root a second time and finding both unchanged, since such a root's bytes never come back once replaced. An **empty** object's root can come back byte for byte, written at the same id by another empty object, so it is confirmed by one commit that carries those two preconditions and writes nothing. An error about the record read is reported only once that same commit shows the name still binds that record; otherwise the read starts again from the name, and a check that cannot be made reports its own failure, never the error it could not confirm. A name deleted under the read, its id handed to another object, so answers "no such object", never that object; a name overwritten under it serves the new generation; and a binding that keeps moving past the same budget (a first attempt and the restarts) is a typed error (#1246). A PUT that overwrites an object found by name requires the name's entry, as read, in its own commit, for the same reason, and once the name has moved it loses as a retryable conflict, never with a refusal about the other object; a missing or undecodable record at the id is reported only once one commit shows the name bound exactly that finding. Three name-addressed paths are not covered yet: the object listing reads each entry's record by id without that check (#1244), and DELETE and CompleteMultipartUpload, whose commits do require the name's entry, report a record at the name's id that is missing, will not decode or cannot be retired without checking that the name bound it.
++2. **Fetch the chunk map (L4).** From the home zone's metadata store — or a version-fenced replica — get the chunk list, fragment locations, and EC scheme (cached after first read). In steady state both metadata hops are cached, so a hot read goes straight to the data path. One metadata value has a size ceiling, so a large object's map is **segmented**: the root carries the group identity and a segment table, and the chunks live in that group's own records. Resolving one is the root plus **one bounded range read** of that group's records — scoped to that group *and* that epoch, never a global scan — assembled in **parsed-index** order. The work that read may cost is the reader's number, not the record's: a table naming more segments than the reader's ceiling allows is refused **unread**, and each page asks for a fixed number of rows the reader chooses. (How many *bytes* a value costs to receive is the metadata store's bound, not the reader's — the store seam inherits each backend's native value limit.) Resolution is **single-sourced**: one resolver turns a committed root into that ordered list, so every consumer that can resolve — the whole-object, streaming and ranged read paths, and the maintenance passes that build the protected reference set (section 6.3) — learns which chunks an object owns the same way, and a consumer that has not yet adopted it refuses a segmented map outright rather than answering from the root alone. Three arms close the race with retirement, told apart by what a single re-read of the root sees: a generation **superseded** mid-resolve drops the stale resolution and **restarts against the live root** — never a torn or empty answer; a root found **gone** is a deletion, answered as "no such object" where it is seen rather than retried, since no later generation exists to restart onto; and an anomaly on a generation the root **still names** (an absent, undecodable, or mismatched segment — or a root record one of those re-reads cannot parse at all) **fails closed** with a typed error, scoped to that one object. A value the store itself refuses as past the value ceiling is typed as that object's damage too: a refused segment is the over-ceiling segment fault, and a refused root met on a re-read by id is the undecodable-root fault. Every fault a resolve raises about an object's own bytes is typed that way, so a maintenance consumer can tell "this object is unreadable" (contain it, keep walking) from "the store is failing" (end the pass). Restarts are budgeted, and running out is a typed error about that object — never "it owns no bytes". A read that came by **name** (every GET and HEAD) holds the name as well, because an id is issued again once its object is gone: it restarts from the name, never from the root it last read, and it answers only once the name is confirmed to bind the root it read. A root that names chunks or a segment group is confirmed by reading the name's entry and the root a second time and finding both unchanged, since such a root's bytes never come back once replaced. An **empty** object's root can come back byte for byte, written at the same id by another empty object, so it is confirmed by one commit that carries those two preconditions and writes nothing. An error about the record read is reported only once that same commit shows the name still binds that record; otherwise the read starts again from the name, and a check that cannot be made reports its own failure, never the error it could not confirm. A root the store refuses as past the value ceiling returns no bytes for that commit to carry, so the name's entry is read again instead: an entry that changed starts the read again from the name, and one that did not returns the store's own error unchanged. A name deleted under the read, its id handed to another object, so answers "no such object", never that object; a name overwritten under it serves the new generation; and a binding that keeps moving past the same budget (a first attempt and the restarts) is a typed error (#1246). A PUT that overwrites an object found by name requires the name's entry, as read, in its own commit, for the same reason, and once the name has moved it loses as a retryable conflict, never with a refusal about the other object; a missing or undecodable record at the id is reported only once one commit shows the name bound exactly that finding. Three name-addressed paths are not covered yet: the object listing reads each entry's record by id without that check (#1244), and DELETE and CompleteMultipartUpload, whose commits do require the name's entry, report a record at the name's id that is missing, will not decode or cannot be retired without checking that the name bound it.
+ 
+    A maintenance pass resolves **every** committed object this way to build the set of fragments it must protect, and one object it cannot read leaves that set **incomplete** — which every pass reading it must then say out loud, because reclamation-safety and certification-honesty are the same property read twice. No pass that can **reclaim** bytes acts on an incomplete reference set: it deletes nothing, fleet-wide, since an unreadable map hides *which* chunks its object owns and no fragment can be shown not to be one of them. A pass that only **verifies** does not certify one either — it verifies every other object, names the one it could not, and reports the store **not certified** rather than clean. The operator-run pass that reconciles the fragment tier after a **metadata restore** answers the same way: it still reports every object it could read — what it marked collectable, and which chunks are unreadable, misplaced or under-replicated — names the ones it could not, and refuses to call the run clean, because a report drawn over part of a store is not a clean bill for it, and one damaged record must not leave an operator with no report at all at the moment they most need one. Its marks and its report rest on **one** reading: a record either read of the committed namespace could not read withholds every mark in the fleet, and a fragment either read finds referenced is never marked — two readings that can disagree are two conclusions, and the operator is shown one of them. A **report-only** surface reading that set (a drain's reconciliation status) is held to the same rule and never answers "satisfied" over an incomplete one: telling an operator a server is safe to decommission is the reclamation decision in another form. That surface also **names the blocking record**, which is what distinguishes it from the ordinary "not yet" of a server still holding referenced fragments — one says an evacuation is running and will finish, the other that nothing will converge until a named record is repaired, and an operator who cannot tell them apart is left waiting on a stall with no way out. The containment is per object throughout — the damaged record is attributed and the walk continues, so one unreadable object costs the store one object's availability, not every healthy object's protection.
+ 3. **Read fragments directly from D servers.** Holding the EC logic, the client needs only *k* of *n* fragments and reconstructs from whichever *k* arrive first — turning erasure coding into a tail-latency *advantage*: a slow or dead disk does not slow the read.

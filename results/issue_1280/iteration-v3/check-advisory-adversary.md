@@ -1,0 +1,28 @@
+# Adversarial review: issue 1280
+
+**Result.** The red→green evidence holds. The fix is refuted on two multipart paths, where an oversized session record still gives a different answer from an unreadable one. One branch group the patch adds has no test. Everything below was run in scratch copies, on the test file's own two stores, except where noted.
+
+## Refuted
+
+- NEEDS-HUMAN [human] — `crates/core/src/multipart/abort.rs:536`: an Abort still reports a doubt that its own read has settled. **Failing case:** round 1's fence answers `CommitUnknownResult { may_still_commit: true }` and does not land; the session then turns oversized; round 2's fence answers `Conflict`. `lost_any` reads the session with a plain `get`, so the refusal ends the Abort as `InDoubt { may_still_commit: true, cause: Store }`. Plain redb with the same rows gives `Stopped { cause: Record("mpu:") }`. This is more than `Stop::Record` against `Stop::Store`: `InDoubt` is classed `Indeterminate` and logged as "left a fence in doubt", although the fence can no longer land. The patch fixes the same read 19 lines below (`:555`), and its test drives only that arm: `gate-logs/C4-diff-cov.log` lists `abort.rs:537` and `:539` as not executed. Your round 2 list did not name this read and said not to convert others, so this is your scope call. **Decision:** add this read to the list, or accept that #1282 ships the wrong answer. Fix tried: map the refusal to `StoredValue::Refused` in that `Err` arm. Both stores then agree, no public type changes, and the existing `wyrd-core` tests pass.
+
+- NEEDS-HUMAN [human] — `crates/core/src/multipart/commit.rs:1052`: the first session read of a settling lap still uses `Doubt::read`, so a refusal ends the lap before the reads that would settle it. **Failing case 1:** a first upload's commit lands with an unknown outcome, and the session is oversized at this read and repaired before the lap's last read. Plain redb answers `Committed`; the refusing store answers `InDoubt`, so the client gets a 500 for a part that landed. **Failing case 2:** the commit lands between the lap's first part read and this read, and the session stays oversized. Plain redb reports `may_still_commit: false`; the refusing store reports `true`. Both windows are narrow. Your list named the slot read next to this one, not this one, so it is the same decision as the item above. Fix tried: `read_value` here, with a refusal passed to `seen_session` as damage. Both cases then match plain redb, and the existing `wyrd-core` tests pass.
+
+- NEEDS-HUMAN [impl] — `crates/core/src/metadata/resolve.rs:785`, `:970` and `crates/core/src/multipart/commit.rs:1037`: three conditions this patch adds can be made always true, and the full `wyrd-core`, `wyrd-server` and `wyrd-custodian` suites still pass. None is an equivalent change. (1) With either `refusal_of(..).is_some()` guard always true, a root read that fails with "the store is down" while the name moves is answered `Moved` (`:785`) or served as a normal read (`:970`), instead of returning the store's error. This is the guard check round 2 asked for in `inode_alloc.rs`. (2) With `found.is(prior)` always true, a re-upload in doubt over a damaged prior part reports `OutcomeUnknown` instead of the damaged `part:` record. Add one two-store case for each. Cases I wrote pass on the patch and fail on the mutants.
+
+The first two items are the same two reads the gating T4 row reports as blocking. Its findings are real, not noise.
+
+## Attempted and could not refute
+
+- **Red leg.** `C4-verify` is UNVERIFIABLE because the test does not compile without the new type, as the brief expects. I ran it by hand, keeping `wyrd-traits` and the test and restoring the old `crates/core/src`: 28 of 31 cases fail on the refusing store, and all 31 pass on plain redb. The three that pass on both are a refused root under a name that still holds, `allocate` failing closed, and the generic counter-read error. In all three the old code already returned the store's error.
+- **Test unchanged when redb itself refuses** (round 2, item 1). I patched `crates/metadata-redb/src/lib.rs` to refuse in `get`, `scan` and `scan_page`. `crates/core/tests/oversized_value_readers.rs` passes 62 of 62 with no edit.
+- **Converted readers are each pinned.** I put the plain read back at all 35 converted call sites in `crates/core/src`, one at a time, and each turned the new test file red. The five server presence reads and `container_delete.rs:158` also go red when reverted.
+- **Guards that match on the key.** Making `inode_alloc.rs:540`, `:594`, `crates/server/src/lib.rs:1582`, and `container_delete.rs:213` and `:311` always true turns a test red each time.
+- **Page contract over refused rows** (`crates/core/src/metadata/stored_value.rs:158`). By reading the merge and the patch's page-boundary test, I found no refused row that is skipped, repeated or lost. I did not write a case of my own here.
+
+## Notes, no action needed for this patch
+
+- `crates/core/src/multipart/commit.rs:964`: `Doubt::owns` also uses the plain read. An oversized obligation gives `InDoubt { cause: Store }` where unreadable bytes give `ObligationKeyTaken`. Both stop in doubt with the same flag, so only the named cause differs.
+- `crates/core/src/metadata/placement_move.rs:31`: this existing test helper unwraps a whole-store `scan`, so `a_segment_row_over_the_ceiling_is_never_decoded_nor_rewritten` panics once redb refuses. It was the only failure in the `wyrd-core`, `wyrd-server` and `wyrd-custodian` suites on my refusing redb. #1282 has to change the helper; the production code there is correct.
+
+<!-- pdca:leaf-complete -->
