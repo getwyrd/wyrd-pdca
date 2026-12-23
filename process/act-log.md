@@ -3618,3 +3618,27 @@ follow-up work, now filed.**
 - **pdca-harness#1263:** once it ships, no cycle spends a round on a failure its build notes already
   gave to the human.
 - **Coverage of reviews:** the next review lists every frozen cycle that no earlier entry names.
+
+# Act item — 2026-12-23 — FoundationDB doctor check (decided by Eduard Ralph in session)
+
+> Not a cycle review: no cycle is considered or re-decided.
+
+## What happened
+
+A disk cleanup removed `wyrd/target`, and with it the FDB cluster file, and a Docker prune removed
+the FDB image. `doctor` then warned on both FDB rows. The file problem was already known
+(getwyrd/wyrd#1112, from 1015). The health row also warned whenever no cluster was running, which
+is the normal state: `cargo xtask fdb-conformance` starts its own and removes it afterwards. With
+`dependency_halt` on, such a warning lets a builder's "no FDB cluster" claim stop a bundle.
+
+## Process deltas
+
+- Config: **`fdb cluster healthy` now passes when a cluster answers or one can be started** (Docker
+  up, compose present, image pulled). It reads the status text, not the exit status.
+- Host: the cluster file moved to `~/.config/foundationdb/fdb.cluster`, and
+  `WYRD_FDB_CLUSTER_FILE` in `~/.bashrc` points there. This fixes this host only; `xtask` still
+  writes its own copy under `target/`, so #1112 stays open.
+
+## How effectiveness will be judged
+
+- No bundle is halted on `fdb cluster healthy` while Docker and the image are present.
