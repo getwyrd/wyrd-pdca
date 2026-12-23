@@ -1,0 +1,8 @@
+Assets: bulk fragments, metadata/namespace and commit integrity, pending leases; boundaries: custodian (L4) delete authority, zonal metadata/coordination (L4/L5), and D servers (§14.1–§14.2).
+
+- No security findings in this diff. It strengthens §14.5 **Premature GC** and **Torn write / half-commit**: exact-value lease revocation precedes protection reads (`crates/custodian/src/gc.rs:538`, `crates/custodian/src/gc.rs:2049`), uncertain revocation outcomes propagate before deletion (`crates/custodian/src/gc.rs:2094`), and pending evidence remains through partial reclamation (`crates/custodian/src/gc.rs:637`). Reader grace, retirement holds, fencing admission, and the default `Defer` policy remain intact.
+- The affected §14.6–§14.7 abuse-case assertions remain substantive: committed writers retain every fragment (`crates/custodian/tests/gc_expired_lease_race.rs:445`), unknown ledger commits authorize no deletion (`crates/custodian/tests/gc_expired_lease_race.rs:588`), and seeded DST checks fragment survival and reaches both race outcomes (`crates/dst/tests/custodian.rs:8186`, `crates/dst/tests/custodian.rs:8229`). No additional missing abuse-case test or threat-model mismatch identified.
+
+Reading review only; no build or tests run. Frozen evidence reports all 13 new regression tests and both new DST properties passing. Overall C4-ci remains failed, and diff coverage is unavailable: the existing reachability assertion at `crates/dst/tests/network.rs:2122` requires deletion before a successful late renewal, an ordering the new revocation prevents. This is the recorded deterministic-gate failure, with no observed weakening of the §14.5 GC defence.
+
+<!-- pdca:leaf-complete -->

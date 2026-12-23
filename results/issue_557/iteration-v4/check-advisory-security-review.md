@@ -1,0 +1,10 @@
+Assets: stored fragments, metadata/commit integrity, pending leases, and audit events; boundaries: custodian ↔ zonal metadata/coordination and D servers (§14.1–§14.2).
+
+- Threat-model currency — `docs/design/architecture/14-threat-model.md:103` (§14.5 Premature GC) still describes expiry and orphan-ledger discipline without the new lease-revocation requirement. Record the exact-value swap to expiry zero before reading the protection sets (`crates/custodian/src/gc.rs:542`, `crates/custodian/src/gc.rs:2052`), and link its regressions from `docs/design/architecture/14-threat-model.md:151` (§14.7 Premature GC). The runtime description already documents this change at `docs/design/architecture/06-runtime-view.md:22`.
+
+No weakened defence or missing abuse-case test identified in this diff. The change strengthens §14.5 Premature GC and Torn write protections: revocation errors authorize no deletion, malformed records remain protected, and reader grace, retirement holds, fencing, and `Defer` remain in place. No dependency, unsafe-code, authentication, transport, or tenant-isolation change was found.
+
+For §14.6–§14.7, the new regressions cover fresh and previously read leases, including a writer clock fixed at zero (`crates/custodian/tests/gc_expired_lease_race.rs:195`), interrupted deletion and unknown commit outcomes (`crates/custodian/tests/gc_expired_lease_race.rs:759`, `crates/custodian/tests/gc_expired_lease_race.rs:815`). Seeded races assert that successful publication or renewal retains every fragment and verify both outcomes are reached (`crates/dst/tests/custodian.rs:8700`, `crates/dst/tests/custodian.rs:8745`).
+
+Frozen evidence: `C4-verify.log` reports all 13 new tests passing and 10 failing without the fix; `C4-ci.log` reports the new DST properties and existing GC protection tests passing. The overall gate remains failed at `crates/dst/tests/network.rs:2122`, whose reachability assertion requires a renewal to land after fragment deletion—the sequence the new revocation prevents. Diff coverage was not measured. This was a reading-only review; no build or tests were run.
+<!-- pdca:leaf-complete -->
