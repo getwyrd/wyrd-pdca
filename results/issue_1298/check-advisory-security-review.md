@@ -1,0 +1,10 @@
+Assets: pending-lease metadata and chunk-fragment integrity/reclamation; boundaries: zonal metadata, custodian maintenance, and D-server storage (§14.1–§14.2).
+
+No security findings. This diff strengthens the existing ledger defence; no threat-model update is needed.
+
+- `crates/core/src/write.rs:1012` preserves revoked entries, and `crates/core/src/write.rs:1022` conditions deletion on the exact bytes read, protecting concurrent revocations and renewals. The shared sentinel remains zero (`crates/core/src/metadata/pending.rs:19`); GC's grace, fencing, and clock policy are unchanged. This supports §14.5 **Premature GC** and **Torn write / half-commit observable** (ADR-0011, ADR-0015).
+- `crates/core/src/write.rs:995` retains value validation and adds canonical-key validation before deletion; malformed rows remain in place and are reported. Both batch and individual commit errors propagate (`crates/core/src/write.rs:967`, `crates/core/src/write.rs:973`). No new fail-open path was found against §14.5 **Premature GC** and ADR-0045 decision 3.
+- Abuse-case assertions remain substantive: revoked entries survive until fragment reclamation (`crates/custodian/tests/gc_revoked_lease_sweep.rs:427`), renewal races preserve the changed lease (`crates/custodian/tests/gc_revoked_lease_sweep.rs:469`), and seeded races assert preservation and reach both commit orders (`crates/dst/tests/custodian.rs:8956`, `crates/dst/tests/custodian.rs:9001`). Existing referenced-fragment and reader-grace assertions remain intact (`crates/dst/tests/custodian.rs:1084`, `crates/dst/tests/custodian.rs:1108`), satisfying the touched §14.6–§14.7 **Premature GC** surface. No missing abuse-case test identified.
+
+Reading review only. Frozen `C4-verify` evidence reports seven regressions red before the fix and green afterward; `C4-ci` reports passing new and existing GC/DST checks. No build or tests were run for this review. Deferred #1301/#1302 behavior is outside this finding set.
+<!-- pdca:leaf-complete -->
