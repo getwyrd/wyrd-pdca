@@ -1,0 +1,5 @@
+- NEEDS-HUMAN [impl] — `crates/metadata-redb/src/lib.rs:213` (also `crates/metadata-tikv/src/lib.rs:1168`): **Successful object publication can now leave an unreadable object.** `commit_create` builds a flat chunk map (`crates/core/src/write.rs:311`), and `create_leased` persists its encoding without checking its size (`crates/core/src/metadata/ops.rs:65`); publication validation checks shape only (`crates/core/src/metadata/inode.rs:212`). A valid large flat map can therefore commit successfully on redb/TiKV, while subsequent GET and DELETE fail at the newly introduced read ceiling. Guard the encoded inode before publication, reusing `flat_value_ceiling_crossed` (`crates/core/src/metadata.rs:650`), and cover successful publication followed by reading at the boundary. This confirms the frozen T4 finding; the brief's statement that no stores are deployed does not remove the failure for newly created objects.
+
+No additional correctness or reuse/simplification/efficiency findings. Reviewed the supplied diff, target source and frozen gate evidence; no tests were rerun.
+
+<!-- pdca:leaf-complete -->

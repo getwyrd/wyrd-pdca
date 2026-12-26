@@ -1,0 +1,9 @@
+Assets: metadata/namespace and referenced fragments; boundaries: zonal metadata (L4) → core readers and custodian (L4).
+
+- Threat-model currency — `crates/traits/src/lib.rs:1499` adds a backend-independent defence against oversized metadata values, documented in `docs/design/architecture/05-building-block-view.md:268`, but absent from **§14.4 Denial of service, §14.5 storage attack catalog and §14.7 threat → test map** (`docs/design/architecture/14-threat-model.md:90`, `:113`, `:141`). Record the 100,000-byte read ceiling, refusal with healthy rows and continuation preserved, and its provisional owner #674. Link the existing abuse coverage at `crates/metadata-conformance/src/lib.rs:1711` and `:1809`. Preserve the stated limits: backend receipt/page reads and aggregate page bytes are not bounded by this mitigation. This is a documentation finding; the tests exist.
+
+No implementation weakening found. The patch strengthens value-size checks while preserving scan-cap accounting, consistent reads and fail-closed GC protection. The §14.7 premature-GC assertions still check fragment survival through reader grace (`crates/dst/tests/custodian.rs:9912`); updated fixtures still compare refused values byte-for-byte (`crates/custodian/tests/vacated_mark_settlement.rs:666`). Error formatting omits stored values (`crates/traits/src/lib.rs:373`). No dependency, workflow, authentication or transport changes appear in the diff.
+
+Read-only review; no builds or tests run. Frozen `C4-ci` evidence records passing conformance, oversized-reader and GC-grace tests; `C4-verify` records four tests failing before the fix and all five passing afterward. Live backend execution is not established by this evidence. The separate failed `T4-batch-review` gate remains the gate's determination.
+
+<!-- pdca:leaf-complete -->
