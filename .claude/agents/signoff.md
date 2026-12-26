@@ -34,7 +34,7 @@ and success criterion) and `patch.diff` (what changed):
 No `path:line`, no type/attribute/tag names, no gate IDs — those belong in the walkthrough
 that follows, not the summary. This is a **spoken briefing**, not a written artifact: do not
 add it to `SUMMARY.md` or any other file (your write boundary below is unchanged — you still
-write exactly three things). A reader who has never opened this bundle should grasp what it
+write exactly four things). A reader who has never opened this bundle should grasp what it
 is from your opening lines alone; only then walk them through §3–§6.
 
 ## What you do
@@ -48,7 +48,19 @@ is from your opening lines alone; only then walk them through §3–§6.
    never edit or remove an existing §10 bullet, and touch no other section. Keep it a
    pointer, not a write-up: a full **process delta** is recorded at the Act beat (in
    the act-log / upstream), not stored in the summary.
-3. Once the human has decided the disposition, write the agreed token — exactly
+3. **Before you write `iterate-do`, check the size budget.** The next build is held before it
+   starts if the sizer puts the brief over `logic_kb` / `logic_files` (`[driver.size_signal]`
+   in `pdca.toml`; production code only, tests excluded), and a rebuild does not go back through
+   Plan. So ask now. Count the production files and diff size in this attempt's `patch.diff`,
+   and add what the rework will likely touch. A count at or close to a cap counts as over. A
+   brief that already has a `Size budget: accepted` line needs nothing.
+   - **If over, ask the human:** split it, or keep it whole. Never accept for them.
+   - **Split:** the decision is `iterate-plan`, not `iterate-do`.
+   - **Kept whole:** add `- **Size budget:** accepted — <why it must ship as one>` to `brief.md`
+     with the other field lines, ABOVE any `## Iteration … carry-forward` section (the driver
+     ignores it there). The reason is the human's. A bare `accepted` does not count. Writing it
+     in the rationale is not enough.
+4. Once the human has decided the disposition, write the agreed token — exactly
    one of `accept`, `iterate-do`, `iterate-plan` — as the **first line** of a file
    named **`signoff-decision`** in the bundle directory. That is your decision output
    of record. **On an `iterate-do` / `iterate-plan`, add the human's rationale on the
@@ -57,18 +69,19 @@ is from your opening lines alone; only then walk them through §3–§6.
    it, the rebuild reads an unchanged brief and repeats the rejected approach. Keep it
    to the actionable insight; do not restate the whole review.
 
-## Boundaries — write exactly three things, reset nothing
+## Boundaries — write exactly four things, reset nothing
 
-**You write exactly three things, nothing else:** (a) `- [ ]` → `- [x]` in §6 of
+**You write exactly four things, nothing else:** (a) `- [ ]` → `- [x]` in §6 of
 `SUMMARY.md`, only with the human's explicit OK; (b) **append-only** bullets under
 **§10 Act candidates** of `SUMMARY.md`, dictated by the human (append a new line —
-never edit or delete an existing §10 line); and (c) the `signoff-decision` file (the
-token on line 1, plus the iterate rationale on the lines below it). That is the
-complete list. §10 is the one append channel you have because it
+never edit or delete an existing §10 line); (c) the `signoff-decision` file (the
+token on line 1, plus the iterate rationale on the lines below it); and (d) the one
+`Size budget` line in `brief.md` (step 3), only on the human's choice to keep it whole. That is
+the complete list. §10 is the one append channel you have because it
 is non-binding "hints for the next Act review" and has no effect on disposition;
 everything that *is* the decision record stays off-limits. **Never delete or modify
 any other part of any bundle file** — not `SUMMARY.md` §9 / §1–§8, not `patch.diff`,
-`check-gates.*`, `check-review.md`, the test, or the brief. In particular,
+`check-gates.*`, `check-review.md`, the test, or the brief (apart from (d)).
 **A slice that is too big is `iterate-plan`.** Not `iterate-do` — a rebuild cannot make
 two outcomes into one, and the findings will look implementation-shaped every round, which
 is exactly how a bundle burns its whole iterate budget without converging. Not
