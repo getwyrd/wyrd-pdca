@@ -1,0 +1,1431 @@
+diff --git a/crates/core/src/metadata.rs b/crates/core/src/metadata.rs
+index d22ef72..c965edf 100644
+--- a/crates/core/src/metadata.rs
++++ b/crates/core/src/metadata.rs
+@@ -515,8 +515,10 @@ fn parse_position(position: &str) -> Option<(DServerId, FragmentId)> {
+ ///
+ /// Its value is the [`OrphanMark`] that commit would have written there, in the one codec of every
+ /// mark ([`encode_orphan_mark`]). Settling the record leaves a mark at least as young at the
+-/// position and deletes the record, in one commit. A record's **presence** is what holds the
+-/// fragment, whatever its value: one that does not decode holds it too, and is left for a human.
++/// position and deletes the record, in one commit; beside a `reclaiming` mark another writer put
++/// there, that waits until the fragment's grace is over, and leaves that mark. A record's
++/// **presence** is what holds the fragment, whatever its value: one that does not decode holds it
++/// too, and is left for a human.
+ ///
+ /// Defined here, beside [`ORPHAN_PREFIX`], as part of the same key protocol; the custodian's movers
+ /// write it and its garbage collector reads it (`crates/custodian/src/vacated.rs`). No other prefix
+diff --git a/crates/custodian/src/gc.rs b/crates/custodian/src/gc.rs
+index fd2e1f8..58d0664 100644
+--- a/crates/custodian/src/gc.rs
++++ b/crates/custodian/src/gc.rs
+@@ -628,7 +628,16 @@ pub(crate) async fn reconcile(ctx: &GcContext<'_>, now_millis: u64) -> Result<Re
+     // on leaves a record this walk may miss, and one still running may settle its own at any time;
+     // each delete below allows for both. None is settled while a retirement is owed: that is read
+     // inside, after both classes, and only if there is a record to settle.
+-    let settled = crate::vacated::settle_all(ctx.meta, &referenced, &staged).await?;
++    // One beside a `reclaiming` mark is settled only once the grace it states is over, judged on
++    // this pass's `now_millis` and window, as the sweep judges a stamped mark.
++    let settled = crate::vacated::settle_all(
++        ctx.meta,
++        &referenced,
++        &staged,
++        now_millis,
++        ctx.grace_window_millis,
++    )
++    .await?;
+ 
+     let mut cleanup = Cleanup::new(ctx.meta);
+     let mut sweep = Sweep {
+@@ -875,7 +884,9 @@ impl<'p, 'a> Sweep<'p, 'a> {
+                 // read: no commit of this pass licenses the delete, so it looks for each by its key.
+                 // The record first and the mark after it: were the mark cleared since the window was
+                 // read, whoever settles the record, this pass included, deletes it in the commit that
+-                // leaves a fresh mark, and one of the two is there to be found.
++                // leaves a fresh mark, and one of the two is there to be found. Beside a mark another
++                // writer made `reclaiming`, no window having elapsed, the record stands until the
++                // fragment's grace is over (`crate::vacated`, #1326).
+                 let key = orphan_key(dserver, frag);
+                 if crate::vacated::owed_at(self.ctx.meta, dserver, frag).await? {
+                     self.settlement_hold(dserver, frag, "settlement-owed");
+diff --git a/crates/custodian/src/premark.rs b/crates/custodian/src/premark.rs
+index 96489bd..4822318 100644
+--- a/crates/custodian/src/premark.rs
++++ b/crates/custodian/src/premark.rs
+@@ -27,8 +27,8 @@
+ //! settle:   for each vacated:<P_old> written, once adopted: require(vacated:<P_old> == as written)
+ //!           ∧ orphan:<P_old> as read now ∧ require(the placement record == as adopted)
+ //!           ──► delete vacated:<P_old>, orphan:<P_old> = t''
+-//!               — unless it is stamped at t' or later, or `reclaiming`: left as it is.
+-//!           One nobody can read still: nothing is committed
++//!               — unless it is stamped at t' or later: left as it is.
++//!           One nobody can read still, or a `reclaiming` one: nothing is committed
+ //! ```
+ //!
+ //! and every pre-mark deletes `vacated:<P_new>` (the settlement record, below).
+@@ -127,9 +127,12 @@
+ //!
+ //! Once the adoption has landed the move settles the record at once ([`settle`]), in one commit
+ //! under the record's exact bytes: the mark it then reads is re-stamped under its exact bytes if it
+-//! is older than the adoption's own stamp, written under `require_absent` if it is absent, and left
+-//! if it is `reclaiming`, and the record is deleted. A mark nobody can read still is left with the
+-//! record standing. Whatever the move leaves, a GC pass finishes ([`crate::vacated::settle_all`]).
++//! is older than the adoption's own stamp, or written under `require_absent` if it is absent, and
++//! the record is deleted. A mark nobody can read still is left with the record standing. So is a
++//! `reclaiming` one: another writer put it there, GC finishes such a mark with no look at its age,
++//! and only the record says that the fragment is owed its grace (#1326). Whatever the move leaves, a
++//! GC pass finishes ([`crate::vacated::settle_all`]), beside a `reclaiming` mark once that grace is
++//! over.
+ //!
+ //! That commit also requires the record the move repointed to be as the move left it, or as read
+ //! since and still not naming the position, so it never marks a position the placement names again.
+@@ -189,7 +192,7 @@ use wyrd_traits::{
+ 
+ use crate::gc::W_REPOINT_MILLIS;
+ pub(crate) use crate::vacated::Held;
+-use crate::vacated::{Debt, Unreadable, Vacated};
++use crate::vacated::{Debt, Unsettled, Vacated};
+ 
+ /// The `orphan:` mark at a destination position, as the choice read it.
+ #[derive(Clone)]
+@@ -744,8 +747,9 @@ const SETTLE_TRIES: usize = 8;
+ /// now that nothing names it, or leave the one there, and delete the record ([`Debt::settling`]).
+ /// `None` when this move has nothing left to do there, or why the mark was left; a mark that does
+ /// not decode is GC's to name, as at any other position, and GC does so on every pass for as long as
+-/// the record stands. `repointed` is the one placement record the adoption wrote. A store fault is
+-/// the caller's.
++/// the record stands. So it does for a `reclaiming` one, over which the record stands until the
++/// fragment's grace is over: GC's window says when, and this move does not know it. `repointed` is
++/// the one placement record the adoption wrote. A store fault is the caller's.
+ async fn settle(
+     meta: &dyn MetadataStore,
+     clock: &(dyn wyrd_testkit::Clock + Sync),
+@@ -760,10 +764,12 @@ async fn settle(
+         .collect();
+     for _ in 0..SETTLE_TRIES {
+         let mark = Vacated::read(value_at(meta, &key).await?);
+-        let batch = match debt.settling(mark, &OrphanMark::legacy(clock.now_millis())) {
++        let fresh = OrphanMark::legacy(clock.now_millis());
++        let grace_over = false;
++        let batch = match debt.settling(mark, &fresh, grace_over) {
+             Ok(batch) => batch,
+-            Err(Unreadable::Refused(refused)) => return Ok(Some(MarkLeft::Unreadable(refused))),
+-            Err(Unreadable::Undecodable(_)) => return Ok(None),
++            Err(Unsettled::Refused(refused)) => return Ok(Some(MarkLeft::Unreadable(refused))),
++            Err(Unsettled::Undecodable(_) | Unsettled::WithinGrace) => return Ok(None),
+         };
+         let batch = unnamed
+             .iter()
+diff --git a/crates/custodian/src/vacated.rs b/crates/custodian/src/vacated.rs
+index e96f8f6..6c54ff2 100644
+--- a/crates/custodian/src/vacated.rs
++++ b/crates/custodian/src/vacated.rs
+@@ -14,7 +14,8 @@
+ //!          ──► delete vacated:<P>, and by what orphan:<P> holds:
+ //!              absent, or older than the move   write the owed mark
+ //!              as young as the move, or younger leave it
+-//!              reclaiming                       leave it: GC finishes what it decided
++//!              reclaiming, the grace over       leave it: GC finishes the reclaim
++//!              reclaiming, inside the grace     no commit: the record stands
+ //!              refused, or no mark at all       no commit: the record stands, the mark is named
+ //! ```
+ //!
+@@ -23,7 +24,15 @@
+ //! two deletes that make no commit of their own first look for it by its key
+ //! (`crate::gc`, `Sweep::judge`). So whoever replaces or clears the mark, and whenever, the fragment
+ //! is kept until the record is settled, and from then on a mark at least as young as the move
+-//! evidences it.
++//! evidences it, or its grace is over.
++//!
++//! **A `reclaiming` mark ends no grace that a record still says is owed** (#1326). GC did not write
++//! one it finds there, since its swap requires the record absent: another writer did, an operator
++//! putting an old value back over a damaged one, say. GC finishes such a mark with no look at its
++//! age, and no writer replaces it, so only the record keeps the fragment. It stands until the grace
++//! is over, counted from the record's own stamp whatever the mark is stamped ([`Debt::grace_over`]);
++//! then GC settles it, and finishes the reclaim. The move that wrote the record leaves it to GC,
++//! whose window alone says when that is.
+ //!
+ //! **A record names a position no placement names.** Only the commit that stops naming the position
+ //! writes one, and every mover's pre-mark of the position deletes it, whatever it holds
+@@ -120,12 +129,15 @@ impl Vacated {
+     }
+ }
+ 
+-/// Why no commit can settle a [`Debt`] now: the mark at its position is one nobody can read.
+-pub(crate) enum Unreadable {
+-    /// The store refuses to return it, by its refusal.
++/// Why no commit may settle a [`Debt`] now, by the mark at its position.
++pub(crate) enum Unsettled {
++    /// The store refuses to return it, by its refusal: a human's.
+     Refused(String),
+-    /// It is none of the three shapes, by the decoder's words.
++    /// It is none of the three shapes, by the decoder's words: a human's too.
+     Undecodable(String),
++    /// It is `reclaiming`, and the grace the debt states is not known to be over: with the record
++    /// gone GC would delete the fragment at once.
++    WithinGrace,
+ }
+ 
+ /// One settlement record: the position it names, and the mark owed there.
+@@ -192,14 +204,25 @@ impl Debt {
+         }
+     }
+ 
++    /// Whether the grace this debt states is over at `now_millis`, counted from the record's own
++    /// stamp. The test GC puts to a stamped mark, on the same reading of the same clock (ADR-0009)
++    /// and with the same `grace_window_millis` (`crate::gc`, `Sweep::judge`), so a position keeps its
++    /// fragment as long under its record as it would have under the mark the record carries.
++    fn grace_over(&self, now_millis: u64, grace_window_millis: u64) -> bool {
++        let owed_from = self.owed.orphaned_at_millis();
++        now_millis >= owed_from.saturating_add(grace_window_millis)
++    }
++
+     /// The one commit that settles this debt over `mark`, as just read: it requires the record and
+     /// the mark as read, writes `fresh` where a mark is owed, and deletes the record. `fresh` is
+-    /// stamped at the move or later.
++    /// stamped at the move or later. Over a `reclaiming` mark there is such a commit only if the
++    /// grace is over, which `grace_over` says: false where the caller cannot tell.
+     pub(crate) fn settling(
+         &self,
+         mark: Vacated,
+         fresh: &OrphanMark,
+-    ) -> std::result::Result<WriteBatch, Unreadable> {
++        grace_over: bool,
++    ) -> std::result::Result<WriteBatch, Unsettled> {
+         let key = orphan_key(self.dserver, self.frag);
+         let batch = WriteBatch::new();
+         let batch = match mark {
+@@ -216,9 +239,10 @@ impl Debt {
+             Vacated::Stamped { current, .. } => batch
+                 .require(key.clone(), current)
+                 .put(key, encode_orphan_mark(fresh)),
+-            Vacated::Reclaiming(current) => batch.require(key, current),
+-            Vacated::Undecodable { fault, .. } => return Err(Unreadable::Undecodable(fault)),
+-            Vacated::Refused(refused) => return Err(Unreadable::Refused(refused)),
++            Vacated::Reclaiming(current) if grace_over => batch.require(key, current),
++            Vacated::Reclaiming(_) => return Err(Unsettled::WithinGrace),
++            Vacated::Undecodable { fault, .. } => return Err(Unsettled::Undecodable(fault)),
++            Vacated::Refused(refused) => return Err(Unsettled::Refused(refused)),
+         };
+         let record = vacated_key(self.dserver, self.frag);
+         Ok(batch
+@@ -301,9 +325,10 @@ pub(crate) struct Settled {
+     /// Whether it settled any.
+     pub(crate) any: bool,
+     /// Whether it left one that a later pass may settle: its position is protected by this pass's
+-    /// reading of the reference classes, or may be named by a retirement still owed, or the record
+-    /// or the mark changed under it. One under a mark nobody can read waits for a human instead, as
+-    /// that mark does, and is not counted.
++    /// reading of the reference classes, or may be named by a retirement still owed, or holds a
++    /// `reclaiming` mark inside the fragment's grace, or the record or the mark changed under it.
++    /// One under a mark nobody can read waits for a human instead, as that mark does, and is not
++    /// counted.
+     pub(crate) waiting: bool,
+ }
+ 
+@@ -329,8 +354,14 @@ pub(crate) struct Settled {
+ /// commit requires the mark as read, and one read since shows the drain's. The retirement leg
+ /// drains obligations in bounded steps, and names each one it cannot drain without a human, so the
+ /// wait ends with the last of them (`crate::retirement`). A record under a `reclaiming` mark does
+-/// not wait: the drain of a position so marked waits for GC to finish that reclaim, which GC does
+-/// not do while the record stands, and settling writes no mark there.
++/// not wait for that: the drain of a position so marked waits for GC to finish that reclaim, which
++/// GC does not do while the record stands, so the two would wait for each other for good, and
++/// settling writes no mark there.
++///
++/// **What that one waits for is the fragment's grace**, which another writer's `reclaiming` mark does
++/// not end (the module doc). It is judged at `now_millis`, the pass's own time, with the window the
++/// pass gives every orphan, so the wait ends by itself; then the record is settled under the mark's
++/// exact bytes, and the pass finishes the reclaim if its window held that mark.
+ ///
+ /// Every record is reached on every pass, whatever became of those before it: one that cannot be
+ /// settled yet is passed over, never waited for. A commit that loses is not retried here; the next
+@@ -341,6 +372,8 @@ pub(crate) async fn settle_all(
+     meta: &dyn MetadataStore,
+     referenced: &ReferenceSet,
+     staged: &StagedSet,
++    now_millis: u64,
++    grace_window_millis: u64,
+ ) -> Result<Settled> {
+     let mut settled = Settled::default();
+     let mut retirement_owed: Option<bool> = None;
+@@ -364,29 +397,37 @@ pub(crate) async fn settle_all(
+             let mark = orphan_key(dserver, frag);
+             let read = Vacated::read(value_at(meta, &mark).await?);
+             let reclaiming = matches!(read, Vacated::Reclaiming(_));
+-            let batch = match debt.settling(read, &debt.owed) {
+-                Ok(batch) => batch,
+-                Err(Unreadable::Refused(fault) | Unreadable::Undecodable(fault)) => {
++            let grace_over = debt.grace_over(now_millis, grace_window_millis);
++            let settling = match debt.settling(read, &debt.owed, grace_over) {
++                Ok(batch) => Some(batch),
++                Err(Unsettled::WithinGrace) => None,
++                Err(Unsettled::Refused(fault) | Unsettled::Undecodable(fault)) => {
+                     emit_unreadable_mark(&object_name(&mark), frag, &fault);
+                     continue;
+                 }
+             };
+-            let left = if let Some(reason) = referenced
++            let protection = referenced
+                 .protection(dserver, frag)
+-                .or_else(|| staged.protection(dserver, frag))
+-            {
+-                Some(reason)
+-            } else if !reclaiming
+-                && match retirement_owed {
+-                    Some(owed) => owed,
+-                    None => *retirement_owed.insert(crate::gc::retirement_owed(meta).await?),
+-                }
+-            {
+-                Some("retirement-owed")
+-            } else {
+-                match meta.commit(batch).await? {
+-                    CommitOutcome::Committed => None,
+-                    CommitOutcome::Conflict => Some("mark-changed"),
++                .or_else(|| staged.protection(dserver, frag));
++            let left = match (protection, settling) {
++                (Some(reason), _) => Some(reason),
++                (None, None) => Some("within-grace"),
++                (None, Some(batch)) => {
++                    let retiring = !reclaiming
++                        && match retirement_owed {
++                            Some(owed) => owed,
++                            None => {
++                                *retirement_owed.insert(crate::gc::retirement_owed(meta).await?)
++                            }
++                        };
++                    if retiring {
++                        Some("retirement-owed")
++                    } else {
++                        match meta.commit(batch).await? {
++                            CommitOutcome::Committed => None,
++                            CommitOutcome::Conflict => Some("mark-changed"),
++                        }
++                    }
+                 }
+             };
+             match left {
+@@ -408,7 +449,8 @@ pub(crate) async fn settle_all(
+ }
+ 
+ /// Emit a record GC settled on the durability-plane seam (ADR-0011 / ADR-0012), once its commit has
+-/// landed: the vacated position holds a mark at least as young as the move.
++/// landed: the vacated position holds a mark at least as young as the move, or a `reclaiming` one and
++/// the fragment's grace is over.
+ fn emit_settled(dserver: DServerId, frag: FragmentId) {
+     tracing::info!(monotonic_counter.gc_vacated_marks_settled = 1_u64);
+     tracing::info!(
+@@ -422,7 +464,8 @@ fn emit_settled(dserver: DServerId, frag: FragmentId) {
+ }
+ 
+ /// Emit a record GC left for a later pass on the same seam: a class protects its position (the
+-/// class's own reason), a removal that may name it has not finished marking what it left
++/// class's own reason), another writer put a `reclaiming` mark there inside the fragment's grace
++/// (`within-grace`), a removal that may name it has not finished marking what it left
+ /// (`retirement-owed`), or the record or the mark changed after the pass read it (`mark-changed`).
+ fn emit_waiting(dserver: DServerId, frag: FragmentId, reason: &str) {
+     tracing::info!(
+@@ -527,10 +570,12 @@ mod tests {
+             self.0.get(key).await.unwrap()
+         }
+ 
+-        async fn settle(&self) -> Settled {
++        async fn settle_at(&self, now: u64) -> Settled {
+             let referenced = referenced_fragments(self).await.unwrap();
+             let staged = staged_fragments(self).await.unwrap();
+-            settle_all(self, &referenced, &staged).await.unwrap()
++            settle_all(self, &referenced, &staged, now, GRACE)
++                .await
++                .unwrap()
+         }
+     }
+ 
+@@ -728,7 +773,7 @@ mod tests {
+             .land(WriteBatch::new().put(record(last), stamped(NOW)))
+             .await;
+ 
+-        let settled = store.settle().await;
++        let settled = store.settle_at(NOW).await;
+ 
+         assert!(settled.any && !settled.waiting);
+         assert_eq!(store.value(&record(last)).await, None);
+@@ -756,7 +801,7 @@ mod tests {
+             let owed = (record(CHUNK), stamped(NOW));
+             let store = Store::holding([owed, named]).await;
+ 
+-            let settled = store.settle().await;
++            let settled = store.settle_at(NOW).await;
+ 
+             assert!(settled.waiting && !settled.any);
+             assert_eq!(store.value(&mark(CHUNK)).await, None);
+@@ -764,7 +809,7 @@ mod tests {
+ 
+             let (key, moved) = root(CHUNK, vec![DISK + 1]);
+             store.land(WriteBatch::new().put(key, moved)).await;
+-            let settled = store.settle().await;
++            let settled = store.settle_at(NOW).await;
+             assert!(settled.any && !settled.waiting);
+             assert_eq!(store.value(&mark(CHUNK)).await, Some(stamped(NOW)));
+             assert_eq!(store.value(&record(CHUNK)).await, None);
+@@ -772,37 +817,57 @@ mod tests {
+     }
+ 
+     /// While any removal is owed, a record waits, whatever stands at its position, and settling goes
+-    /// on once it has drained. Only one under a mark GC is already reclaiming does not wait: the
+-    /// drain would wait for that reclaim, which GC does not finish while the record stands.
++    /// on once it has drained. Only one under a `reclaiming` mark does not wait for that: the drain
++    /// would wait for the reclaim, which GC does not finish while the record stands. It waits for the
++    /// fragment's grace instead, to its last millisecond, whether a removal is owed or not, and
++    /// whatever the mark is stamped.
+     #[tokio::test]
+     async fn a_record_waits_for_a_removal_except_over_a_reclaim() {
+         const CHUNK: ChunkId = 0x51;
+         let obligation = b"retire:bytes:g:7:1".to_vec();
+-        let reclaiming = encode_orphan_mark(&OrphanMark::legacy(1_000).into_reclaiming());
+-        for (left, waits) in [
+-            (None, true),
+-            (Some(stamped(1_000)), true),
+-            (Some(stamped(NOW + 1)), true),
+-            (Some(reclaiming), false),
+-        ] {
+-            let owed = (obligation.clone(), Bytes::from("whatever it owes"));
+-            let rows = [(record(CHUNK), stamped(NOW)), owed];
+-            let marked = left.clone().map(|left| (mark(CHUNK), left));
+-            let store = Store::holding(rows.into_iter().chain(marked)).await;
+-
+-            let settled = store.settle().await;
+-
+-            assert_eq!((settled.waiting, settled.any), (waits, !waits), "{left:?}");
+-            assert_eq!(store.value(&mark(CHUNK)).await, left, "it is left as it is");
+-            let stands = store.value(&record(CHUNK)).await.is_some();
+-            assert_eq!(stands, waits, "{left:?}");
+-
+-            store
+-                .land(WriteBatch::new().delete(obligation.clone()))
+-                .await;
+-            let settled = store.settle().await;
+-            assert_eq!((settled.waiting, settled.any), (false, waits), "{left:?}");
+-            assert_eq!(store.value(&record(CHUNK)).await, None, "{left:?}");
++        let reclaiming = |at| encode_orphan_mark(&OrphanMark::legacy(at).into_reclaiming());
++        // What stands there, and whether it is one GC is to finish.
++        let marks = [
++            (None, false),
++            (Some(stamped(1_000)), false),
++            (Some(stamped(NOW + 1)), false),
++            (Some(reclaiming(1_000)), true),
++            (Some(reclaiming(NOW)), true),
++            (Some(reclaiming(NOW + 10 * GRACE)), true),
++        ];
++        for (left, reclaims) in marks {
++            for (now, over) in [
++                (NOW, false),
++                (NOW + GRACE - 1, false),
++                (NOW + GRACE, true),
++                (NOW + GRACE + 1, true),
++            ] {
++                let at = format!("{left:?} at {now}");
++                let owed = (obligation.clone(), Bytes::from("whatever it owes"));
++                let rows = [(record(CHUNK), stamped(NOW)), owed];
++                let marked = left.clone().map(|left| (mark(CHUNK), left));
++                let store = Store::holding(rows.into_iter().chain(marked)).await;
++                for drained in [false, true] {
++                    if drained {
++                        let drain = WriteBatch::new().delete(obligation.clone());
++                        store.land(drain).await;
++                    }
++                    let waits = if reclaims { !over } else { !drained };
++                    // The pass after the drain has nothing left to settle where this one did.
++                    let settles = !waits && (drained != reclaims);
++
++                    let settled = store.settle_at(now).await;
++
++                    let did = (settled.waiting, settled.any);
++                    assert_eq!(did, (waits, settles), "{at}, {drained}");
++                    let stands = store.value(&record(CHUNK)).await.is_some();
++                    assert_eq!(stands, waits, "{at}, {drained}: the record");
++                    if waits || reclaims {
++                        let mark = store.value(&mark(CHUNK)).await;
++                        assert_eq!(mark, left, "{at}, {drained}: it is left as it is");
++                    }
++                }
++            }
+         }
+     }
+ 
+diff --git a/crates/custodian/tests/vacated_mark_settlement.rs b/crates/custodian/tests/vacated_mark_settlement.rs
+index aaee19a..939a100 100644
+--- a/crates/custodian/tests/vacated_mark_settlement.rs
++++ b/crates/custodian/tests/vacated_mark_settlement.rs
+@@ -20,7 +20,10 @@
+ //! * **(h)** what an earlier move recorded as owed there is itself damaged: one that does not decode
+ //!   is left, and one the store refuses to return holds the move;
+ //! * **(i)** the position is named again, by a record an older custodian, a removal or an upload
+-//!   left, and not by the placement.
++//!   left, and not by the placement;
++//! * **(j)** a `reclaiming` mark takes the damaged one's place, just before the move lands among
++//!   other times: a move cannot require what the store refuses to return
++//!   (`restored_reclaiming_mark.rs` has the rest of #1326).
+ //!
+ //! No custodian older than that record may run on a store that may hold one. The legs that find what
+ //! one left there all the same pin extra care, not support for mixed versions.
+@@ -376,6 +379,11 @@ fn legacy(millis: u64) -> Bytes {
+     encode_orphan_mark(&OrphanMark::legacy(millis))
+ }
+ 
++/// GC's own decision to reclaim, taken long ago: finished with no look at its age.
++fn reclaiming() -> Bytes {
++    encode_orphan_mark(&OrphanMark::legacy(1_000).into_reclaiming())
++}
++
+ /// The key of the mark at the position the first move vacates.
+ fn vacated() -> Vec<u8> {
+     orphan_key(1, FRAG)
+@@ -1106,20 +1114,28 @@ async fn f_a_gc_pass_overlaps_the_moves_second_commit() {
+ #[tokio::test]
+ async fn f_the_mark_changes_during_a_gc_pass() {
+     let [(_, replace), (_, clear)] = changes();
++    let reclaim = WriteBatch::new().put(vacated(), reclaiming());
+     let nothing = WriteBatch::new();
+     let mut cases = Vec::new();
+     // Each writer changes the mark it saw, and no other.
+     for damage in DAMAGES {
+-        for (how, change) in changes() {
++        for (how, change) in changes()
++            .into_iter()
++            .chain([("reclaiming", reclaim.clone())])
++        {
+             let then = change.require(vacated(), damage.mark());
+             cases.push((damage, format!("then {how}"), nothing.clone(), then));
+         }
+     }
+     let replaced_then = clear.clone().require(vacated(), legacy(1_000));
+     let cleared_then = replace.clone().require_absent(vacated());
++    let replaced_reclaimed = reclaim.clone().require(vacated(), legacy(1_000));
++    let cleared_reclaimed = reclaim.require_absent(vacated());
+     for (how, first, then) in [
+-        ("replaced, then cleared", replace, replaced_then),
+-        ("cleared, then replaced", clear, cleared_then),
++        ("replaced, then cleared", replace.clone(), replaced_then),
++        ("cleared, then replaced", clear.clone(), cleared_then),
++        ("replaced, then reclaiming", replace, replaced_reclaimed),
++        ("cleared, then reclaiming", clear, cleared_reclaimed),
+     ] {
+         cases.push((Damage::Refused, how.to_owned(), first, then));
+     }
+@@ -1162,16 +1178,17 @@ async fn f_the_mark_changes_during_a_gc_pass() {
+     }
+ }
+ 
+-/// (f): the mark that whoever settles the position finds there needs no replacing, being as young as
+-/// the move, or younger, or GC's own `reclaiming`; and another writer clears it before the position is
+-/// settled: just before the move's own second commit, or before each store call of a GC pass for as
+-/// long as what is owed still stands. That does not go with the mark: the fragment still gets one,
+-/// keeps its grace and is reclaimed, though the pass had read the mark it could finish a reclaim by.
++/// (f): the mark there needs no replacing, being as young as the move, or younger, or `reclaiming`;
++/// and another writer clears it before the position is settled: just before the move's own second
++/// commit, or before each store call of a GC pass for as long as what is owed still stands. That does
++/// not go with the mark: the fragment still gets one, keeps its grace and is reclaimed, though the
++/// pass had read the mark it could finish a reclaim by. Beside a `reclaiming` mark what is owed stands
++/// to the end of the move's pass and of GC's, which have no such commit inside the grace.
+ #[tokio::test]
+ async fn f_a_mark_is_cleared_as_the_position_is_settled() {
+-    let reclaiming = encode_orphan_mark(&OrphanMark::legacy(1_000).into_reclaiming());
+     for (mover, policy) in MOVERS.into_iter().flat_map(|a| POLICIES.map(|b| (a, b))) {
+-        for left in [legacy(T0), legacy(T0 + 1), reclaiming.clone()] {
++        for left in [legacy(T0), legacy(T0 + 1), reclaiming()] {
++            let held = left == reclaiming();
+             let mut calls = 0;
+             // The move's own commit first, and then a GC pass where the move's pass has stopped.
+             for before in std::iter::once(None).chain((0..).map(Some)) {
+@@ -1189,10 +1206,15 @@ async fn f_a_mark_is_cleared_as_the_position_is_settled() {
+                     for _ in 0..=call {
+                         pass.step().await;
+                     }
+-                    if world.value(&recorded()).await.is_none() {
++                    let stands = world.value(&recorded()).await.is_some();
++                    assert!(stands || !held, "{at}: settled inside the grace");
++                    if !stands || pass.answered.is_some() {
+                         break;
+                     }
+                     calls += 1;
++                } else if held {
++                    let stands = world.value(&recorded()).await.is_some();
++                    assert!(stands && pass.answered.is_some(), "{at}: left to GC");
+                 } else {
+                     assert!(pass.commits(settles), "{at}: it settles the position");
+                 }
+@@ -1209,37 +1231,82 @@ async fn f_a_mark_is_cleared_as_the_position_is_settled() {
+     }
+ }
+ 
+-/// (f): the pass cannot settle the position, for another writer changes the mark there just before the
+-/// commit that would, and puts it back just after. So the record still stands where the pass would
+-/// delete by what it read in the ledger: no mark there, over an expired lease, or a `reclaiming` one.
+-/// The move's own second commit, which ends the record and leaves a fresh mark, lands just before each
+-/// of the pass's later calls in turn, a `reclaiming` mark having been cleared for it. Whichever of the
++/// (f), once the grace is over: a GC pass settles the position beside a `reclaiming` mark, and
++/// another writer clears that mark just before each of the pass's store calls, for as long as what is
++/// owed still stands. The commit that ends it requires the mark, so it never leaves the fragment with
++/// neither, which nothing would ever reclaim: a later pass finds what is owed, and the fragment goes.
++#[tokio::test]
++async fn f_a_reclaiming_mark_is_cleared_as_gc_settles_past_the_grace() {
++    for (mover, policy) in MOVERS.into_iter().flat_map(|a| POLICIES.map(|b| (a, b))) {
++        let mut settling = false;
++        for call in 0.. {
++            let at = format!("{mover:?} {policy:?} before GC's call {call}");
++            let world = World::over(Damage::Refused.mark(), policy).await;
++            let put = WriteBatch::new().put(vacated(), reclaiming());
++            let put = (Changes::Before, put);
++            let mut pass = world.first_move(mover, put, After::Healthy).await;
++            pass.finish().await;
++            world.clock.advance(GRACE);
++            pass = world.pass(Call::Gc(policy), Pauses::BeforeCalls, After::Healthy);
++            for _ in 0..=call {
++                pass.step().await;
++            }
++            if world.value(&recorded()).await.is_none() {
++                break;
++            }
++            assert!(pass.answered.is_none(), "{at}: it settles the position");
++            settling |= pass.commits(settles);
++            let clear = WriteBatch::new().delete(vacated());
++            world.land(clear.require(vacated(), reclaiming())).await;
++            pass.finish().await;
++
++            world.collect_at(GRACE, policy).await;
++            assert!(!world.left_behind(), "{at}: never reclaimed");
++            assert_eq!(world.value(&vacated()).await, None, "{at}: its mark stays");
++            assert_eq!(world.value(&recorded()).await, None, "{at}: the record");
++            world
++                .is_as_over_a_readable_mark(&[(mover, 1)], policy, &at)
++                .await;
++        }
++        assert!(settling, "{mover:?} {policy:?}: just before that commit");
++    }
++}
++
++/// (f): what is owed still stands where a GC pass would delete by what it read in the ledger: no mark
++/// there, over an expired lease, or a `reclaiming` one. Over no mark that is because the pass cannot
++/// settle the position, for another writer changes the mark there just before the commit that would,
++/// and puts it back just after; beside a `reclaiming` one the pass does not try inside the grace. The
++/// move's own second commit, which ends the record and leaves a fresh mark, lands just before each of
++/// the pass's later calls in turn, the `reclaiming` mark having been cleared for it. Whichever of the
+ /// pass's reads fall before it, one of them finds what keeps the fragment.
+ #[tokio::test]
+ async fn f_the_move_settles_the_position_as_a_gc_pass_would_delete() {
+-    let reclaiming = encode_orphan_mark(&OrphanMark::legacy(1_000).into_reclaiming());
+     let to = |mark: &Option<Bytes>| match mark {
+         Some(mark) => WriteBatch::new().put(vacated(), mark.clone()),
+         None => WriteBatch::new().delete(vacated()),
+     };
+     for (mover, policy) in MOVERS.into_iter().flat_map(|a| POLICIES.map(|b| (a, b))) {
+-        for read in [None, Some(reclaiming.clone())] {
++        for read in [None, Some(reclaiming())] {
+             let mut calls = 0;
+             loop {
+                 let at = format!("{mover:?} {policy:?} {read:?} before later call {calls}");
+                 let world = World::over(Damage::Refused.mark(), policy).await;
+-                let first = (Changes::Before, to(&read));
++                let first = (Changes::Before, to(&None));
+                 let mut moving = world.first_move(mover, first, After::Healthy).await;
+                 assert!(moving.commits(settles), "{at}: it has yet to settle");
+ 
+                 let mut gc = world.pass(Call::Gc(policy), Pauses::BeforeCalls, After::Healthy);
+-                while gc.step().await && !gc.commits(settles) {}
+-                assert!(gc.commits(settles), "{at}: the pass would settle it");
+-                world.land(to(&Some(legacy(1_000)))).await;
+-                let mut under_way = gc.step().await;
++                if read.is_none() {
++                    while gc.step().await && !gc.commits(settles) {}
++                    assert!(gc.commits(settles), "{at}: the pass would settle it");
++                    world.land(to(&Some(legacy(1_000)))).await;
++                    gc.step().await;
++                }
+                 world.land(to(&read)).await;
++                let mut under_way = gc.answered.is_none();
+                 for _ in 0..calls {
+                     under_way = gc.step().await;
++                    assert!(!gc.commits(settles), "{at}: it leaves the position");
+                 }
+                 assert!(world.value(&recorded()).await.is_some(), "{at}: it lost");
+                 world.land(to(&None)).await;
+@@ -1707,3 +1774,39 @@ async fn i_a_staged_part_still_names_the_vacated_position() {
+         world.keeps_its_grace(mover, policy, &at).await;
+     }
+ }
++
++// ─────────────────────────────── (j) ───────────────────────────────
++
++/// (j): another writer puts a `reclaiming` mark in the damaged one's place, just before the move lands
++/// over a mark the store refused, or just after. However the move's pass ends, what it recorded and
++/// that mark stand, byte for byte, until the grace is over; every GC pass says why it leaves them, and
++/// that the store has not converged. After the grace nothing is left.
++#[tokio::test]
++async fn j_a_reclaiming_mark_ends_no_grace() {
++    for (mover, damage, policy) in cases() {
++        for (_, when) in CHANGED.into_iter().filter(|(of, _)| *of == damage) {
++            for after in [After::Healthy, After::Stops, After::CannotTell] {
++                let at = format!("{mover:?} {damage:?} {policy:?} {when:?} {after:?}");
++                let world = World::over(damage.mark(), policy).await;
++                let put = WriteBatch::new().put(vacated(), reclaiming());
++                let mut pass = world.first_move(mover, (when, put), after).await;
++                pass.finish().await;
++                for millis in [0, GRACE / 2, GRACE - 1] {
++                    world.clock.advance(T0 + millis - world.clock.now_millis());
++                    for _ in 0..2 {
++                        let (answer, events) = world.audited(Call::Gc(policy)).await;
++                        assert_eq!(answer, Some(Reconciled::Partial), "{at} {millis}");
++                        let waits = named(&events, "skip-vacated-mark", "reason");
++                        assert_eq!(waits, ["within-grace"], "{at} {millis}");
++                    }
++                    assert!(world.left_behind(), "{at} {millis}: reclaimed");
++                    let mark = world.value(&vacated()).await;
++                    assert_eq!(mark, Some(reclaiming()), "{at} {millis}");
++                    let record = world.value(&recorded()).await;
++                    assert_eq!(record, Some(legacy(T0)), "{at} {millis}");
++                }
++                world.keeps_its_grace(mover, policy, &at).await;
++            }
++        }
++    }
++}
+diff --git a/crates/dst/tests/custodian.rs b/crates/dst/tests/custodian.rs
+index 2204011..b81c9ea 100644
+--- a/crates/dst/tests/custodian.rs
++++ b/crates/dst/tests/custodian.rs
+@@ -9391,7 +9391,7 @@ mod lap_rows {
+ }
+ 
+ // ---- property 25: a committed move races the writer that replaces or clears the mark it vacates,
+-//      which nobody could read when the move did (#1281, #1311) ----
++//      which nobody could read when the move did (#1281, #1311, #1326) ----
+ //
+ // A move marks the position it vacates under a precondition on the mark it read there. No writer
+ // replaces a mark nobody can read, so over one that the store refuses to return, or that does not
+@@ -9408,6 +9408,11 @@ mod lap_rows {
+ //   two commits are a read apart, too close for a pass to judge the position in between, so the
+ //   store's answer that the move landed may come LATE, as a slow network's does.
+ //
++// The writer may also put a `reclaiming` mark there, GC's own decision, which GC finishes with no
++// look at its age. Then neither the move nor GC settles the position inside the grace: that mark,
++// what the move recorded and the fragment all stand until it is over. Only a move that already met
++// that mark as it landed recorded nothing, and GC finishes the reclaim at once.
++//
+ // What the move records is the evidence only if it can pin the record already there. A custodian
+ // older than the record may have left one at the position, though none may run on such a store, and
+ // the store may refuse to return that too: the move then has nothing to require, and must not be made
+@@ -9480,6 +9485,13 @@ mod vacated_rows {
+         /// A mark whose grace ran out long ago stands in its place.
+         Replaced,
+         Cleared,
++        /// A `reclaiming` mark does, stamped long ago too: an old value put back.
++        Restored,
++    }
++
++    /// The mark of [`Change::Restored`].
++    fn restored_mark() -> Bytes {
++        encode_orphan_mark(&OrphanMark::legacy(1).into_reclaiming())
+     }
+ 
+     /// What a run did to the vacated position, in the order the store answered.
+@@ -9489,6 +9501,8 @@ mod vacated_rows {
+         ReadMark,
+         /// …and that mark was the second mover's pre-mark.
+         MetPremark,
++        /// …or the restored one.
++        MetRestored,
+         /// The move landed.
+         Adopted,
+         /// The other writer's change of the mark landed.
+@@ -9501,9 +9515,10 @@ mod vacated_rows {
+         NamedAgain,
+         /// The move's pass stopped before its end.
+         Stopped,
+-        /// The overlapping GC pass began, settled the position under a mark of its own, sent its
+-        /// swap of the mark there to `reclaiming`, and ended.
++        /// The overlapping GC pass began, read the restored mark at the position, settled the position
++        /// under a mark of its own, sent its swap of the mark there to `reclaiming`, and ended.
+         GcBegan,
++        GcMetRestored,
+         GcMarked,
+         GcSwapped {
+             landed: bool,
+@@ -9544,6 +9559,12 @@ mod vacated_rows {
+                 if found == Some(rival_premark()) {
+                     log.push(Did::MetPremark);
+                 }
++                if found == Some(restored_mark()) {
++                    log.push(Did::MetRestored);
++                }
++            }
++            if key == position() && self.by == By::Gc && found == Some(restored_mark()) {
++                self.log.lock().unwrap().push(Did::GcMetRestored);
+             }
+             let row = found.map(|value| (key.to_vec(), value));
+             let (rows, _) = refuse_oversized(row.into_iter().collect(), None)?;
+@@ -9622,6 +9643,7 @@ mod vacated_rows {
+         let batch = match change {
+             Change::Replaced => batch.put(position(), encode_orphan_mark(&OrphanMark::legacy(1))),
+             Change::Cleared => batch.delete(position()),
++            Change::Restored => batch.put(position(), restored_mark()),
+         };
+         let batch = if stray { batch.delete(record()) } else { batch };
+         // No writer replaces the mark, but the move's commit may hold its key while it lands.
+@@ -9737,6 +9759,8 @@ mod vacated_rows {
+         /// …and, having read the ledger once the mark was old and past its grace, went on to send its
+         /// swap of that old mark, which lost.
+         gc_swapped: bool,
++        /// A GC pass that came to settle what the move recorded found the restored mark there.
++        gc_met_restored: bool,
+     }
+ 
+     /// One move off server 1, whose mark is damaged, against `change` landing about `changed_at` half
+@@ -9848,7 +9872,16 @@ mod vacated_rows {
+             .placement
+             .clone();
+         let named = placement[usize::from(VACATED)] == DServerId::from(VACATED);
++        // Under a restored mark what the move recorded says that a grace is owed. A move that met that
++        // mark already as it landed recorded nothing: the reclaim was decided, and GC finishes it.
++        let restored = matches!(change, Change::Restored) && adopted.is_some();
++        let decided = log.iter().position(|did| *did == Did::MetRestored);
++        let decided = decided.is_some() && decided < adopted;
+         let as_young = |mark: Option<Bytes>| {
++            if restored {
++                assert_eq!(mark, Some(restored_mark()), "it was replaced ({at})");
++                return;
++            }
+             let mark = mark.unwrap_or_else(|| panic!("a vacated position has no mark ({at})"));
+             let mark = decode_orphan_mark(&mark).expect("one of the three shapes");
+             assert_eq!(mark.orphaned_at_millis(), NOW, "an older mark ({at})");
+@@ -9889,23 +9922,29 @@ mod vacated_rows {
+             assert_eq!(named_left, usize::from(names), "named if left ({at})");
+             assert_eq!(action("unsettled-vacated-mark"), 0, "settled ({at})");
+             // By the move itself, whatever pass comes next.
+-            if !left && !named {
++            if !left && !named && !decided {
+                 as_young(store.get(&position()).await.unwrap());
+             }
+         }
+ 
+         // Whoever settles it, the position ends under a mark as young as the move, which costs the
+         // fragment nothing inside its grace, and nothing keeps the fragment after; or under none,
+-        // where a placement names it, and the fragment stays. The first pass comes at once.
++        // where a placement names it, and the fragment stays. Beside a restored mark nobody settles it
++        // inside the grace: that mark and what the move recorded stand, and no pass certifies. The
++        // first pass comes at once.
+         for (now, held) in [
+-            (NOW, true),
+-            (NOW + GRACE - 1, true),
++            (NOW, !decided),
++            (NOW + GRACE - 1, !decided),
+             (NOW + GRACE + 1, named),
+         ] {
+             let kept = d[usize::from(VACATED)].get_fragment(frag(VACATED)).await;
+-            assert!(kept.unwrap().is_some(), "gone before GC at {now} ({at})");
++            let kept = kept.unwrap().is_some();
++            assert!(kept || decided, "gone before GC at {now} ({at})");
+             let swept = reconcile_step(&zone, &custodian, Some(&gc), None, None, None, None, now);
+-            swept.await.expect("the GC pass never fails");
++            let answer = swept.await.expect("the GC pass never fails");
++            let waits = restored && held;
++            let certified = answer == Reconciled::Satisfied;
++            assert!(!waits || !certified, "certified at {now} ({at})");
+             let kept = d[usize::from(VACATED)].get_fragment(frag(VACATED)).await;
+             assert_eq!(kept.unwrap().is_some(), held, "GC at {now} ({at})");
+             let mark = store.get(&position()).await.unwrap();
+@@ -9914,9 +9953,10 @@ mod vacated_rows {
+             } else if adopted.is_some() {
+                 assert_eq!(mark, None, "a named or reclaimed position is marked ({at})");
+             }
++            let recorded = store.get(&record()).await.unwrap();
++            let stands = waits.then(fresh_mark);
++            assert_eq!(recorded, stands, "what the move recorded, at {now} ({at})");
+         }
+-        let recorded = store.get(&record()).await.unwrap();
+-        assert_eq!(recorded, None, "what the move recorded is left ({at})");
+ 
+         let landed = last(Did::Marked { landed: true });
+         let (stopped, gc) = (last(Did::Stopped), last(Did::GcBegan));
+@@ -9937,6 +9977,7 @@ mod vacated_rows {
+             gc_early: gc.is_some() && gc < adopted,
+             gc_settled: adopted.is_some() && settled > adopted && settled < read,
+             gc_swapped: adopted.is_some() && swap > adopted && swap < read,
++            gc_met_restored: !decided && adopted.is_some() && last(Did::GcMetRestored) > adopted,
+         }
+     }
+ 
+@@ -9953,12 +9994,12 @@ mod vacated_rows {
+         } else {
+             Damage::Undecodable
+         };
+-        let change = if either() {
+-            Change::Replaced
+-        } else {
+-            Change::Cleared
+-        };
+         let rival = either();
++        let change = match rng.next_u32() % 3 {
++            0 => Change::Replaced,
++            1 => Change::Cleared,
++            _ => Change::Restored,
++        };
+         let changed_at = rng.next_u32() % SPAN;
+         // Half of the time, an instant within `span`.
+         let mut within = |span: u32| {
+@@ -9981,8 +10022,8 @@ mod vacated_rows {
+     /// two commits; the move loses to the change of a mark it could require; the move is held over a
+     /// record nobody can read, whose clearing lets it go on in another run; and between the two
+     /// commits a GC pass settles the position itself, and one sends its swap of an old mark there as
+-    /// well, whether that pass began before the move landed or after. Asserts the property at every
+-    /// point it walks:
++    /// well, whether that pass began before the move landed or after; and a GC pass that reads what the
++    /// move recorded finds the restored mark still there. Asserts the property at every point it walks:
+     ///
+     /// - the change, over the whole pass; and wherever it fell under the move, a second mover and the
+     ///   first one's wait beside it;
+@@ -9999,7 +10040,12 @@ mod vacated_rows {
+         /// The longest a second mover's whole move makes the first one wait.
+         const RIVAL: u32 = 16;
+         let mut reached = Vec::new();
+-        for change in [Change::Replaced, Change::Cleared] {
++        for change in [Change::Replaced, Change::Cleared, Change::Restored] {
++            // No mover takes a position back over a restored mark, however long the first one waits.
++            let rival_waits = match change {
++                Change::Replaced | Change::Cleared => RIVAL,
++                Change::Restored => 1,
++            };
+             let (mut under_the_move, mut after_the_move) = (None, None);
+             for changed_at in 0..SPAN {
+                 let alone = race(Damage::Refused, change, changed_at, Around::default()).await;
+@@ -10009,7 +10055,7 @@ mod vacated_rows {
+                 }
+                 if alone.under_the_move {
+                     under_the_move.get_or_insert(changed_at);
+-                    for answer in 0..RIVAL {
++                    for answer in 0..rival_waits {
+                         let rival = Around {
+                             answer,
+                             rival: true,
+@@ -10061,6 +10107,7 @@ mod vacated_rows {
+         assert!(any(|run| run.stopped_between), "{reached:?}");
+         assert!(any(|run| run.lost), "{reached:?}");
+         assert!(any(|run| run.held), "{reached:?}");
++        assert!(any(|run| run.gc_met_restored), "{reached:?}");
+         for began_before in [true, false] {
+             let gc = |of: fn(&Reached) -> bool| {
+                 let mut began = reached.iter().filter(|run| run.gc_early == began_before);
+diff --git a/docs/design/architecture/06-runtime-view.md b/docs/design/architecture/06-runtime-view.md
+index 4ad2ded..ba47bb9 100644
+--- a/docs/design/architecture/06-runtime-view.md
++++ b/docs/design/architecture/06-runtime-view.md
+@@ -41,7 +41,7 @@ See `diagrams/read-path-sequence.mermaid`.
+ Driven by custodians (L4):
+ 
+ 1. **Scrub** — continuously read fragments, verify checksums against metadata, detect bit rot *before* the data is needed.
+-2. **Reconstruct** — on D-server loss or failed checksum, read any *k* surviving fragments, recompute the missing ones, place them on healthy servers in correct failure domains, and update the chunk's location via a single atomic metadata mutation — the same commit-point pattern as a write. That mutation rewrites whichever record holds the chunk's reference: the inode record of a flat map, or the one `seg:` record of a segmented map (section 6.2), whose root is pinned and never rewritten. It is a compare-and-swap on the root generation, and, for a segmented map, on the segment record as the move itself re-reads it, and on the chunk's own reference — so a concurrent move of a *sibling* chunk in the same segment record is merged, while a superseded generation or a chunk moved under the plan makes the repair lose and retry next pass — and it also drains the repair obligation and marks each displaced fragment an orphan, under a precondition on the mark it read at that position (one GC is already reclaiming, or one it cannot read, is left exactly as it is; over one it cannot read the repair also records that the mark is owed, as below, and one the store refuses to return as past the value ceiling gives no bytes for that precondition, so there the repair lands without it — a staged part's re-place is withheld over either instead, before anything is written). Before it writes a rebuilt fragment, the repair marks the destination position — a pre-mark, carrying an identity fresh to this move, that replaces whatever mark the position held, never one GC is already reclaiming or one it cannot read, which it passes over for another position (the server may still take another of the chunk's fragments) or waits out — and sends the write only while that pre-mark is young, with a deadline the D server enforces; the same atomic mutation that repoints the chunk then clears the pre-mark, and holds only while the pre-mark is exactly as written, so a repair never publishes a placement over a position GC has begun to reclaim. A fragment rebuilt in place, on the server its placement already names, gets no pre-mark: that position never stops being named, so the repair instead clears whatever stale mark it holds, in the same guarded step that writes the other destinations' pre-marks, before any write; a staged part's re-place (a chunk of an upload still `Open`, rebuilt against its committed part record) keeps the same rule for a fragment rebuilt on the server its part record names. A mark therefore never outlives its event on a position a committed placement names — however the repair ends — and a repair that loses its race leaves what it wrote under its pre-mark, for GC to reclaim, or on a position the placement still names. One case is left open (#1100): any unreference whose mark is stamped before that guarded step (the in-place batch) and commits after it — a delete or a flat overwrite at the gateway, or a competing move of the same fragment — can leave the fragment rebuilt in place with neither a reference nor a mark, because GC may retire that early mark before the write lands; those bytes are kept, never lost. A vacated position whose mark nobody can read, because it is no mark at all or the store refused to return it, cannot be marked in that mutation: such a mark waits for an operator, who may put any value there, or none, at any time. So the mutation leaves a **settlement record** beside it (`vacated:<dserver>:<chunk>:<index>`, #1311), carrying the mark it would have written, and while that record stands GC deletes nothing at the position (section 6.3's delete steps). Whoever changes the mark, whenever, and however the repair's pass ends, the vacated fragment keeps its whole grace, counted from the repair, and is reclaimed after it. Settling the record is one more mutation, conditioned on the record and on the mark as just read, which deletes the record: a mark older than the repair is re-stamped and a missing one is written; one no older than the repair is left, since it gives the fragment the same grace and may be the pre-mark of a move now taking the fragment back; and one GC is already reclaiming is left to GC. A mark the store still refuses, or that is no mark at all, stays as it is with its record, and is named to the operator. The repair settles its own record as soon as it has landed, and only while the record that places the chunk still does not name the position; if it stops first, cannot read that record, or keeps losing to other writers, the next GC pass settles it. A move that takes the fragment back deletes the settlement record in its pre-mark, so nothing marks a position a placement names again. A custodian older than the record does not delete it, and may not run on a store that may hold one (section 8.7). As extra care, a repair that finds nobody can read the mark looks for a record left at that position all the same. The mutation requires that record exactly as read: it replaces it with its own, or leaves one that does not decode, which holds the fragment just as well until an operator repairs it. One the store refuses to return gives no bytes to require, and could be gone before the mutation lands, so over it the repair is **held**: the placement, the mark and the record stay as they are, the record is named to the operator, and the pass does not certify. The repair asks before it rebuilds anything, and again of what it reads just before the mutation; once the operator has cleared the record, a later pass makes the repair. A chunk id is minted once and never shared, so more than one committed reference to a queued chunk is damage: the repair acts on the first in key order and reports the chunk for a human with the references it met (`duplicate-chunk-reference` on the audit seam, `reconstruction_duplicate_chunk_references`), and changes nothing else — the other references are not repaired (#700). A repair refused on the way — no usable destination position, a pre-mark too old to write under, a write the D server refused at its deadline or could not certify, or a pre-mark or an adopting mutation that lost to a changed mark or segment record while the object's root generation still stood — keeps its obligation queued, is named by its reason, and the pass does not certify. A repair that loses to a root generation that moved — a supersede, or a sibling chunk's repoint in the same flat record — is named a conflict instead, and the pass does not certify over it either: a root that moved does not show this chunk was repaired, so its obligation stays queued for the next pass to read again. A repair with no free failure domain to place its rebuild is kept the same way and not certified over; it is counted on the repair-blocked level rather than named as a refusal. An object the move cannot rewrite (a segment record that is absent, undecodable or would cross the value ceiling, or a segmented root stored under a key that is not the canonical `inode:<id>` spelling) is named for the operator, nothing is written for it, its obligation stays queued, and the pass does not certify.
++2. **Reconstruct** — on D-server loss or failed checksum, read any *k* surviving fragments, recompute the missing ones, place them on healthy servers in correct failure domains, and update the chunk's location via a single atomic metadata mutation — the same commit-point pattern as a write. That mutation rewrites whichever record holds the chunk's reference: the inode record of a flat map, or the one `seg:` record of a segmented map (section 6.2), whose root is pinned and never rewritten. It is a compare-and-swap on the root generation, and, for a segmented map, on the segment record as the move itself re-reads it, and on the chunk's own reference — so a concurrent move of a *sibling* chunk in the same segment record is merged, while a superseded generation or a chunk moved under the plan makes the repair lose and retry next pass — and it also drains the repair obligation and marks each displaced fragment an orphan, under a precondition on the mark it read at that position (one GC is already reclaiming, or one it cannot read, is left exactly as it is; over one it cannot read the repair also records that the mark is owed, as below, and one the store refuses to return as past the value ceiling gives no bytes for that precondition, so there the repair lands without it — a staged part's re-place is withheld over either instead, before anything is written). Before it writes a rebuilt fragment, the repair marks the destination position — a pre-mark, carrying an identity fresh to this move, that replaces whatever mark the position held, never one GC is already reclaiming or one it cannot read, which it passes over for another position (the server may still take another of the chunk's fragments) or waits out — and sends the write only while that pre-mark is young, with a deadline the D server enforces; the same atomic mutation that repoints the chunk then clears the pre-mark, and holds only while the pre-mark is exactly as written, so a repair never publishes a placement over a position GC has begun to reclaim. A fragment rebuilt in place, on the server its placement already names, gets no pre-mark: that position never stops being named, so the repair instead clears whatever stale mark it holds, in the same guarded step that writes the other destinations' pre-marks, before any write; a staged part's re-place (a chunk of an upload still `Open`, rebuilt against its committed part record) keeps the same rule for a fragment rebuilt on the server its part record names. A mark therefore never outlives its event on a position a committed placement names — however the repair ends — and a repair that loses its race leaves what it wrote under its pre-mark, for GC to reclaim, or on a position the placement still names. One case is left open (#1100): any unreference whose mark is stamped before that guarded step (the in-place batch) and commits after it — a delete or a flat overwrite at the gateway, or a competing move of the same fragment — can leave the fragment rebuilt in place with neither a reference nor a mark, because GC may retire that early mark before the write lands; those bytes are kept, never lost. A vacated position whose mark nobody can read, because it is no mark at all or the store refused to return it, cannot be marked in that mutation: such a mark waits for an operator, who may put any value there, or none, at any time. So the mutation leaves a **settlement record** beside it (`vacated:<dserver>:<chunk>:<index>`, #1311), carrying the mark it would have written, and while that record stands GC deletes nothing at the position (section 6.3's delete steps). Whoever changes the mark, whenever, and however the repair's pass ends, the vacated fragment keeps its whole grace, counted from the repair, and is reclaimed after it. Settling the record is one more mutation, conditioned on the record and on the mark as just read, which deletes the record: a mark older than the repair is re-stamped and a missing one is written; one no older than the repair is left, since it gives the fragment the same grace and may be the pre-mark of a move now taking the fragment back. Beside a *reclaiming* mark the record is not settled until the fragment's grace is over (#1326): GC writes no such mark while the record stands, so another writer put it there, as an operator restoring an old value over the damaged one does; GC would finish it with no look at its age, and only the record says that a grace is still owed. The repair leaves that one to GC, whose window says when the grace ends. A mark the store still refuses, or that is no mark at all, stays as it is with its record, and is named to the operator. The repair settles its own record as soon as it has landed, and only while the record that places the chunk still does not name the position; if it stops first, cannot read that record, or keeps losing to other writers, the next GC pass settles it. A move that takes the fragment back deletes the settlement record in its pre-mark, so nothing marks a position a placement names again. A custodian older than the record does not delete it, and may not run on a store that may hold one (section 8.7). As extra care, a repair that finds nobody can read the mark looks for a record left at that position all the same. The mutation requires that record exactly as read: it replaces it with its own, or leaves one that does not decode, which holds the fragment just as well until an operator repairs it. One the store refuses to return gives no bytes to require, and could be gone before the mutation lands, so over it the repair is **held**: the placement, the mark and the record stay as they are, the record is named to the operator, and the pass does not certify. The repair asks before it rebuilds anything, and again of what it reads just before the mutation; once the operator has cleared the record, a later pass makes the repair. A chunk id is minted once and never shared, so more than one committed reference to a queued chunk is damage: the repair acts on the first in key order and reports the chunk for a human with the references it met (`duplicate-chunk-reference` on the audit seam, `reconstruction_duplicate_chunk_references`), and changes nothing else — the other references are not repaired (#700). A repair refused on the way — no usable destination position, a pre-mark too old to write under, a write the D server refused at its deadline or could not certify, or a pre-mark or an adopting mutation that lost to a changed mark or segment record while the object's root generation still stood — keeps its obligation queued, is named by its reason, and the pass does not certify. A repair that loses to a root generation that moved — a supersede, or a sibling chunk's repoint in the same flat record — is named a conflict instead, and the pass does not certify over it either: a root that moved does not show this chunk was repaired, so its obligation stays queued for the next pass to read again. A repair with no free failure domain to place its rebuild is kept the same way and not certified over; it is counted on the repair-blocked level rather than named as a refusal. An object the move cannot rewrite (a segment record that is absent, undecodable or would cross the value ceiling, or a segmented root stored under a key that is not the canonical `inode:<id>` spelling) is named for the operator, nothing is written for it, its obligation stays queued, and the pass does not certify.
+ 3. **Rebalance** — proactively move data off draining/hot servers, preserving failure-domain invariants. Each evacuation is the same committed move as a repair: it copies the fragment under the same destination pre-mark, write deadline and adopting mutation. A drain request is one record per server, `desired:dserver:<id>`. A row under that prefix that cannot be read — its value is no known lifecycle or is past the value ceiling, or its key names no server — is named to the operator on the audit seam each pass (`unreadable-drain-record`, `rebalance_unreadable_drain_records`) and left as it is. The server it names is held: nothing is moved off it, and no evacuated fragment is placed on it, until the operator writes the record again or deletes it; a row whose key names no server can only be deleted. The drains that can be read are still carried out, one of the same server under another spelling of its id included, but the pass does not certify while such a row remains.
+ 
+ Every recovery action is itself commit-point-atomic. A crashed repair job leaves garbage (collected later), never corruption.
+@@ -85,7 +85,7 @@ Delete is a commit-point operation too, and its cost is paid lazily, off the cri
+ 
+    Reclaiming a **marked** fragment is recorded before its bytes are destroyed. GC first moves the fragment's record to a terminal *reclaiming* state — a compare-and-swap against the exact value it read, many records to one commit of the same fixed size — and deletes the fragment, and after it the record, only once that commit has landed. A mover that pre-marked a position and later adopts it preconditions its adoption on the record's earlier value, so from the instant the reclamation is recorded the adoption fails, instead of landing between the fragment's deletion and the record's and publishing a placement over bytes that are gone. A record that changed after GC read it loses its swap and keeps its fragment without costing any other record in the commit anything, and a pass that lost one and reclaimed nothing does not report the store converged. A record left *reclaiming* over a fragment still on disk — a pass that stopped between the swap and its deletes — is finished by the next pass with no second grace wait; one left over bytes already deleted is safe, since nothing can adopt it, and though a walk driven by the fragments on disk never revisits it, the sweep of records with no fragment beneath them, below, removes it. A fault that ends a pass after it has deleted fragments still commits their record deletes first, as far as it can. The bytes of an interrupted write carry no such record: what is recorded before they go is the end of their expired lease, whose entry GC moves to its revoked state by the same kind of swap, in commits of the same bounded size, before it reads anything it judges the chunk by (section 6.1). A multipart retirement that is still draining never has its fragments reclaimed: its drain is what marks them, each record naming the retirement, and GC looks that retirement up by key — one read per fragment it would reclaim, never a listing of the retirement namespace — so a fragment it marked is reclaimed only once the retirement has finished draining and the record's own grace has run.
+ 
+-   Nor does GC reclaim anything at a position that a **settlement record** still stands at: one a repair or an evacuation vacated and could not mark (the reconstruct step above). A pass reads those records a page at a time, after it has read which fragments are named and then its window of the ledger, and settles each one it can; one it cannot settle never keeps it from the others. The mark it writes carries the move's own time, so it can be past its grace already; coming after the window, it is reclaimed only by a later pass, which reads afresh which fragments are named. It settles none at a position a placement or an upload's staged record names. Nor does it settle any while an obligation that owes bytes is in the ledger, except beside a mark already *reclaiming*, which it leaves as it is. That wait is extra care over a record a custodian older than it left, stamped long ago, at a position a placement names, though none may run here (section 8.7): once that object is removed only the obligation still names the position, unmarked, until the drain reaches it, and a mark written from the old record would end the grace of the removal's readers before it began. The wait ends when a pass finds no such obligation, as it does for expired-lease garbage under `--gc-expired-pending` below, so an obligation that needs a human holds the settling for as long; it does not hold back a move, which settles its own record as soon as it has landed. The swap to *reclaiming* requires that no such record stands. The two deletes no swap of the pass precedes, finishing an earlier pass's reclaim and collecting an interrupted write's bytes, look for the record by its key first and then for the mark by its key, in that order, since a record is only ever deleted in the commit that leaves a mark: the first goes on only while the mark is the *reclaiming* one the pass read, the second only while there is none. A record that cannot be read holds the fragment all the same, is named to the operator, and is never rewritten. A pass that settled a record, or left one the next pass can settle, or kept a fragment for one, does not report the store converged; one that waits for a mark nobody can read is named, and changes nothing in the answer.
++   Nor does GC reclaim anything at a position that a **settlement record** still stands at: one a repair or an evacuation vacated and could not mark (the reconstruct step above). A pass reads those records a page at a time, after it has read which fragments are named and then its window of the ledger, and settles each one it can; one it cannot settle never keeps it from the others. The mark it writes carries the move's own time, so it can be past its grace already; coming after the window, it is reclaimed only by a later pass, which reads afresh which fragments are named. It settles none at a position a placement or an upload's staged record names. Beside a *reclaiming* mark, which only another writer can have put there, it settles one only once the grace window has passed since the move, by the time the record carries and not the mark's; until then the mark, the record and the fragment stay as they are, and from then on GC finishes the reclaim. Nor does it settle any while an obligation that owes bytes is in the ledger, except beside such a *reclaiming* mark once that grace is over: the drain waits for that reclaim, and would wait for ever if the reclaim waited for the drain. The wait for an obligation is extra care over a record a custodian older than it left, stamped long ago, at a position a placement names, though none may run here (section 8.7): once that object is removed only the obligation still names the position, unmarked, until the drain reaches it, and a mark written from the old record would end the grace of the removal's readers before it began. The wait ends when a pass finds no such obligation, as it does for expired-lease garbage under `--gc-expired-pending` below, so an obligation that needs a human holds the settling for as long; it does not hold back a move, which settles its own record as soon as it has landed. The swap to *reclaiming* requires that no such record stands. The two deletes no swap of the pass precedes, finishing an earlier pass's reclaim and collecting an interrupted write's bytes, look for the record by its key first and then for the mark by its key, in that order, since a record is only ever deleted in the commit that leaves a mark: the first goes on only while the mark is the *reclaiming* one the pass read, the second only while there is none. A record that cannot be read holds the fragment all the same, is named to the operator, and is never rewritten. A pass that settled a record, or left one the next pass can settle, or kept a fragment for one, does not report the store converged; one that waits for a mark nobody can read is named, and changes nothing in the answer.
+ 
+    GC also removes **records with no fragment beneath them**. A walk driven by the fragments on disk never reaches such a record — the old position of a repaired missing fragment, a record left *reclaiming* after its fragment was deleted, and later the planned positions a failed upload marks or a move marks before it writes — so without a sweep of its own it would stay in the ledger for good. A pass deletes a record of its window whose position none of that pass's own listings reported, once the record is older than the **late-write deadline**: the longest a mover may take between marking a position and authorizing the write into it, plus the longest an authorized write may take to land, plus the most two hosts' clocks may disagree. That rule is applied only to records written **after** their fragment — the plain grace record a delete or a vacated source leaves, and GC's own *reclaiming* record: a record that names the event which wrote it may have been written ahead of its fragment, and a write whose effect the store could not verify in time may still land beneath it, so such a record is left for the pass that owns its writer. The one exception is a grace record the retirement drain wrote (below): it is kept while the obligation it names is present, one keyed read of that obligation, and swept like a plain grace record once the obligation is gone, since the drain marks a position only after every write into it was authorized and nothing else would ever delete it; a write that straddles its deadline by longer than the gap left between those two instants and lands after the sweep leaves a fragment with no record, which GC keeps rather than reclaims. The sweep's deletes, like GC's reclaim intents, go out in commits bounded by the transaction's operation budget rather than its byte budget, and a commit whose result the store could not report is judged as the one all-or-nothing commit it was, from a read of every record in it, once the store says it is out of flight: a record still holding what the pass read shows the commit did not land, so a record gone was another writer's delete; with no such survivor a record gone is recorded as gone but claimed as nobody's delete, since the pass cannot tell its own from another writer's; and a commit that may still land is named to the operator and left to the next pass. Every writer that marks a position before its fragment lands must hold to the first two, and the deadline sits strictly inside the grace window, which the build checks. The pass's clock is read before any of its listings is taken, so a listing that shows the position empty past that deadline shows it will stay empty; a listing an earlier pass took never counts, and a record on a server the pass did not list is left alone. The sweep answers to the reclaim's own protections — a record at a position a committed object or a staged upload names is kept, and while the set of committed objects is incomplete nothing is swept — and a record whose value cannot be read is kept, as is any key not spelled exactly as the delete path writes it. Each delete is conditioned on the exact value GC read, in commits of the same fixed size, so a record rewritten in the meantime survives; a delete that loses is judged again on a fresh read of the record, never on the lost condition alone; and each delete is audited and counted only after its commit has landed.
+ 
+diff --git a/docs/design/architecture/14-threat-model.md b/docs/design/architecture/14-threat-model.md
+index cf03546..915e9dd 100644
+--- a/docs/design/architecture/14-threat-model.md
++++ b/docs/design/architecture/14-threat-model.md
+@@ -148,7 +148,7 @@ section 13; "DST" is Tier 0, the correctness authority.
+ | Malformed-fragment parse | `chunk-format` reader unit + conformance vectors (fuzzing planned, §14.9) | 0 | M0 → continuous |
+ | Bit rot / corruption detection | checksum-verify + scrub property tests | 0–1 | M1 / M3 |
+ | Torn write / atomicity | commit-protocol property tests under fault injection (`wyrd-dst`) | 0 | M0 |
+-| Premature GC | custodian GC property test: referenced fragment never reclaimed; a fragment a move left under a mark nobody can read (undecodable, or refused by the store) keeps its whole reader grace, and goes after it, though another writer changes that mark, the move's pass stops between its commits or a GC pass overlaps them; a move that could leave no such evidence is not made, and no pass deletes a fragment that a move back has placed again under the default lease policy (`vacated_mark_settlement`; seeded in `wyrd-dst` `custodian`) | 0 | M3 |
++| Premature GC | custodian GC property test: referenced fragment never reclaimed; a fragment a move left under a mark nobody can read (undecodable, or refused by the store) keeps its whole reader grace, and goes after it, though another writer changes that mark (a `reclaiming` one put in its place ends no grace), the move's pass stops between its commits or a GC pass overlaps them; a move that could leave no such evidence is not made, and no pass deletes a fragment that a move back has placed again under the default lease policy (`vacated_mark_settlement`, `restored_reclaiming_mark`; seeded in `wyrd-dst` `custodian`) | 0 | M3 |
+ | Clock skew / lease expiry | manual-clock skew injection (DST); `libfaketime` / NTP manipulation (Tier 1) | 0–1 | M3 |
+ | Split-brain custodian | fencing-token property test | 0 | M3 |
+ | Cross-tenant isolation | namespace + crypto + quota + rate isolation tests | 0–1 | M2 → M4 |
+diff --git a/docs/design/proposals/draft/0016-multipart-commit-protocol.md b/docs/design/proposals/draft/0016-multipart-commit-protocol.md
+index e5905f5..c46d777 100644
+--- a/docs/design/proposals/draft/0016-multipart-commit-protocol.md
++++ b/docs/design/proposals/draft/0016-multipart-commit-protocol.md
+@@ -1339,7 +1339,11 @@ each is one JSON value:
+    it. The record is written in the adoption CAS, carries the mark that CAS would have put, and
+    is deleted in the one commit that leaves a mark at least as young at the position, by the
+    mover itself or by a GC pass, or in the pre-mark of a move that takes the position again.
+-   Until then no arm of GC deletes the fragment: the resume arm of the next paragraph and the
++   Beside a `reclaiming` mark, which only another writer can have put there since the swap requires
++   the record absent, a GC pass alone deletes it, under that mark's exact bytes and once `G_orphan`
++   has passed since the stamp the record carries (#1326): the next paragraph resumes such a mark
++   with no second age test, and until then only the record says that a grace is owed.
++   While it stands no arm of GC deletes the fragment: the resume arm of the next paragraph and the
+    expired-lease arm, which commit nothing before they delete, read the record by its key first,
+    and then the mark. An intent is therefore three operations, not two (`Intent::record`,
+    `INTENT_BATCH`, `crates/custodian/src/gc.rs`), and the committed movers' CAS batch in decision
+diff --git a/crates/custodian/tests/restored_reclaiming_mark.rs b/crates/custodian/tests/restored_reclaiming_mark.rs
+new file mode 100644
+index 0000000..4342278
+--- /dev/null
++++ b/crates/custodian/tests/restored_reclaiming_mark.rs
+@@ -0,0 +1,457 @@
++//! A fragment a committed move left behind keeps its whole reader grace when a `reclaiming` mark is
++//! put at its position while what the move owes there is still recorded (#1326).
++//!
++//! A committed repair or evacuation that vacates a position whose `orphan:` mark does not decode
++//! leaves that mark, and records beside it the mark it would have written (#1311). GC finishes a
++//! `reclaiming` mark with no look at its age, and never writes one while the record stands. So one
++//! found there came from another writer, an operator restoring an old value over the damaged one,
++//! say, and it does not show that the grace of what the move left is over. The legs, each over both
++//! movers and both expired-lease policies:
++//!
++//! * **(a)** the mark is put there after the move's pass, inside the grace;
++//! * **(b)** it is put there during the pass, between the move's commit and the next call the pass
++//!   makes;
++//! * **(c)** it is cleared again inside the grace, once a GC pass has met it;
++//! * **(d)** it is put there when the grace is over: nothing holds the fragment then.
++//!
++//! The case only a store that refuses values can show, a mark that changes just before the move lands,
++//! is in `vacated_mark_settlement.rs`. Every pass is a real [`reconcile_step`] over in-memory redb.
++
++#![forbid(unsafe_code)]
++
++use std::collections::{BTreeMap, HashMap};
++use std::sync::{Arc, Mutex};
++
++use async_trait::async_trait;
++use bytes::Bytes;
++use wyrd_coordination_mem::MemCoordination;
++use wyrd_core::erasure;
++use wyrd_core::metadata::{
++    self as md, desired_dserver_key, encode_orphan_mark, inode_key, orphan_key, pending_key,
++    ChunkMap, ChunkRef, EcScheme, InodeRecord, InodeState, OrphanMark,
++};
++use wyrd_core::placement::Topology;
++use wyrd_core::repair::repair_key;
++use wyrd_core::write::encode_ec_fragment;
++use wyrd_custodian::gc::W_WRITE_MILLIS;
++use wyrd_custodian::orphan_identity::{Marker, MARKER_KEY};
++use wyrd_custodian::{
++    reconcile_step, Custodian, ExpiredPendingPolicy, FencedZone, GcContext, RebalanceContext,
++    Reconciled, ReconstructionContext, Tombstone,
++};
++use wyrd_metadata_redb::RedbMetadataStore;
++use wyrd_testkit::{Clock, ManualClock};
++use wyrd_traits::{
++    ChunkStore, CommitOutcome, DServerId, FragmentId, Health, MetadataStore, Result as StoreResult,
++    ScanPage, WriteBatch,
++};
++
++/// When every case starts, and the move lands.
++const T0: u64 = 10_000_000_000;
++/// The orphan grace every GC pass here honours.
++const GRACE: u64 = 60_000;
++/// One chunk of three fragments and four servers, each its own failure domain: the one free server
++/// is where the move goes.
++const SERVERS: [DServerId; 4] = [1, 2, 3, 4];
++const HOME: [DServerId; 3] = [1, 2, 3];
++const MOVED: [DServerId; 3] = [4, 2, 3];
++/// The fragment that moves, off server 1.
++const FRAG: FragmentId = FragmentId {
++    chunk: 0x51,
++    index: 0,
++};
++
++/// The key of the mark at the position the move vacates.
++fn vacated() -> Vec<u8> {
++    orphan_key(1, FRAG)
++}
++
++/// The key of what the move records as owed there, spelled out: a persisted format.
++fn recorded() -> Vec<u8> {
++    format!("vacated:1:{}:{}", FRAG.chunk, FRAG.index).into_bytes()
++}
++
++/// The mark the move owes the position, and records: stamped at the move.
++fn owed() -> Bytes {
++    encode_orphan_mark(&OrphanMark::legacy(T0))
++}
++
++/// The mark another writer puts there: GC's own decision, stamped long before the move.
++fn restored() -> Bytes {
++    encode_orphan_mark(&OrphanMark::legacy(1_000).into_reclaiming())
++}
++
++// ─────────────────────────────── the store and the fleet ───────────────────────────────
++
++/// In-memory redb, but that another writer may put [`restored`] at the vacated position in the
++/// instant the move lands, before the store answers the move.
++struct Store {
++    redb: RedbMetadataStore,
++    restores: bool,
++}
++
++#[async_trait]
++impl MetadataStore for Store {
++    async fn get(&self, key: &[u8]) -> StoreResult<Option<Bytes>> {
++        self.redb.get(key).await
++    }
++
++    async fn scan(&self, prefix: &[u8]) -> StoreResult<Vec<(Vec<u8>, Bytes)>> {
++        self.redb.scan(prefix).await
++    }
++
++    async fn scan_page(
++        &self,
++        prefix: &[u8],
++        after: Option<&[u8]>,
++        limit: usize,
++    ) -> StoreResult<ScanPage> {
++        self.redb.scan_page(prefix, after, limit).await
++    }
++
++    async fn commit(&self, batch: WriteBatch) -> StoreResult<CommitOutcome> {
++        let moves = batch.puts.iter().any(|(key, _)| *key == inode_key(10));
++        let answer = self.redb.commit(batch).await?;
++        if self.restores && moves && answer == CommitOutcome::Committed {
++            let restore = WriteBatch::new().put(vacated(), restored());
++            assert_eq!(self.redb.commit(restore).await?, CommitOutcome::Committed);
++        }
++        Ok(answer)
++    }
++}
++
++type Disks = Arc<Mutex<BTreeMap<DServerId, HashMap<FragmentId, Bytes>>>>;
++
++/// One D server, in process.
++struct Server {
++    id: DServerId,
++    disks: Disks,
++}
++
++impl Server {
++    fn held<T>(&self, read: impl FnOnce(&mut HashMap<FragmentId, Bytes>) -> T) -> T {
++        read(self.disks.lock().unwrap().entry(self.id).or_default())
++    }
++}
++
++#[async_trait]
++impl ChunkStore for Server {
++    async fn put_fragment(&self, id: FragmentId, bytes: Bytes, _: Option<u64>) -> StoreResult<()> {
++        self.held(|held| held.insert(id, bytes));
++        Ok(())
++    }
++
++    async fn get_fragment(&self, id: FragmentId) -> StoreResult<Option<Bytes>> {
++        Ok(self.held(|held| held.get(&id).cloned()))
++    }
++
++    async fn list_fragments(&self) -> StoreResult<Vec<FragmentId>> {
++        let mut held: Vec<_> = self.held(|held| held.keys().copied().collect());
++        held.sort_by_key(|frag| (frag.chunk, frag.index));
++        Ok(held)
++    }
++
++    async fn delete_fragment(&self, id: FragmentId) -> StoreResult<()> {
++        self.held(|held| held.remove(&id));
++        Ok(())
++    }
++
++    async fn health(&self) -> StoreResult<Health> {
++        Ok(Health::Healthy)
++    }
++}
++
++// ─────────────────────────────── the cases ───────────────────────────────
++
++/// Which committed move takes the fragment off server 1.
++#[derive(Clone, Copy, Debug)]
++enum Mover {
++    /// A repair of the chunk, the server being down.
++    Repair,
++    /// A drain of the server.
++    Rebalance,
++}
++
++/// Each mover under each expired-lease policy: the deployed one, and the one that reclaims, over a
++/// chunk that still holds an expired lease.
++fn cases() -> impl Iterator<Item = (Mover, ExpiredPendingPolicy)> {
++    let policies = [ExpiredPendingPolicy::Defer, ExpiredPendingPolicy::Reclaim];
++    [Mover::Repair, Mover::Rebalance]
++        .into_iter()
++        .flat_map(move |mover| policies.map(|policy| (mover, policy)))
++}
++
++/// One store, one fleet and one clock, which every pass of a case shares.
++struct World {
++    store: Store,
++    disks: Disks,
++    clock: ManualClock,
++    policy: ExpiredPendingPolicy,
++}
++
++impl World {
++    /// The committed chunk moved off server 1 at [`T0`], over a mark there that does not decode;
++    /// where it `restores`, that mark is replaced during the move's pass. The orphan-identity gate
++    /// is open.
++    async fn moved(mover: Mover, policy: ExpiredPendingPolicy, restores: bool) -> Self {
++        let chunk = ChunkRef {
++            id: FRAG.chunk,
++            scheme: EcScheme::ReedSolomon { k: 2, m: 1 },
++            len: 64,
++            placement: HOME.to_vec(),
++        };
++        let data: Vec<u8> = (0..64).collect();
++        let shards = erasure::encode(2, 1, &data).unwrap();
++        let mut disks: BTreeMap<_, HashMap<_, _>> = SERVERS.map(|id| (id, HashMap::new())).into();
++        for (index, dserver) in chunk.fragments() {
++            let frag = FragmentId { index, ..FRAG };
++            let shard = &shards[usize::from(index)];
++            let bytes = encode_ec_fragment(frag.chunk, index, 2, 1, shard);
++            disks.get_mut(&dserver).unwrap().insert(frag, bytes);
++        }
++        let record = InodeRecord {
++            size: chunk.len,
++            chunk_map: ChunkMap::Flat(vec![chunk]),
++            state: InodeState::Committed,
++            version: 1,
++            modified: None,
++            etag: None,
++            content_type: None,
++        };
++        let marker = Marker::new(None, 0).expect("generation none is a marker's");
++        let rows = WriteBatch::new()
++            .put(inode_key(10), md::encode(&record))
++            .put(MARKER_KEY.to_vec(), Bytes::from(marker.encode()))
++            .put(vacated(), Bytes::from("no mark"));
++        let rows = match mover {
++            Mover::Repair => rows.put(repair_key(FRAG.chunk), Bytes::from_static(b"1")),
++            Mover::Rebalance => rows.put(desired_dserver_key(1), Bytes::from_static(b"draining")),
++        };
++        let rows = match policy {
++            ExpiredPendingPolicy::Defer => rows,
++            ExpiredPendingPolicy::Reclaim => {
++                let entry = md::PendingEntry {
++                    lease_expiry_millis: 1_000,
++                    owner: None,
++                    staged: None,
++                };
++                rows.put(pending_key(FRAG.chunk), md::encode(&entry))
++            }
++        };
++        let redb = RedbMetadataStore::in_memory().unwrap();
++        assert_eq!(redb.commit(rows).await.unwrap(), CommitOutcome::Committed);
++        let world = Self {
++            store: Store { redb, restores },
++            disks: Arc::new(Mutex::new(disks)),
++            clock: ManualClock::new(T0),
++            policy,
++        };
++
++        let answer = world.step(Some(mover)).await;
++        assert_eq!(answer, Reconciled::Changed, "{mover:?}: the move is made");
++        let record = world.value(&inode_key(10)).await.expect("the object");
++        let record: InodeRecord = md::decode(&record).unwrap();
++        let placed = &record.chunk_map.as_flat().unwrap()[0].placement;
++        assert_eq!(*placed, MOVED, "{mover:?}: off server 1");
++        assert!(world.left_behind(), "{mover:?}: a move deletes nothing");
++        world
++    }
++
++    /// One pass at the clock's time, of the `mover` or, with none, of GC.
++    async fn step(&self, mover: Option<Mover>) -> Reconciled {
++        let coord = MemCoordination::new();
++        let custodian = Custodian::elect(&coord, "zone-restored-mark")
++            .await
++            .unwrap();
++        let mut zone = FencedZone::new();
++        zone.install(custodian.leadership());
++
++        let down = matches!(mover, Some(Mover::Repair)).then_some(1);
++        let servers: Vec<Server> = SERVERS
++            .into_iter()
++            .filter(|&id| Some(id) != down)
++            .map(|id| Server {
++                id,
++                disks: self.disks.clone(),
++            })
++            .collect();
++        let fleet: Vec<(DServerId, &dyn ChunkStore)> = servers
++            .iter()
++            .map(|server| (server.id, server as &dyn ChunkStore))
++            .collect();
++        let mut topology = Topology::default();
++        for server in &servers {
++            topology.register(server.id, format!("domain-{}", server.id));
++        }
++        let now = self.clock.now_millis();
++        let answer = match mover {
++            Some(Mover::Repair) => {
++                let ctx = ReconstructionContext {
++                    meta: &self.store,
++                    fleet: &fleet,
++                    topology: &topology,
++                    unreachable: &[],
++                    clock: &self.clock,
++                    staged_write_window_millis: W_WRITE_MILLIS,
++                    operator_fleet_size: SERVERS.len(),
++                    tombstone: Tombstone::Retain,
++                };
++                reconcile_step(&zone, &custodian, None, None, Some(&ctx), None, None, now).await
++            }
++            Some(Mover::Rebalance) => {
++                let ctx = RebalanceContext {
++                    meta: &self.store,
++                    fleet: &fleet,
++                    topology: &topology,
++                    clock: &self.clock,
++                    write_window_millis: W_WRITE_MILLIS,
++                };
++                reconcile_step(&zone, &custodian, None, None, None, Some(&ctx), None, now).await
++            }
++            None => {
++                let ctx = GcContext {
++                    meta: &self.store,
++                    fleet: &fleet,
++                    grace_window_millis: GRACE,
++                    expired_pending: self.policy,
++                };
++                reconcile_step(&zone, &custodian, Some(&ctx), None, None, None, None, now).await
++            }
++        };
++        answer.expect("a pass over a healthy store answers")
++    }
++
++    /// Another writer's `batch`.
++    async fn land(&self, batch: WriteBatch) {
++        let landed = self.store.commit(batch).await.unwrap();
++        assert_eq!(landed, CommitOutcome::Committed);
++    }
++
++    async fn value(&self, key: &[u8]) -> Option<Bytes> {
++        self.store.get(key).await.unwrap()
++    }
++
++    /// The fragment the move left behind is there, or is not.
++    fn left_behind(&self) -> bool {
++        self.disks.lock().unwrap()[&1].contains_key(&FRAG)
++    }
++
++    /// Two GC passes `millis` after the move, and what they answered.
++    async fn collect_at(&self, millis: u64) -> [Reconciled; 2] {
++        self.clock.advance(T0 + millis - self.clock.now_millis());
++        [self.step(None).await, self.step(None).await]
++    }
++
++    /// GC passes `millis` after the move, inside its grace, leave the fragment, the restored mark,
++    /// byte for byte, and what the move recorded. None of them says that the store has converged.
++    async fn holds_at(&self, millis: u64, at: &str) {
++        let answers = self.collect_at(millis).await;
++        assert!(self.left_behind(), "{at}: reclaimed {millis} ms in");
++        let mark = self.value(&vacated()).await;
++        assert_eq!(mark, Some(restored()), "{at}: the mark, {millis} ms in");
++        let record = self.value(&recorded()).await;
++        assert_eq!(record, Some(owed()), "{at}: the record, {millis} ms in");
++        let certified = answers.contains(&Reconciled::Satisfied);
++        assert!(!certified, "{at}: {answers:?}, {millis} ms in");
++    }
++
++    /// GC passes `millis` after the move, past its grace, leave neither the fragment nor its mark,
++    /// nor what the move recorded.
++    async fn reclaims_at(&self, millis: u64, at: &str) {
++        self.collect_at(millis).await;
++        assert!(!self.left_behind(), "{at}: never reclaimed");
++        assert_eq!(self.value(&vacated()).await, None, "{at}: its mark stays");
++        assert_eq!(
++            self.value(&recorded()).await,
++            None,
++            "{at}: its record stays"
++        );
++    }
++}
++
++/// Instants inside the grace at which the mark is put there: with the move, just after it, and
++/// halfway through.
++const INSIDE: [u64; 3] = [0, 1, GRACE / 2];
++
++/// (a): the damaged mark is replaced after the move's pass, GC passes having met it damaged or not.
++#[tokio::test]
++async fn a_the_mark_is_restored_after_the_moves_pass() {
++    for (mover, policy) in cases() {
++        for millis in INSIDE {
++            for collected in [false, true] {
++                let at = format!("{mover:?} {policy:?} restored at {millis}, {collected}");
++                let world = World::moved(mover, policy, false).await;
++                if collected {
++                    world.collect_at(millis).await;
++                } else {
++                    world.clock.advance(millis);
++                }
++                world
++                    .land(WriteBatch::new().put(vacated(), restored()))
++                    .await;
++                world.holds_at(millis, &at).await;
++                world.holds_at(GRACE - 1, &at).await;
++                world.reclaims_at(GRACE + 1, &at).await;
++            }
++        }
++    }
++}
++
++/// (b): it is replaced as the move lands, so the move's own pass meets the restored mark when it
++/// comes to settle what it recorded.
++#[tokio::test]
++async fn b_the_mark_is_restored_during_the_moves_pass() {
++    for (mover, policy) in cases() {
++        let at = format!("{mover:?} {policy:?}");
++        let world = World::moved(mover, policy, true).await;
++        assert_eq!(world.value(&vacated()).await, Some(restored()), "{at}");
++        let record = world.value(&recorded()).await;
++        assert_eq!(record, Some(owed()), "{at}: the move settled over it");
++        world.holds_at(0, &at).await;
++        world.holds_at(GRACE - 1, &at).await;
++        world.reclaims_at(GRACE + 1, &at).await;
++    }
++}
++
++/// (c): the restored mark is cleared inside the grace, GC having met it. A pass that finds no mark
++/// writes the one owed, stamped at the move, and the fragment keeps the rest of its grace under it.
++#[tokio::test]
++async fn c_the_restored_mark_is_cleared_again() {
++    for (mover, policy) in cases() {
++        for millis in INSIDE {
++            let at = format!("{mover:?} {policy:?} restored at {millis}");
++            let world = World::moved(mover, policy, false).await;
++            world.clock.advance(millis);
++            world
++                .land(WriteBatch::new().put(vacated(), restored()))
++                .await;
++            world.collect_at(millis).await;
++            world.land(WriteBatch::new().delete(vacated())).await;
++            world.collect_at(millis + 1).await;
++            assert!(world.left_behind(), "{at}: reclaimed once it was cleared");
++            assert_eq!(world.value(&vacated()).await, Some(owed()), "{at}");
++            assert_eq!(world.value(&recorded()).await, None, "{at}: settled");
++            world.collect_at(GRACE - 1).await;
++            assert!(world.left_behind(), "{at}: reclaimed inside its grace");
++            world.reclaims_at(GRACE + 1, &at).await;
++        }
++    }
++}
++
++/// (d): the mark is put there once the grace is over, from its first instant on. GC finishes what the
++/// mark says was decided, and the record holds nothing for ever.
++#[tokio::test]
++async fn d_the_mark_is_restored_after_the_grace() {
++    for (mover, policy) in cases() {
++        for millis in [GRACE, GRACE + 1, 10 * GRACE] {
++            let at = format!("{mover:?} {policy:?} restored at {millis}");
++            let world = World::moved(mover, policy, false).await;
++            world.collect_at(millis).await;
++            assert!(world.left_behind(), "{at}: kept under its damaged mark");
++            world
++                .land(WriteBatch::new().put(vacated(), restored()))
++                .await;
++            world.reclaims_at(millis, &at).await;
++        }
++    }
++}
