@@ -1,0 +1,997 @@
+//! The fragment a committed move leaves behind keeps its whole reader grace, and is reclaimed after
+//! it, however the pass that moved it ends (#1311).
+//!
+//! A committed repair or evacuation vacates a position whose `orphan:` mark the store refuses to
+//! return ([`ValueCeilingExceeded`]). The move cannot pin a mark it cannot read, so another writer
+//! may replace or clear it just before the move lands, or at any time after, and the move's own pass
+//! may stop in between. The legs, each over both movers:
+//!
+//! * **(a)** the pass stops between the move's commit and the one that marks the position;
+//! * **(b)** the mark is still refused when the pass ends, and is cleared or replaced later;
+//! * **(c)** the mark stays refused: the move lands, and the mark and the fragment stay;
+//! * **(d)** a second move takes the fragment back before anything has settled its mark;
+//! * **(e)** at the end of (a), (b) and (d) the store holds exactly the rows the same calls leave
+//!   over a mark that could be read;
+//! * **(f)** a GC pass that reclaims what expired leases left overlaps the move's second commit.
+//!
+//! The store is in-memory redb behind a wrapper that refuses a value past the ceiling; no shipped
+//! store does yet. Every pass is a real [`reconcile_step`], polled by hand: its store pauses it just
+//! before a commit, or before every call, so a leg places one pass's commits at every point of
+//! another pass, with no timing in it.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Debug;
+use std::future::{poll_fn, Future};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, Once};
+use std::task::Poll;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use tracing::field::{Field, Visit};
+use tracing::instrument::WithSubscriber;
+use tracing_subscriber::layer::Context;
+use tracing_subscriber::prelude::*;
+use wyrd_coordination_mem::MemCoordination;
+use wyrd_core::erasure;
+use wyrd_core::metadata::{
+    self as md, desired_dserver_key, encode_orphan_mark, inode_key, orphan_key, pending_key,
+    ChunkMap, ChunkRef, EcScheme, InodeRecord, InodeState, OrphanMark,
+};
+use wyrd_core::placement::Topology;
+use wyrd_core::repair::repair_key;
+use wyrd_core::write::encode_ec_fragment;
+use wyrd_custodian::gc::W_WRITE_MILLIS;
+use wyrd_custodian::orphan_identity::{Marker, MARKER_KEY};
+use wyrd_custodian::{
+    reconcile_step, Custodian, ExpiredPendingPolicy, FencedZone, GcContext, RebalanceContext,
+    Reconciled, ReconstructionContext, Tombstone,
+};
+use wyrd_metadata_redb::RedbMetadataStore;
+use wyrd_testkit::{Clock, ManualClock};
+use wyrd_traits::{
+    ChunkStore, CommitOutcome, CommitUnknownResult, DServerId, FragmentId, Health, MetadataStore,
+    OversizedValue, Result as StoreResult, ScanPage, ValueCeilingExceeded, WriteBatch,
+};
+
+/// The value ceiling, spelled out so that a change to the shipped constant fails here.
+const CEILING: usize = 100_000;
+const _: () = assert!(CEILING == wyrd_traits::MAX_VALUE_BYTES);
+
+/// When every case starts, and the first move lands.
+const T0: u64 = 10_000_000_000;
+/// The orphan grace every GC pass here honours.
+const GRACE: u64 = 60_000;
+/// One chunk of three fragments and four servers, each its own failure domain: the one free server
+/// is where a move goes.
+const SERVERS: [DServerId; 4] = [1, 2, 3, 4];
+const HOME: [DServerId; 3] = [1, 2, 3];
+const MOVED: [DServerId; 3] = [4, 2, 3];
+/// The fragment that moves, off server 1.
+const FRAG: FragmentId = FragmentId {
+    chunk: 0x51,
+    index: 0,
+};
+
+type Row = (Vec<u8>, Bytes);
+
+// ─────────────────────────────── the store ───────────────────────────────
+
+/// Where a pass's store pauses it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pauses {
+    Never,
+    BeforeCommits,
+    BeforeCalls,
+}
+
+/// What becomes of a mover's pass once the commit that moves the fragment has landed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum After {
+    /// It goes on.
+    Healthy,
+    /// Every store call it makes from then on fails.
+    Stops,
+    /// That commit answers that its outcome is unknown.
+    CannotTell,
+}
+
+/// One pass's connection to the store every pass here shares: redb, but that a read which meets a
+/// value past the ceiling is refused with the typed error, carrying the read's other rows.
+struct Store {
+    redb: Arc<RedbMetadataStore>,
+    pauses: Pauses,
+    after: After,
+    seen: Mutex<Seen>,
+}
+
+#[derive(Default)]
+struct Seen {
+    /// Set at each pause, and taken by whoever steps the pass.
+    paused: bool,
+    /// The commit the pass is paused before.
+    next: Option<WriteBatch>,
+    /// Whether the move has landed, and the store no longer answers this pass.
+    down: bool,
+}
+
+/// `rows` and their cursor, or the refusal of the read that met them.
+fn refuse_oversized(rows: Vec<Row>, next: Option<Vec<u8>>) -> StoreResult<ScanPage> {
+    let (oversized, admissible): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .partition(|(_, value)| value.len() > CEILING);
+    if oversized.is_empty() {
+        return Ok((admissible, next));
+    }
+    let sized = |(key, value): Row| OversizedValue {
+        key,
+        bytes: value.len(),
+    };
+    Err(Box::new(ValueCeilingExceeded {
+        ceiling: CEILING,
+        oversized: oversized.into_iter().map(sized).collect(),
+        admissible,
+        next,
+    }))
+}
+
+impl Store {
+    /// Pause here if this store pauses before such a call, and then fail it if it is down.
+    async fn reached(&self, commit: Option<&WriteBatch>) -> StoreResult<()> {
+        let pauses = match self.pauses {
+            Pauses::Never => false,
+            Pauses::BeforeCommits => commit.is_some(),
+            Pauses::BeforeCalls => true,
+        };
+        if pauses {
+            let mut again = false;
+            poll_fn(|_| {
+                if std::mem::replace(&mut again, true) {
+                    return Poll::Ready(());
+                }
+                let mut seen = self.seen.lock().unwrap();
+                seen.paused = true;
+                seen.next = commit.cloned();
+                Poll::Pending
+            })
+            .await;
+        }
+        if self.seen.lock().unwrap().down {
+            return Err("the store is down".into());
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl MetadataStore for Store {
+    async fn get(&self, key: &[u8]) -> StoreResult<Option<Bytes>> {
+        self.reached(None).await?;
+        let found = self.redb.get(key).await?;
+        let rows = found.map(|value| (key.to_vec(), value));
+        let (rows, _) = refuse_oversized(rows.into_iter().collect(), None)?;
+        Ok(rows.into_iter().next().map(|(_, value)| value))
+    }
+
+    async fn scan(&self, prefix: &[u8]) -> StoreResult<Vec<Row>> {
+        self.reached(None).await?;
+        let rows = self.redb.scan(prefix).await?;
+        refuse_oversized(rows, None).map(|(rows, _)| rows)
+    }
+
+    async fn scan_page(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> StoreResult<ScanPage> {
+        self.reached(None).await?;
+        let (rows, next) = self.redb.scan_page(prefix, after, limit).await?;
+        refuse_oversized(rows, next)
+    }
+
+    async fn commit(&self, batch: WriteBatch) -> StoreResult<CommitOutcome> {
+        self.reached(Some(&batch)).await?;
+        let moves = puts(&batch, &inode_key(10));
+        let answer = self.redb.commit(batch).await?;
+        if moves && answer == CommitOutcome::Committed {
+            match self.after {
+                After::Healthy => {}
+                After::Stops => self.seen.lock().unwrap().down = true,
+                After::CannotTell => {
+                    return Err(Box::new(CommitUnknownResult {
+                        backend: "test",
+                        code: None,
+                        detail: "the commit landed and its answer was lost".to_owned(),
+                        may_still_commit: false,
+                    }))
+                }
+            }
+        }
+        Ok(answer)
+    }
+}
+
+/// Whether `batch` writes a value at `key`.
+fn puts(batch: &WriteBatch, key: &[u8]) -> bool {
+    batch.puts.iter().any(|(put, _)| put == key)
+}
+
+// ─────────────────────────────── the fleet ───────────────────────────────
+
+type Disks = Arc<Mutex<BTreeMap<DServerId, HashMap<FragmentId, Bytes>>>>;
+
+/// One D server, in process.
+struct Server {
+    id: DServerId,
+    disks: Disks,
+}
+
+impl Server {
+    fn held<T>(&self, read: impl FnOnce(&mut HashMap<FragmentId, Bytes>) -> T) -> T {
+        read(self.disks.lock().unwrap().entry(self.id).or_default())
+    }
+}
+
+#[async_trait]
+impl ChunkStore for Server {
+    async fn put_fragment(&self, id: FragmentId, bytes: Bytes, _: Option<u64>) -> StoreResult<()> {
+        self.held(|held| held.insert(id, bytes));
+        Ok(())
+    }
+
+    async fn get_fragment(&self, id: FragmentId) -> StoreResult<Option<Bytes>> {
+        Ok(self.held(|held| held.get(&id).cloned()))
+    }
+
+    async fn list_fragments(&self) -> StoreResult<Vec<FragmentId>> {
+        let mut held: Vec<_> = self.held(|held| held.keys().copied().collect());
+        held.sort_by_key(|frag| (frag.chunk, frag.index));
+        Ok(held)
+    }
+
+    async fn delete_fragment(&self, id: FragmentId) -> StoreResult<()> {
+        self.held(|held| held.remove(&id));
+        Ok(())
+    }
+
+    async fn health(&self) -> StoreResult<Health> {
+        Ok(Health::Healthy)
+    }
+}
+
+// ─────────────────────────────── the passes ───────────────────────────────
+
+/// Which committed move takes the fragment off a server.
+#[derive(Clone, Copy, Debug)]
+enum Mover {
+    /// A repair of the chunk, the server being down.
+    Repair,
+    /// A drain of the server.
+    Rebalance,
+}
+
+const MOVERS: [Mover; 2] = [Mover::Repair, Mover::Rebalance];
+
+#[derive(Clone, Copy, Debug)]
+enum Call {
+    /// A mover's step, off a server.
+    Move(Mover, DServerId),
+    Gc(ExpiredPendingPolicy),
+}
+
+/// What a pass answered; an error is only that it was one.
+type Answer = Option<Reconciled>;
+
+/// A pass under way, polled one stretch at a time.
+struct Pass {
+    store: Arc<Store>,
+    running: Pin<Box<dyn Future<Output = Answer>>>,
+    answered: Option<Answer>,
+}
+
+impl Pass {
+    /// Run on to the next pause, or to the end; whether the pass is still under way.
+    async fn step(&mut self) -> bool {
+        if self.answered.is_none() {
+            self.answered = poll_fn(|cx| match self.running.as_mut().poll(cx) {
+                Poll::Ready(answer) => Poll::Ready(Some(answer)),
+                Poll::Pending => {
+                    let paused = std::mem::take(&mut self.store.seen.lock().unwrap().paused);
+                    if paused {
+                        Poll::Ready(None)
+                    } else {
+                        Poll::Pending
+                    }
+                }
+            })
+            .await;
+        }
+        self.answered.is_none()
+    }
+
+    /// Run on until the pass is paused before a commit that writes a value at `key`; whether there
+    /// is one before it ends.
+    async fn up_to(&mut self, key: &[u8]) -> bool {
+        while self.step().await {
+            let seen = self.store.seen.lock().unwrap();
+            if seen.next.as_ref().is_some_and(|next| puts(next, key)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn finish(&mut self) -> Answer {
+        while self.step().await {}
+        self.answered.expect("it ended")
+    }
+}
+
+/// One store, one fleet and one clock, which every pass of a case shares.
+struct World {
+    redb: Arc<RedbMetadataStore>,
+    disks: Disks,
+    clock: ManualClock,
+}
+
+fn legacy(millis: u64) -> Bytes {
+    encode_orphan_mark(&OrphanMark::legacy(millis))
+}
+
+/// The key of the mark at the position the first move vacates.
+fn vacated() -> Vec<u8> {
+    orphan_key(1, FRAG)
+}
+
+/// One byte past the ceiling, and no mark either.
+fn refused() -> Bytes {
+    Bytes::from(vec![b'x'; CEILING + 1])
+}
+
+/// What another writer does to the refused mark: put one there whose grace ran out long ago, or
+/// clear it.
+fn changes() -> [(&'static str, WriteBatch); 2] {
+    [
+        ("replaced", WriteBatch::new().put(vacated(), legacy(1_000))),
+        ("cleared", WriteBatch::new().delete(vacated())),
+    ]
+}
+
+/// The expired-lease policies a case runs under: the deployed one, and the one that reclaims, over
+/// a chunk that still holds an expired lease.
+const POLICIES: [ExpiredPendingPolicy; 2] =
+    [ExpiredPendingPolicy::Defer, ExpiredPendingPolicy::Reclaim];
+
+impl World {
+    /// The committed chunk at [`HOME`], `mark` at the position a move will vacate, and under
+    /// [`ExpiredPendingPolicy::Reclaim`] an expired lease on the chunk. The orphan-identity gate is
+    /// open.
+    async fn over(mark: Bytes, policy: ExpiredPendingPolicy) -> Self {
+        let chunk = ChunkRef {
+            id: FRAG.chunk,
+            scheme: EcScheme::ReedSolomon { k: 2, m: 1 },
+            len: 64,
+            placement: HOME.to_vec(),
+        };
+        let data: Vec<u8> = (0..64).collect();
+        let shards = erasure::encode(2, 1, &data).unwrap();
+        let mut disks: BTreeMap<_, HashMap<_, _>> = SERVERS.map(|id| (id, HashMap::new())).into();
+        for (index, dserver) in chunk.fragments() {
+            let frag = FragmentId { index, ..FRAG };
+            let shard = &shards[usize::from(index)];
+            let bytes = encode_ec_fragment(frag.chunk, index, 2, 1, shard);
+            disks.get_mut(&dserver).unwrap().insert(frag, bytes);
+        }
+        let record = InodeRecord {
+            size: chunk.len,
+            chunk_map: ChunkMap::Flat(vec![chunk]),
+            state: InodeState::Committed,
+            version: 1,
+            modified: None,
+            etag: None,
+            content_type: None,
+        };
+        let marker = Marker::new(None, 0).expect("generation none is a marker's");
+        let mut rows = WriteBatch::new()
+            .put(inode_key(10), md::encode(&record))
+            .put(MARKER_KEY.to_vec(), Bytes::from(marker.encode()))
+            .put(vacated(), mark);
+        if policy == ExpiredPendingPolicy::Reclaim {
+            let entry = md::PendingEntry {
+                lease_expiry_millis: 1_000,
+                owner: None,
+                staged: None,
+            };
+            rows = rows.put(pending_key(FRAG.chunk), md::encode(&entry));
+        }
+        let world = Self {
+            redb: Arc::new(RedbMetadataStore::in_memory().unwrap()),
+            disks: Arc::new(Mutex::new(disks)),
+            clock: ManualClock::new(T0),
+        };
+        world.land(rows).await;
+        world
+    }
+
+    /// Another writer's `batch`, or a case's own.
+    async fn land(&self, batch: WriteBatch) {
+        let landed = self.redb.commit(batch).await.unwrap();
+        assert_eq!(landed, CommitOutcome::Committed);
+    }
+
+    /// Ask for the move `mover` makes off server `off`: a queued repair, or a drain, which takes
+    /// the place of any other.
+    async fn ask(&self, mover: Mover, off: DServerId) {
+        let batch = match mover {
+            Mover::Repair => {
+                WriteBatch::new().put(repair_key(FRAG.chunk), Bytes::from_static(b"1"))
+            }
+            Mover::Rebalance => {
+                WriteBatch::new().put(desired_dserver_key(off), Bytes::from_static(b"draining"))
+            }
+        };
+        let others = SERVERS.into_iter().filter(|&id| id != off);
+        let batch = others.fold(batch, |batch, id| batch.delete(desired_dserver_key(id)));
+        self.land(batch).await;
+    }
+
+    /// `call`, not yet begun.
+    fn pass(&self, call: Call, pauses: Pauses, after: After) -> Pass {
+        let store = Arc::new(Store {
+            redb: self.redb.clone(),
+            pauses,
+            after,
+            seen: Mutex::default(),
+        });
+        let (meta, disks, clock) = (store.clone(), self.disks.clone(), self.clock.clone());
+        let running = Box::pin(async move {
+            let coord = MemCoordination::new();
+            let custodian = Custodian::elect(&coord, "zone-vacated-marks")
+                .await
+                .unwrap();
+            let mut zone = FencedZone::new();
+            zone.install(custodian.leadership());
+
+            let down = match call {
+                Call::Move(Mover::Repair, off) => Some(off),
+                _ => None,
+            };
+            let servers: Vec<Server> = SERVERS
+                .into_iter()
+                .filter(|&id| Some(id) != down)
+                .map(|id| Server {
+                    id,
+                    disks: disks.clone(),
+                })
+                .collect();
+            let fleet: Vec<(DServerId, &dyn ChunkStore)> = servers
+                .iter()
+                .map(|server| (server.id, server as &dyn ChunkStore))
+                .collect();
+            let mut topology = Topology::default();
+            for server in &servers {
+                topology.register(server.id, format!("domain-{}", server.id));
+            }
+            let now = clock.now_millis();
+            let answer = match call {
+                Call::Move(Mover::Repair, _) => {
+                    let ctx = ReconstructionContext {
+                        meta: &*meta,
+                        fleet: &fleet,
+                        topology: &topology,
+                        unreachable: &[],
+                        clock: &clock,
+                        staged_write_window_millis: W_WRITE_MILLIS,
+                        operator_fleet_size: SERVERS.len(),
+                        tombstone: Tombstone::Retain,
+                    };
+                    reconcile_step(&zone, &custodian, None, None, Some(&ctx), None, None, now).await
+                }
+                Call::Move(Mover::Rebalance, _) => {
+                    let ctx = RebalanceContext {
+                        meta: &*meta,
+                        fleet: &fleet,
+                        topology: &topology,
+                        clock: &clock,
+                        write_window_millis: W_WRITE_MILLIS,
+                    };
+                    reconcile_step(&zone, &custodian, None, None, None, Some(&ctx), None, now).await
+                }
+                Call::Gc(expired_pending) => {
+                    let ctx = GcContext {
+                        meta: &*meta,
+                        fleet: &fleet,
+                        grace_window_millis: GRACE,
+                        expired_pending,
+                    };
+                    reconcile_step(&zone, &custodian, Some(&ctx), None, None, None, None, now).await
+                }
+            };
+            answer.ok()
+        });
+        Pass {
+            store,
+            running,
+            answered: None,
+        }
+    }
+
+    /// `call`, over a healthy store and alone.
+    async fn run(&self, call: Call) -> Answer {
+        self.pass(call, Pauses::Never, After::Healthy)
+            .finish()
+            .await
+    }
+
+    /// The first move, off server 1, with `change` landing just before its commit, and then what
+    /// `after` says; the pass, paused before its next commit if it goes on to one.
+    async fn first_move(&self, mover: Mover, change: WriteBatch, after: After) -> Pass {
+        self.ask(mover, 1).await;
+        let mut pass = self.pass(Call::Move(mover, 1), Pauses::BeforeCommits, after);
+        assert!(pass.up_to(&inode_key(10)).await, "the move is made");
+        self.land(change).await;
+        pass.step().await;
+        assert_eq!(self.placement().await, MOVED, "the move has landed");
+        pass
+    }
+
+    /// Two GC passes at `millis` after the first move.
+    async fn collect_at(&self, millis: u64, policy: ExpiredPendingPolicy) {
+        let now = self.clock.now_millis();
+        self.clock.advance(T0 + millis - now);
+        for _ in 0..2 {
+            let answer = self.run(Call::Gc(policy)).await;
+            assert!(answer.is_some(), "a GC pass over a healthy store answers");
+        }
+    }
+
+    /// The fragment the first move left behind is there, or is not.
+    fn left_behind(&self) -> bool {
+        self.disks.lock().unwrap()[&1].contains_key(&FRAG)
+    }
+
+    async fn value(&self, key: &[u8]) -> Option<Bytes> {
+        self.redb.get(key).await.unwrap()
+    }
+
+    /// Where the object's one chunk is placed.
+    async fn placement(&self) -> Vec<DServerId> {
+        let record = self.value(&inode_key(10)).await.expect("the object");
+        let record: InodeRecord = md::decode(&record).unwrap();
+        record.chunk_map.as_flat().unwrap()[0].placement.clone()
+    }
+
+    /// Every row the store holds.
+    async fn rows(&self) -> BTreeMap<String, String> {
+        let (rows, more) = self.redb.scan_page(b"", None, 1_000).await.unwrap();
+        assert!(more.is_none(), "a case's rows fit one page");
+        let text = |bytes: &[u8]| bytes.escape_ascii().to_string();
+        rows.iter().map(|(k, v)| (text(k), text(v))).collect()
+    }
+
+    /// The fragment keeps its grace from the first move to the last millisecond, and it and its
+    /// mark are gone after. What is left is every row the same move leaves, and no other.
+    async fn keeps_its_grace(&self, mover: Mover, policy: ExpiredPendingPolicy, at: &str) {
+        self.collect_at(GRACE - 1, policy).await;
+        assert!(self.left_behind(), "{at}: reclaimed inside its grace");
+        self.collect_at(GRACE + 1, policy).await;
+        assert!(!self.left_behind(), "{at}: never reclaimed");
+        assert_eq!(self.value(&vacated()).await, None, "{at}: its mark stays");
+        self.is_as_over_a_readable_mark(&[(mover, 1)], policy, at)
+            .await;
+    }
+
+    /// The store holds the rows `moves` and a collection leave over a mark that could be read.
+    async fn is_as_over_a_readable_mark(
+        &self,
+        moves: &[(Mover, DServerId)],
+        policy: ExpiredPendingPolicy,
+        at: &str,
+    ) {
+        let readable = Self::over(legacy(1_000), policy).await;
+        for &(mover, off) in moves {
+            readable.ask(mover, off).await;
+            let answer = readable.run(Call::Move(mover, off)).await;
+            assert_eq!(answer, Some(Reconciled::Changed), "the move is made");
+        }
+        let now = self.clock.now_millis();
+        readable.collect_at(now - T0, policy).await;
+        assert_eq!(self.placement().await, readable.placement().await, "{at}");
+        assert_eq!(self.rows().await, readable.rows().await, "{at}: the rows");
+    }
+}
+
+// ─────────────────────────────── (a) and (b) ───────────────────────────────
+
+/// (a), (e): the refused mark is replaced or cleared just before the move lands, and the pass then
+/// stops, or cannot tell that the move landed. Whatever pass comes next, the fragment left behind
+/// keeps its whole grace and is reclaimed after it.
+#[tokio::test]
+async fn a_pass_stops_between_the_move_and_its_mark() {
+    for mover in MOVERS {
+        for policy in POLICIES {
+            for (how, change) in changes() {
+                for after in [After::Stops, After::CannotTell] {
+                    for again in [false, true] {
+                        let at = format!("{mover:?} {policy:?} {after:?} {how} {again}");
+                        let world = World::over(refused(), policy).await;
+                        let mut pass = world.first_move(mover, change.clone(), after).await;
+                        pass.finish().await;
+                        if again {
+                            world.run(Call::Move(mover, 1)).await;
+                        }
+                        world.collect_at(0, policy).await;
+                        world.keeps_its_grace(mover, policy, &at).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// (b), (e): the mark is still refused when the pass ends, and GC passes run over it so. Cleared or
+/// replaced inside the grace, it changes nothing: the fragment keeps the rest of it. After the
+/// grace, the fragment is there until the mark changes, and then goes.
+#[tokio::test]
+async fn b_the_mark_changes_after_the_pass() {
+    for mover in MOVERS {
+        for policy in POLICIES {
+            for (how, change) in changes() {
+                let at = format!("{mover:?} {policy:?} {how}");
+                for changed_at in [0, 1, GRACE / 2, 10 * GRACE] {
+                    let world = World::over(refused(), policy).await;
+                    world.ask(mover, 1).await;
+                    let moved = world.run(Call::Move(mover, 1)).await;
+                    assert_eq!(moved, Some(Reconciled::Changed), "{at}: the move is made");
+                    assert_eq!(world.placement().await, MOVED, "{at}");
+
+                    world.collect_at(changed_at, policy).await;
+                    assert!(world.left_behind(), "{at}: kept while its mark is refused");
+                    world.land(change.clone()).await;
+                    if changed_at < GRACE {
+                        world.collect_at(changed_at, policy).await;
+                        world.keeps_its_grace(mover, policy, &at).await;
+                        continue;
+                    }
+                    world.collect_at(changed_at + 1, policy).await;
+                    assert!(!world.left_behind(), "{at}: never reclaimed");
+                    assert_eq!(world.value(&vacated()).await, None, "{at}");
+                    world
+                        .is_as_over_a_readable_mark(&[(mover, 1)], policy, &at)
+                        .await;
+                }
+            }
+        }
+    }
+}
+
+// ─────────────────────────────── (c) ───────────────────────────────
+
+/// Every event a pass emitted, its fields by name.
+#[derive(Clone, Default)]
+struct Audit(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
+
+struct Fields(BTreeMap<String, String>);
+
+impl Visit for Fields {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.0.insert(field.name().to_owned(), value.to_owned());
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+        self.0.insert(field.name().to_owned(), format!("{value:?}"));
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Audit {
+    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+        let mut fields = Fields(BTreeMap::new());
+        event.record(&mut fields);
+        self.0.lock().unwrap().push(fields.0);
+    }
+}
+
+/// (c): the mark stays refused. The move still lands, and says which mark it could not read; the
+/// mark is left byte for byte, and the fragment is kept, however long that lasts. GC certifies the
+/// store as it would over any mark nobody can read.
+#[tokio::test]
+async fn c_the_mark_stays_refused() {
+    // An enabled default for the whole process, so no callsite is first met with none and disabled
+    // for every later test.
+    static ENABLED: Once = Once::new();
+    ENABLED.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+    });
+    for mover in MOVERS {
+        for policy in POLICIES {
+            let world = World::over(refused(), policy).await;
+            let audit = Audit::default();
+            let seam = tracing_subscriber::registry().with(audit.clone());
+            world.ask(mover, 1).await;
+            let moved = world.run(Call::Move(mover, 1)).with_subscriber(seam).await;
+
+            assert_eq!(moved, Some(Reconciled::Changed), "{mover:?}");
+            assert_eq!(world.placement().await, MOVED, "{mover:?}");
+            let named = String::from_utf8(vacated()).unwrap();
+            let events = audit.0.lock().unwrap().clone();
+            let names = |event: &&BTreeMap<_, _>| {
+                event.get("action").map(String::as_str) == Some("unreadable-vacated-mark")
+                    && event.get("mark") == Some(&named)
+            };
+            assert_eq!(events.iter().filter(names).count(), 1, "{mover:?}");
+
+            for millis in [0, GRACE - 1, GRACE + 1, 100 * GRACE] {
+                world.clock.advance(T0 + millis - world.clock.now_millis());
+                for _ in 0..2 {
+                    let answer = world.run(Call::Gc(policy)).await;
+                    assert_eq!(answer, Some(Reconciled::Satisfied), "{mover:?} {policy:?}");
+                }
+                assert!(world.left_behind(), "{mover:?} {policy:?} {millis}");
+                assert_eq!(world.value(&vacated()).await, Some(refused()), "{mover:?}");
+            }
+        }
+    }
+}
+
+// ─────────────────────────────── (d) ───────────────────────────────
+
+impl World {
+    /// The first move stopped before it marked the position, the mark cleared: what the second move
+    /// takes the fragment back over.
+    async fn stopped(first: Mover, policy: ExpiredPendingPolicy) -> Self {
+        let world = Self::over(refused(), policy).await;
+        let clear = WriteBatch::new().delete(vacated());
+        let mut pass = world.first_move(first, clear, After::Stops).await;
+        pass.finish().await;
+        world
+    }
+
+    /// The fragment is back on server 1, and stays there under no mark, past the grace and well
+    /// past it.
+    async fn stays_back(
+        &self,
+        moves: [(Mover, DServerId); 2],
+        policy: ExpiredPendingPolicy,
+        at: &str,
+    ) {
+        for millis in [0, GRACE - 1, GRACE + 1, 10 * GRACE] {
+            self.collect_at(millis, policy).await;
+            assert_eq!(self.placement().await, HOME, "{at}");
+            assert!(self.left_behind(), "{at}: a named fragment was deleted");
+            let mark = self.value(&vacated()).await;
+            assert_eq!(mark, None, "{at}: a named position is marked");
+        }
+        self.is_as_over_a_readable_mark(&moves, policy, at).await;
+    }
+}
+
+/// (d), (e): the second move and a GC pass, in every order of the pass's store calls and the move's
+/// commits. The move plans either as the pass begins or once its first commit is due; if the pass
+/// settles the position in between, the move loses its first commit and is made by its next pass.
+#[tokio::test]
+async fn d_a_second_move_overlaps_a_gc_pass() {
+    let policy = ExpiredPendingPolicy::Defer;
+    for (first, second) in MOVERS.into_iter().flat_map(|a| MOVERS.map(|b| (a, b))) {
+        for planned_early in [true, false] {
+            let (mut premarked, mut lost) = (0, 0);
+            // The move's first commit lands before the pass's `n`th call, and its second before the
+            // `m`th: past the last call, after the pass.
+            'n: for n in 0.. {
+                for m in n.. {
+                    let at = format!("{first:?} {second:?} {planned_early} {n} {m}");
+                    let world = World::stopped(first, policy).await;
+                    world.ask(second, 4).await;
+                    let call = Call::Move(second, 4);
+                    let mut moving = world.pass(call, Pauses::BeforeCommits, After::Healthy);
+                    let mut gc = world.pass(Call::Gc(policy), Pauses::BeforeCalls, After::Healthy);
+                    if planned_early {
+                        assert!(moving.up_to(&vacated()).await, "{at}: it marks its way");
+                    }
+                    let mut under_way = true;
+                    for _ in 0..n {
+                        under_way = gc.step().await;
+                    }
+                    if !planned_early {
+                        assert!(moving.up_to(&vacated()).await, "{at}: it marks its way");
+                    }
+                    let before = under_way;
+                    if moving.up_to(&inode_key(10)).await {
+                        premarked += 1;
+                    } else {
+                        lost += 1;
+                    }
+                    for _ in n..m {
+                        under_way = gc.step().await;
+                    }
+                    moving.finish().await;
+                    gc.finish().await;
+                    if world.placement().await != HOME {
+                        world.run(call).await;
+                    }
+                    world
+                        .stays_back([(first, 1), (second, 4)], policy, &at)
+                        .await;
+                    match (before, under_way) {
+                        (false, _) => break 'n,
+                        (true, false) => break,
+                        (true, true) => {}
+                    }
+                }
+            }
+            assert!(premarked > 0, "{first:?} {second:?}: the move goes on");
+            // Only a store that settles the position in the pass can make a move planned before it
+            // lose; nothing can make one planned after it lose.
+            assert!(planned_early || lost == 0, "{first:?} {second:?}: {lost}");
+        }
+    }
+}
+
+/// (d), (e): the second move and whole GC passes one after the other, under both policies.
+#[tokio::test]
+async fn d_a_second_move_and_a_gc_pass_in_turn() {
+    for (first, second) in MOVERS.into_iter().flat_map(|a| MOVERS.map(|b| (a, b))) {
+        for policy in POLICIES {
+            for collected in [false, true] {
+                let at = format!("{first:?} {second:?} {policy:?} {collected}");
+                let world = World::stopped(first, policy).await;
+                if collected {
+                    world.collect_at(0, policy).await;
+                }
+                world.ask(second, 4).await;
+                let moved = world.run(Call::Move(second, 4)).await;
+                assert_eq!(moved, Some(Reconciled::Changed), "{at}: the move is made");
+                world
+                    .stays_back([(first, 1), (second, 4)], policy, &at)
+                    .await;
+            }
+        }
+    }
+}
+
+/// The second move stops after it has marked the position and before it lands. The fragment is under
+/// that mark now, no younger than the first move: it keeps its grace, and is reclaimed after it.
+#[tokio::test]
+async fn d_a_second_move_stops_before_it_lands() {
+    const LATER: u64 = 10;
+    for (first, second) in MOVERS.into_iter().flat_map(|a| MOVERS.map(|b| (a, b))) {
+        for policy in POLICIES {
+            let at = format!("{first:?} {second:?} {policy:?}");
+            let world = World::stopped(first, policy).await;
+            world.clock.advance(LATER);
+            world.ask(second, 4).await;
+            let call = Call::Move(second, 4);
+            let mut moving = world.pass(call, Pauses::BeforeCommits, After::Healthy);
+            assert!(moving.up_to(&inode_key(10)).await, "{at}: it marks its way");
+            drop(moving);
+
+            world.collect_at(GRACE + LATER - 1, policy).await;
+            assert!(world.left_behind(), "{at}: reclaimed inside its grace");
+            world.collect_at(GRACE + LATER, policy).await;
+            assert!(!world.left_behind(), "{at}: never reclaimed");
+            assert_eq!(world.value(&vacated()).await, None, "{at}: its mark stays");
+        }
+    }
+}
+
+// ─────────────────────────────── (f) ───────────────────────────────
+
+/// (f): the chunk still holds an expired lease, and GC reclaims what one left. The mark is cleared
+/// or replaced just before the move lands, a GC pass then starts, and the move's second commit, the
+/// one that marks the position, lands just before each of the pass's store calls in turn, and after
+/// the last.
+#[tokio::test]
+async fn f_a_gc_pass_overlaps_the_moves_second_commit() {
+    for policy in POLICIES {
+        for mover in MOVERS {
+            for (how, change) in changes() {
+                let mut calls = 0;
+                loop {
+                    let at = format!("{policy:?} {mover:?} {how} before call {calls}");
+                    let world = World::over(refused(), policy).await;
+                    let mut moving = world
+                        .first_move(mover, change.clone(), After::Healthy)
+                        .await;
+                    let next = moving.store.seen.lock().unwrap().next.clone();
+                    let marks = next.is_some_and(|next| puts(&next, &vacated()));
+                    assert!(
+                        marks,
+                        "{at}: the move marks the position in a second commit"
+                    );
+
+                    let mut gc = world.pass(Call::Gc(policy), Pauses::BeforeCalls, After::Healthy);
+                    let mut under_way = true;
+                    for _ in 0..=calls {
+                        under_way = gc.step().await;
+                    }
+                    moving.finish().await;
+                    gc.finish().await;
+
+                    assert!(world.left_behind(), "{at}: reclaimed by that very pass");
+                    world.collect_at(0, policy).await;
+                    world.keeps_its_grace(mover, policy, &at).await;
+                    if !under_way {
+                        break;
+                    }
+                    calls += 1;
+                }
+                assert!(calls > 5, "a GC pass makes more store calls than {calls}");
+            }
+        }
+    }
+}
+
+/// (f), again with the other writer at work during the pass: the mark it finds when the pass begins,
+/// refused or already changed once, changes just before the pass's `n`th store call, and the move's
+/// second commit, where it still has one to make, comes just before the `m`th. So the pass may meet
+/// one mark where it settles the position, another in its reading of the ledger, and a third where
+/// it would delete.
+#[tokio::test]
+async fn f_the_mark_changes_during_a_gc_pass() {
+    let [(_, replace), (_, clear)] = changes();
+    // Each writer replaces the mark it saw, and no other.
+    let over_refused = |change: &WriteBatch| change.clone().require(vacated(), refused());
+    let cases = [
+        (
+            "refused, then replaced",
+            WriteBatch::new(),
+            over_refused(&replace),
+        ),
+        (
+            "refused, then cleared",
+            WriteBatch::new(),
+            over_refused(&clear),
+        ),
+        (
+            "replaced, then cleared",
+            replace.clone(),
+            clear.clone().require(vacated(), legacy(1_000)),
+        ),
+        (
+            "cleared, then replaced",
+            clear.clone(),
+            replace.clone().require_absent(vacated()),
+        ),
+    ];
+    for policy in POLICIES {
+        for mover in MOVERS {
+            for (how, first, then) in &cases {
+                'n: for n in 1.. {
+                    for m in n.. {
+                        let at = format!("{policy:?} {mover:?} {how} before calls {n} and {m}");
+                        let world = World::over(refused(), policy).await;
+                        let mut moving =
+                            world.first_move(mover, first.clone(), After::Healthy).await;
+                        let ended = moving.answered.is_some();
+                        assert_eq!(ended, how.starts_with("refused"), "{at}: the move's end");
+
+                        let mut gc =
+                            world.pass(Call::Gc(policy), Pauses::BeforeCalls, After::Healthy);
+                        let mut under_way = true;
+                        for _ in 0..n {
+                            under_way = gc.step().await;
+                        }
+                        let before = under_way;
+                        world.redb.commit(then.clone()).await.unwrap();
+                        for _ in n..m {
+                            under_way = gc.step().await;
+                        }
+                        moving.finish().await;
+                        gc.finish().await;
+
+                        assert!(world.left_behind(), "{at}: reclaimed by that very pass");
+                        world.collect_at(0, policy).await;
+                        world.keeps_its_grace(mover, policy, &at).await;
+                        match (before, under_way && !ended) {
+                            (false, _) => break 'n,
+                            (true, false) => break,
+                            (true, true) => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
