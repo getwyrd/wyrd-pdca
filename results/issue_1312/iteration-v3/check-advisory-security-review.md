@@ -1,0 +1,10 @@
+Assets: metadata/namespace, commit-point integrity, multipart lease/ownership records and bucket deletion fences; boundaries: L1 gateway ↔ metadata/coordination (L4/L5), including fenced write/delete paths (§14.1–§14.2).
+
+No security findings. No adverse security effect or weakening of the modeled defences was identified.
+
+- Refused scan keys outside the requested prefix now preserve the store error (`crates/core/src/metadata/stored_value.rs:172`). A refused admission ledger still prevents creation, rather than bootstrapping an empty ledger (`crates/core/src/multipart/create.rs:420`). This preserves fail-closed admission (§14.5 Write-path DoS / resource exhaustion; ADR-0022).
+- Bucket re-reads classify outcomes without constructing preconditions from refused values (`crates/core/src/metadata.rs:284`); writes retain the original record/creation preconditions and absent-fence requirement (`crates/core/src/metadata.rs:201`). Unreadable sessions cannot establish an empty bucket (`crates/server/src/container_delete.rs:229`). These preserve §14.5 A write racing a bucket's deletion (ADR-0046 decisions 2 and 5).
+- Regression assertions retain uncertainty while a publication may still commit, keep its fence, and verify that nothing was published (`crates/core/tests/refused_value_outcomes.rs:701`). Existing bucket-race tests still assert that fenced writers publish or remove nothing (`crates/server/tests/s3_bucket_delete.rs:2015`). These support §14.6–§14.7 Torn write / atomicity and A write racing a bucket's deletion. No additional abuse-case test gap was identified within this diff; the recorded #1226 deferral remains unchanged.
+
+Frozen gate evidence reports all 21 new core tests passing, nine failing with production changes reverted, and all 30 bucket-delete integration tests passing. No dependency, authentication/TLS, secret-handling or GC grace-window changes were introduced. The runtime documentation reflects the changed error outcomes; no threat-model update is needed. This was a reading review; no builds or tests were run.
+<!-- pdca:leaf-complete -->

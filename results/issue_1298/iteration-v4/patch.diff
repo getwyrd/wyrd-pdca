@@ -1,0 +1,964 @@
+diff --git a/crates/core/src/metadata/pending.rs b/crates/core/src/metadata/pending.rs
+index 60110bb..5c10c0c 100644
+--- a/crates/core/src/metadata/pending.rs
++++ b/crates/core/src/metadata/pending.rs
+@@ -1,5 +1,18 @@
+ use super::*;
+ 
++/// The expiry of a **revoked** lease: what the custodian GC sets an expired `pending:` entry's
++/// expiry to before it may delete any of the chunk's bytes (`custodian::gc`,
++/// `revoke_expired_leases`). The entry may then be the only record that names the fragments GC has
++/// still to delete, so `write::sweep_expired_leases` leaves every entry holding this value to GC.
++///
++/// Zero, because a lease is live only while its expiry is past the reader's clock
++/// ([`renew_pending`] and the leased commits refuse at `expiry <= now`), and no clock reads less
++/// than zero, not even the CLI's fixed one, which reads zero. So no writer, however far its clock
++/// is behind GC's, reads a revoked entry as a lease it may pin or renew. The entry stays an
++/// ordinary lease to [`decode_pending_entry`], so a custodian of an earlier build reclaims under
++/// it as under any expired one.
++pub const REVOKED_EXPIRY_MILLIS: u64 = 0;
++
+ /// A pending-chunk ledger entry: a lease on a provisionally-written chunk id.
+ ///
+ /// The same value shape serves two key spaces (proposal 0016, `:442-457`): an **ordinary**
+@@ -41,9 +54,10 @@ use super::*;
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(try_from = "PendingEntryWire")]
+ pub struct PendingEntry {
+-    /// When the lease expires (logical milliseconds); a custodian sweep may
+-    /// reclaim the chunk after this. Zero is live on no clock: the custodian GC writes it to
+-    /// revoke an expired lease before it reclaims the chunk's bytes.
++    /// When the lease expires (logical milliseconds): from this instant on a custodian sweep may
++    /// act on it. [`REVOKED_EXPIRY_MILLIS`] is live on no clock: the custodian GC writes it to
++    /// revoke an expired lease before it reclaims the chunk's bytes, and
++    /// `write::sweep_expired_leases` never deletes an entry that holds it.
+     pub lease_expiry_millis: u64,
+     /// The owning upload session — `Some(..)` only on an owned `sidx:` entry (`0016:442-457`).
+     /// A validated token, so a malformed owner is a decode error rather than an id no
+diff --git a/crates/core/src/write.rs b/crates/core/src/write.rs
+index 9383018..a0d5305 100644
+--- a/crates/core/src/write.rs
++++ b/crates/core/src/write.rs
+@@ -20,8 +20,9 @@
+ //! expiry.
+ //!
+ //! A crash before step 3 leaves leased garbage; a crash between 3 and 4 leaves
+-//! ledger entries. Both are reclaimed by [`sweep_expired_leases`], the
+-//! test-invoked stand-in for the custodian GC. The steps are exposed
++//! ledger entries. [`sweep_expired_leases`], the test-invoked stand-in for the
++//! custodian GC, deletes the entries of both once their leases have expired, except
++//! one GC has revoked; the fragments are not its to delete. The steps are exposed
+ //! individually so a test can stop after any phase to model a crash.
+ //!
+ //! Time enters as `now_millis` and chunk ids via a caller-supplied generator, so
+@@ -37,8 +38,10 @@ use wyrd_traits::{
+ 
+ use crate::erasure;
+ use crate::metadata::{
+-    self, BucketPin, ChunkRef, EcScheme, InodeId, InodeRecord, InodeState, ObjectMeta, PendingEntry,
++    self, BucketPin, ChunkRef, EcScheme, InodeId, InodeRecord, InodeState, ObjectMeta,
++    PendingEntry, REVOKED_EXPIRY_MILLIS,
+ };
++use crate::multipart::{RecordError, MAX_BATCH_OPS};
+ use crate::placement::{select_distinct_domains, SelectorError, Topology};
+ 
+ /// One planned chunk: its id, durability scheme, logical length, the encoded
+@@ -899,47 +902,100 @@ where
+     })
+ }
+ 
++/// The most entries one commit of [`sweep_expired_leases`] deletes: half of [`MAX_BATCH_OPS`], as
++/// each is two of its operations, the precondition on the value read and the delete.
++const SWEEP_BATCH: usize = (MAX_BATCH_OPS / 2) as usize;
++const _: () = assert!(SWEEP_BATCH >= 1);
++
++/// A lease the sweep read as expired and unrevoked: its chunk, its key, and its entry exactly as
++/// read.
++struct ExpiredLease {
++    chunk: ChunkId,
++    key: Vec<u8>,
++    read: Bytes,
++}
++
++impl ExpiredLease {
++    /// Add this entry's delete to `batch`, on the condition that it still holds the raw bytes the
++    /// sweep read, never a re-encoding of them.
++    fn delete(&self, batch: WriteBatch) -> WriteBatch {
++        // deferred: #1302 — the chunk's fragments stay on disk, named by no record from here on.
++        batch
++            .require(self.key.clone(), self.read.clone())
++            .delete(self.key.clone())
++    }
++}
++
+ /// Reclaim expired pending-ledger entries — the custodian sweep stand-in
+-/// (architecture §6.2). Deletes every `pending:` entry whose lease has expired
+-/// as of `now_millis` in one atomic commit, and returns the reclaimed chunk ids.
+-/// Orphaned *fragments* are collectable garbage; reclaiming them needs a
+-/// chunk-store delete (a later milestone).
++/// (architecture §6.2). Deletes the `pending:` entry of every lease that has expired
++/// as of `now_millis`, and returns the reclaimed chunk ids, in no particular order.
++/// It deletes ledger entries only: the chunk's *fragments* stay on disk, and
++/// reclaiming them needs a chunk-store delete (a later milestone).
++///
++/// An entry the custodian GC has **revoked** ([`REVOKED_EXPIRY_MILLIS`]) is left in place, however
++/// long ago its lease expired. It may be the only record that names fragments GC has still to
++/// delete, and the sweep has no chunk store to tell whether any is left, so it leaves every revoked
++/// entry to GC. That is not a fault, and the sweep does not report it.
++///
++/// Every other expired entry is deleted only while it still holds the exact bytes the sweep read,
++/// in commits of at most [`MAX_BATCH_OPS`] operations. One that changed after it was read (GC
++/// revoked it, a writer renewed or released it) is not the sweep's to delete, whoever changed it.
++/// It costs only itself: when a commit loses, each of its entries is tried alone, so every other
++/// expired lease of the call is still deleted and reported. Nor is it a fault: it is left out of
++/// the result, and a later sweep or GC pass judges it afresh.
+ ///
+-/// A value it cannot read as an **ordinary** pending lease — an owned multipart staging entry
+-/// filed under `pending:`, a torn or malformed value, one the store refuses as too large to read
+-/// — is **skipped**: neither reclaimed nor deleted, while the sweep goes on for every other entry
+-/// and still commits their reclaim. The skip is then reported, never passed off as success: the
+-/// call returns [`WriteError::UnreadablePendingEntries`], naming each skipped key and carrying the
++/// The call is therefore not atomic. A store error ends it and is returned as it is, while what
++/// earlier commits deleted stays deleted; whether the failed commit landed is for that error to say
++/// ([`wyrd_traits::CommitUnknownResult`]).
++///
++/// An entry it cannot read as an **ordinary** pending lease — an owned multipart staging entry
++/// filed under `pending:`, a torn or malformed value, one the store refuses as too large to read,
++/// or any value under a key no writer spells (`pending:07`) — is **skipped**: neither reclaimed nor
++/// deleted, while the sweep goes on for every other entry and still commits their reclaim. The skip
++/// is then reported, never passed off as success: the call returns
++/// [`WriteError::UnreadablePendingEntries`], naming each skipped key and carrying the
+ /// chunk ids the sweep did reclaim. That is ADR-0045 decision 3 for a maintenance sweep —
+ /// classify, skip and surface the record, never act on it — through the one channel this module
+ /// has, its result (it has no `tracing` seam), so what reaches a human is whatever the caller does
+-/// with that error. Aborting on the first such value instead would leave one misfiled record
++/// with that error. Aborting on the first such entry instead would leave one misfiled record
+ /// stalling the reclaim of every expired lease beside it, in any scan order.
+ pub async fn sweep_expired_leases(
+     meta: &impl MetadataStore,
+     now_millis: u64,
+ ) -> Result<Vec<ChunkId>> {
+-    let pending = metadata::rows_under(meta, b"pending:").await?;
+-    let mut batch = WriteBatch::new();
+-    let mut reclaimed = Vec::new();
++    let mut expired = Vec::new();
+     let mut skipped = Vec::new();
+-    for (key, value) in pending {
+-        let entry = match value.record("pending:", metadata::decode_pending_entry) {
+-            Ok(entry) => entry,
+-            Err(fault) => {
+-                skipped.push((key, fault));
+-                continue;
+-            }
+-        };
+-        if entry.lease_expiry_millis <= now_millis {
+-            if let Some(id) = parse_pending_key(&key) {
+-                reclaimed.push(id);
++    for (key, value) in metadata::rows_under(meta, b"pending:").await? {
++        let lease = value.into_bytes("pending:").and_then(|read| {
++            let entry = metadata::decode_pending_entry(&read)?;
++            Ok((parse_pending_key(&key)?, entry.lease_expiry_millis, read))
++        });
++        match lease {
++            Err(fault) => skipped.push((key, fault)),
++            // GC's to delete, and no fault: see above.
++            Ok((_, REVOKED_EXPIRY_MILLIS, _)) => {}
++            Ok((chunk, expiry, read)) if expiry <= now_millis => {
++                expired.push(ExpiredLease { chunk, key, read });
+             }
+-            batch = batch.delete(key);
++            Ok(_) => {}
+         }
+     }
+-    if !reclaimed.is_empty() {
+-        meta.commit(batch).await?;
++
++    let mut reclaimed = Vec::new();
++    for batch in expired.chunks(SWEEP_BATCH) {
++        let whole = batch
++            .iter()
++            .fold(WriteBatch::new(), |whole, lease| lease.delete(whole));
++        if meta.commit(whole).await? == CommitOutcome::Committed {
++            reclaimed.extend(batch.iter().map(|lease| lease.chunk));
++            continue;
++        }
++        for lease in batch {
++            let alone = lease.delete(WriteBatch::new());
++            if meta.commit(alone).await? == CommitOutcome::Committed {
++                reclaimed.push(lease.chunk);
++            }
++        }
+     }
+     if !skipped.is_empty() {
+         return Err(WriteError::UnreadablePendingEntries { reclaimed, skipped }.into());
+@@ -947,13 +1003,17 @@ pub async fn sweep_expired_leases(
+     Ok(reclaimed)
+ }
+ 
+-/// Parse the chunk id out of a `pending:<id>` key.
+-fn parse_pending_key(key: &[u8]) -> Option<ChunkId> {
++/// The chunk a `pending:<id>` key names. Only the key a writer spells for a chunk names it
++/// ([`metadata::pending_key`]): `pending:07` parses to 7, but it is not chunk 7's key.
++fn parse_pending_key(key: &[u8]) -> std::result::Result<ChunkId, RecordError> {
+     std::str::from_utf8(key)
+-        .ok()?
+-        .strip_prefix("pending:")?
+-        .parse()
+         .ok()
++        .and_then(|key| key.strip_prefix("pending:")?.parse().ok())
++        .filter(|&chunk| metadata::pending_key(chunk) == key)
++        .ok_or_else(|| RecordError::MalformedKey {
++            namespace: "pending:",
++            key: String::from_utf8_lossy(key).into_owned(),
++        })
+ }
+ 
+ /// Errors specific to the write path; surfaced through the trait's boxed error.
+@@ -969,16 +1029,18 @@ pub enum WriteError {
+         /// The in-flight chunk ids whose leases the renewal could not extend.
+         chunks: Vec<ChunkId>,
+     },
+-    /// The lease sweep ([`sweep_expired_leases`]) met `pending:` values it could not read as an
++    /// The lease sweep ([`sweep_expired_leases`]) met `pending:` entries it could not read as an
+     /// ordinary lease and **skipped** each one: nothing was reclaimed on it and it was left in
+-    /// place for a human to repair or refile. Every readable expired lease was still reclaimed
+-    /// and committed — this reports what the sweep could not act on; it undoes nothing it did.
++    /// place for a human to repair or refile. The sweep still went on for every other entry —
++    /// this reports what it could not act on; it undoes nothing it did. An expired lease in
++    /// neither list below is no fault: GC has revoked it, or its entry changed after the sweep
++    /// read it, and the sweep leaves both in place.
+     UnreadablePendingEntries {
+         /// The chunk ids whose expired leases the sweep reclaimed and committed.
+         reclaimed: Vec<ChunkId>,
+-        /// Each skipped entry's key, as the store spells it, with the reason its value was
+-        /// refused.
+-        skipped: Vec<(Vec<u8>, crate::multipart::RecordError)>,
++        /// Each skipped entry's key, as the store spells it, with the reason its value or its
++        /// key was refused.
++        skipped: Vec<(Vec<u8>, RecordError)>,
+     },
+ }
+ 
+@@ -997,7 +1059,7 @@ impl std::fmt::Display for WriteError {
+             WriteError::UnreadablePendingEntries { reclaimed, skipped } => {
+                 write!(
+                     f,
+-                    "lease sweep skipped {} pending-ledger value(s) it could not read as an \
++                    "lease sweep skipped {} pending-ledger entry(ies) it could not read as an \
+                      ordinary lease, leaving each in place",
+                     skipped.len()
+                 )?;
+diff --git a/crates/custodian/src/gc.rs b/crates/custodian/src/gc.rs
+index 49e2188..2b49273 100644
+--- a/crates/custodian/src/gc.rs
++++ b/crates/custodian/src/gc.rs
+@@ -131,6 +131,7 @@ pub(crate) use wyrd_core::metadata::orphan_key;
+ use wyrd_core::metadata::{
+     self, decode_orphan_mark, encode_orphan_mark, parse_orphan_key, ChunkMapError, ChunkRef,
+     EcScheme, InodeRecord, InodeState, MalformedPlacement, OrphanMark, PendingEntry, ORPHAN_PREFIX,
++    REVOKED_EXPIRY_MILLIS,
+ };
+ use wyrd_core::multipart::{
+     decode_owned_entry, decode_part_record, parse_mpu_key, parse_part_key, parse_sidx_key,
+@@ -390,17 +391,6 @@ const STAGED_PAGE: usize = 512;
+ // build here.
+ const _: () = assert!(STAGED_PAGE as u64 * MAX_PART_CHUNKS as u64 <= U_REF);
+ 
+-/// The expiry of a **revoked** lease: the terminal shape GC moves a `pending:` entry to before it
+-/// may delete any of its chunk's bytes ([`revoke_expired_leases`]).
+-///
+-/// Zero, because a lease is live only while its expiry is past the reader's clock
+-/// (`metadata::renew_pending` and the leased commits refuse at `expiry <= now`), and no clock reads
+-/// less than zero — not even the CLI's fixed one, which reads zero. So no writer, however far its
+-/// clock is behind this pass's, reads a revoked entry as a lease it may pin or renew. The entry
+-/// stays an ordinary lease to every reader of the namespace, so a custodian of an earlier build
+-/// reclaims under it as under any expired one.
+-const REVOKED_EXPIRY_MILLIS: u64 = 0;
+-
+ pub(crate) fn parse_pending_chunk(key: &[u8]) -> Option<ChunkId> {
+     std::str::from_utf8(key)
+         .ok()?
+diff --git a/crates/custodian/tests/gc_revoked_lease_sweep.rs b/crates/custodian/tests/gc_revoked_lease_sweep.rs
+new file mode 100644
+index 0000000..92157f6
+--- /dev/null
++++ b/crates/custodian/tests/gc_revoked_lease_sweep.rs
+@@ -0,0 +1,413 @@
++//! Issue #1298: the lease sweep (`write::sweep_expired_leases`) against `pending:` entries that GC
++//! has revoked, or revokes under it.
++//!
++//! GC revokes an expired lease before it deletes any of its chunk's bytes: it sets the entry's
++//! expiry to zero, and the entry then stays until the chunk's last fragment is gone (#557). In
++//! between it can be the only record that names those fragments, so a sweep that deletes it strands
++//! them on disk for good. The rule:
++//!
++//! **A sweep deletes a `pending:` entry only while the entry still holds the exact expired,
++//! unrevoked value the sweep read.**
++//!
++//! Every leg drives the production sweep, and the first two the production GC pass
++//! ([`reconcile_step`]) too, over one metadata store (redb, in memory) and three on-disk D servers.
++//! To make a pass revoke a lease and reclaim nothing under it, a leg plants one `retire:bytes:`
++//! row: while any is present GC holds everything an expired lease would let it reclaim. Deleting
++//! the row ends the hold.
++
++#![forbid(unsafe_code)]
++
++use std::collections::BTreeSet;
++use std::future::Future;
++use std::pin::Pin;
++use std::sync::Mutex;
++
++use async_trait::async_trait;
++use bytes::Bytes;
++use tempfile::TempDir;
++use wyrd_chunkstore_fs::FsChunkStore;
++use wyrd_coordination_mem::MemCoordination;
++use wyrd_core::metadata::{self, PendingEntry};
++use wyrd_core::multipart::MAX_BATCH_OPS;
++use wyrd_core::write::{encode_ec_fragment, sweep_expired_leases, WriteError};
++use wyrd_custodian::{reconcile_step, Custodian, ExpiredPendingPolicy, FencedZone, GcContext};
++use wyrd_metadata_redb::RedbMetadataStore;
++use wyrd_traits::{
++    BoxError, ChunkId, ChunkStore, CommitOutcome, DServerId, FragmentId, MetadataStore, Result,
++    ScanPage, WriteBatch,
++};
++
++/// The expiry of the lease each held pass revokes, and the instant that pass runs at.
++const EXPIRY: u64 = 100;
++/// An instant long after every expiry here but [`RENEWED`].
++const MUCH_LATER: u64 = 1_000_000;
++/// What a writer renews its lease to.
++const RENEWED: u64 = 10 * MUCH_LATER;
++/// A chunk's fragments: RS(2,1), fragment `i` on D server `i`.
++const FRAGMENTS: u16 = 3;
++/// The row that holds GC's reclaim on expired leases while it is present.
++const HOLD: &[u8] = b"retire:bytes:held-by-this-test";
++
++/// The metadata, the D servers, and the elected custodian whose passes run over them.
++struct Rig {
++    meta: RedbMetadataStore,
++    disks: Vec<FsChunkStore>,
++    _dirs: TempDir,
++    zone: FencedZone,
++    custodian: Custodian,
++    _coord: MemCoordination,
++}
++
++impl Rig {
++    async fn new() -> Self {
++        let coord = MemCoordination::new();
++        let custodian = Custodian::elect(&coord, "zone-gc").await.unwrap();
++        let mut zone = FencedZone::new();
++        zone.install(custodian.leadership());
++        let dirs = TempDir::new().unwrap();
++        let open = |id: u16| FsChunkStore::open(dirs.path().join(id.to_string())).unwrap();
++        Self {
++            meta: RedbMetadataStore::in_memory().unwrap(),
++            disks: (0..FRAGMENTS).map(open).collect(),
++            _dirs: dirs,
++            zone,
++            custodian,
++            _coord: coord,
++        }
++    }
++
++    /// Commit `batch`, which nothing here competes with.
++    async fn commit(&self, batch: WriteBatch) {
++        let outcome = self.meta.commit(batch).await.unwrap();
++        assert_eq!(outcome, CommitOutcome::Committed);
++    }
++
++    /// Lease `chunk` until `expiry`, as a writer's intent does.
++    async fn lease(&self, chunk: ChunkId, expiry: u64) {
++        let put = metadata::put_pending(&self.meta, chunk, &lease_until(expiry)).await;
++        assert_eq!(put.unwrap(), CommitOutcome::Committed);
++    }
++
++    /// Put `chunk`'s fragments on the D servers.
++    async fn write_fragments(&self, chunk: ChunkId) {
++        for (disk, index) in self.disks.iter().zip(0..) {
++            let fragment = encode_ec_fragment(chunk, index, 2, 1, b"shard");
++            let put = disk.put_fragment(FragmentId { chunk, index }, fragment, None);
++            put.await.unwrap();
++        }
++    }
++
++    /// How many of `chunk`'s fragments are on disk.
++    async fn on_disk(&self, chunk: ChunkId) -> usize {
++        let mut held = 0;
++        for disk in &self.disks {
++            let listed = disk.list_fragments().await.unwrap();
++            held += listed.iter().filter(|frag| frag.chunk == chunk).count();
++        }
++        held
++    }
++
++    /// The bytes `chunk`'s `pending:` entry holds, if it has one.
++    async fn entry(&self, chunk: ChunkId) -> Option<Bytes> {
++        self.meta.get(&metadata::pending_key(chunk)).await.unwrap()
++    }
++
++    /// How many `pending:` entries the store holds.
++    async fn entries(&self) -> usize {
++        self.meta.scan(b"pending:").await.unwrap().len()
++    }
++
++    async fn hold_reclaims(&self) {
++        let row = Bytes::from_static(b"held");
++        self.commit(WriteBatch::new().put(HOLD.to_vec(), row)).await;
++    }
++
++    async fn end_hold(&self) {
++        self.commit(WriteBatch::new().delete(HOLD.to_vec())).await;
++    }
++
++    /// One GC pass at `now`, reclaiming on expired leases.
++    async fn gc_pass(&self, now: u64) {
++        let fleet: Vec<(DServerId, &dyn ChunkStore)> = (0..)
++            .zip(&self.disks)
++            .map(|(id, disk)| (id, disk as &dyn ChunkStore))
++            .collect();
++        let ctx = GcContext {
++            meta: &self.meta,
++            fleet: &fleet,
++            grace_window_millis: 50,
++            expired_pending: ExpiredPendingPolicy::Reclaim,
++        };
++        let (zone, custodian) = (&self.zone, &self.custodian);
++        reconcile_step(zone, custodian, Some(&ctx), None, None, None, None, now)
++            .await
++            .expect("nothing faults this pass");
++    }
++
++    /// A held GC pass at [`EXPIRY`] revokes `chunk`'s lease and leaves its fragments. Returns the
++    /// entry as the pass wrote it.
++    async fn revoke_under_hold(&self, chunk: ChunkId) -> Bytes {
++        let leased = self.entry(chunk).await.expect("leased before the pass");
++        self.gc_pass(EXPIRY).await;
++        let revoked = self.entry(chunk).await.expect("the pass kept the entry");
++        assert_ne!(revoked, leased, "the pass revoked the lease");
++        assert_eq!(
++            revoked,
++            metadata::encode(&lease_until(0)),
++            "a revoked entry's stored bytes are what they have been since #557"
++        );
++        assert_eq!(self.on_disk(chunk).await, usize::from(FRAGMENTS));
++        revoked
++    }
++
++    /// With the hold gone, a GC pass at `now` deletes `chunk`'s fragments and then its entry.
++    async fn assert_gc_finishes(&self, chunk: ChunkId, now: u64) {
++        self.end_hold().await;
++        self.gc_pass(now).await;
++        assert_eq!(
++            self.on_disk(chunk).await,
++            0,
++            "GC reclaims what it had revoked"
++        );
++        assert_eq!(self.entry(chunk).await, None, "and then the entry goes");
++    }
++}
++
++fn lease_until(lease_expiry_millis: u64) -> PendingEntry {
++    PendingEntry {
++        lease_expiry_millis,
++        owner: None,
++        staged: None,
++    }
++}
++
++fn set<T: Ord>(items: impl IntoIterator<Item = T>) -> BTreeSet<T> {
++    items.into_iter().collect()
++}
++
++/// What other parties do in the gap between a sweep's read and its commits.
++type Others<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
++
++/// The sweep's handle on the metadata: every call is forwarded to the shared store and every commit
++/// recorded. `others` act once, straight after the sweep's read of `pending:` has returned.
++struct SweepMeta<'a> {
++    live: &'a RedbMetadataStore,
++    others: Mutex<Option<Others<'a>>>,
++    commits: Mutex<Vec<WriteBatch>>,
++    /// The commit that fails without landing, counted from 1.
++    fails: Option<usize>,
++}
++
++impl<'a> SweepMeta<'a> {
++    fn over(rig: &'a Rig) -> Self {
++        Self {
++            live: &rig.meta,
++            others: Mutex::default(),
++            commits: Mutex::default(),
++            fails: None,
++        }
++    }
++
++    async fn read(&self, prefix: &[u8]) {
++        if prefix == b"pending:" {
++            let others = self.others.lock().unwrap().take();
++            if let Some(others) = others {
++                others.await;
++            }
++        }
++    }
++}
++
++#[async_trait]
++impl MetadataStore for SweepMeta<'_> {
++    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
++        self.live.get(key).await
++    }
++
++    async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
++        let rows = self.live.scan(prefix).await;
++        self.read(prefix).await;
++        rows
++    }
++
++    async fn scan_page(
++        &self,
++        prefix: &[u8],
++        after: Option<&[u8]>,
++        limit: usize,
++    ) -> Result<ScanPage> {
++        let page = self.live.scan_page(prefix, after, limit).await;
++        self.read(prefix).await;
++        page
++    }
++
++    async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
++        let sent = {
++            let mut commits = self.commits.lock().unwrap();
++            commits.push(batch.clone());
++            commits.len()
++        };
++        if self.fails == Some(sent) {
++            return Err(BoxError::from("simulated store fault"));
++        }
++        self.live.commit(batch).await
++    }
++}
++
++/// **(a), (b), (c)** A sweep leaves the entry GC revoked, at the pass's instant and long after it,
++/// so that GC still reclaims the chunk once it may. Ordinary leases beside it are swept as ever:
++/// at their expiry, not before it, and however small the expiry.
++#[tokio::test]
++async fn a_sweep_leaves_a_revoked_lease_to_gc_and_still_takes_the_ordinary_ones() {
++    const REVOKED: ChunkId = 1;
++    const EXPIRED_NOW: ChunkId = 2;
++    const EXPIRED_AT_ONE: ChunkId = 3;
++    const LIVE: ChunkId = 4;
++    let rig = Rig::new().await;
++    rig.write_fragments(REVOKED).await;
++    rig.lease(REVOKED, EXPIRY).await;
++    rig.hold_reclaims().await;
++    let revoked = rig.revoke_under_hold(REVOKED).await;
++
++    rig.lease(EXPIRED_NOW, EXPIRY).await;
++    rig.lease(EXPIRED_AT_ONE, 1).await;
++    rig.lease(LIVE, EXPIRY + 1).await;
++    let live = rig.entry(LIVE).await;
++
++    let swept = sweep_expired_leases(&rig.meta, EXPIRY).await.unwrap();
++    assert_eq!(set(swept), set([EXPIRED_NOW, EXPIRED_AT_ONE]));
++    assert_eq!(rig.entry(REVOKED).await.as_ref(), Some(&revoked));
++    assert_eq!(rig.entry(EXPIRED_NOW).await, None);
++    assert_eq!(rig.entry(EXPIRED_AT_ONE).await, None);
++    assert_eq!(rig.entry(LIVE).await, live);
++
++    let swept = sweep_expired_leases(&rig.meta, MUCH_LATER).await.unwrap();
++    assert_eq!(swept, [LIVE], "its lease has expired by now");
++    assert_eq!(rig.entry(REVOKED).await.as_ref(), Some(&revoked));
++
++    rig.assert_gc_finishes(REVOKED, MUCH_LATER).await;
++}
++
++/// **(d)** Two of the three leases a sweep reads as expired change before its commit: a GC pass
++/// revokes X, and a writer whose clock is behind the sweep's renews Y. Each keeps the entry it now
++/// has and is not reported, and neither costs Z its sweep.
++#[tokio::test]
++async fn an_entry_that_changes_after_the_sweep_read_it_is_not_the_sweeps() {
++    const X: ChunkId = 1;
++    const Y: ChunkId = 2;
++    const Z: ChunkId = 3;
++    let rig = Rig::new().await;
++    rig.write_fragments(X).await;
++    rig.lease(X, EXPIRY).await;
++    rig.lease(Y, EXPIRY + 1).await;
++    rig.lease(Z, EXPIRY + 1).await;
++    rig.hold_reclaims().await;
++
++    let revoked = Mutex::new(None);
++    let mut meta = SweepMeta::over(&rig);
++    meta.others = Mutex::new(Some(Box::pin(async {
++        let entry = rig.revoke_under_hold(X).await;
++        *revoked.lock().unwrap() = Some(entry);
++        let renewed = metadata::renew_pending(&rig.meta, &[Y], EXPIRY, &lease_until(RENEWED)).await;
++        assert_eq!(renewed.unwrap(), CommitOutcome::Committed);
++    })));
++    let swept = sweep_expired_leases(&meta, EXPIRY + 1).await.unwrap();
++    drop(meta);
++
++    let revoked = revoked.into_inner().unwrap();
++    assert!(revoked.is_some(), "the others acted in the gap");
++    assert_eq!(swept, [Z]);
++    assert_eq!(rig.entry(Z).await, None);
++    assert_eq!(rig.entry(X).await, revoked);
++    let renewed = metadata::encode(&lease_until(RENEWED));
++    assert_eq!(rig.entry(Y).await, Some(renewed));
++
++    rig.assert_gc_finishes(X, EXPIRY + 1).await;
++}
++
++/// Leases for a sweep that needs several commits: one more than a batch's operations.
++async fn lease_more_than_a_batch(rig: &Rig) -> BTreeSet<ChunkId> {
++    let chunks = set(1..=ChunkId::from(MAX_BATCH_OPS) + 1);
++    for &chunk in &chunks {
++        rig.lease(chunk, EXPIRY).await;
++    }
++    chunks
++}
++
++/// **(e)** Every expired lease is swept however many there are, and no commit passes the operation
++/// bound.
++#[tokio::test]
++async fn a_large_sweep_is_whole_and_its_commits_are_bounded() {
++    let rig = Rig::new().await;
++    let chunks = lease_more_than_a_batch(&rig).await;
++
++    let meta = SweepMeta::over(&rig);
++    let swept = sweep_expired_leases(&meta, EXPIRY).await.unwrap();
++    assert_eq!(swept.len(), chunks.len(), "each is reported once");
++    assert_eq!(set(swept), chunks);
++    assert_eq!(rig.entries().await, 0);
++    for batch in meta.commits.lock().unwrap().iter() {
++        let operations = batch.preconditions.len() + batch.puts.len() + batch.deletes.len();
++        assert!(
++            operations <= MAX_BATCH_OPS as usize,
++            "one commit carries {operations} operations"
++        );
++    }
++}
++
++/// A store fault ends the sweep with the store's error. What its earlier commits deleted stays
++/// deleted, and the next sweep takes exactly the rest.
++#[tokio::test]
++async fn a_store_fault_ends_the_sweep_and_undoes_nothing() {
++    let rig = Rig::new().await;
++    let chunks = lease_more_than_a_batch(&rig).await;
++
++    let mut meta = SweepMeta::over(&rig);
++    meta.fails = Some(2);
++    let fault = sweep_expired_leases(&meta, EXPIRY).await.unwrap_err();
++    assert_eq!(fault.to_string(), "simulated store fault");
++    let commits = meta.commits.lock().unwrap().len();
++    assert_eq!(commits, 2, "nothing is sent after the fault");
++    let left = rig.entries().await;
++    assert!(0 < left && left < chunks.len(), "{left} entries are left");
++
++    let swept = sweep_expired_leases(&rig.meta, EXPIRY).await.unwrap();
++    assert_eq!(swept.len(), left);
++    assert_eq!(rig.entries().await, 0);
++}
++
++/// A key no writer spells names no chunk's lease, whatever its value says: expired, live or
++/// revoked. The sweep leaves such an entry in place and reports it, and still sweeps the lease of
++/// the chunk the key could be mistaken for. GC skips and names such a key too.
++#[tokio::test]
++async fn an_entry_under_a_key_no_writer_spells_is_reported_and_left() {
++    const CHUNK: ChunkId = 7;
++    for key in [&b"pending:07"[..], b"pending:+7", b"pending:seven"] {
++        for expiry in [EXPIRY, EXPIRY + 1, 0] {
++            let leg = format!("{} until {expiry}", key.escape_ascii());
++            let rig = Rig::new().await;
++            let value = metadata::encode(&lease_until(expiry));
++            rig.commit(WriteBatch::new().put(key.to_vec(), value.clone()))
++                .await;
++            for beside in [&[][..], &[CHUNK]] {
++                for &chunk in beside {
++                    rig.lease(chunk, EXPIRY).await;
++                }
++                let fault = sweep_expired_leases(&rig.meta, EXPIRY)
++                    .await
++                    .expect_err(&leg);
++                let Some(WriteError::UnreadablePendingEntries { reclaimed, skipped }) =
++                    fault.downcast_ref()
++                else {
++                    panic!("{leg}: {fault}");
++                };
++                assert_eq!(reclaimed, beside, "{leg}");
++                assert_eq!(rig.entry(CHUNK).await, None, "{leg}");
++                let skipped: Vec<&[u8]> = skipped.iter().map(|(key, _)| &key[..]).collect();
++                assert_eq!(skipped, [key], "{leg}");
++                let left = rig.meta.get(key).await.unwrap();
++                assert_eq!(left.as_ref(), Some(&value), "{leg}");
++            }
++        }
++    }
++}
+diff --git a/crates/dst/tests/custodian.rs b/crates/dst/tests/custodian.rs
+index 6a63c8c..dc55647 100644
+--- a/crates/dst/tests/custodian.rs
++++ b/crates/dst/tests/custodian.rs
+@@ -8765,6 +8765,233 @@ async fn prop_gc_expired_lease_reclaim_reaches_both_outcomes() {
+     }
+ }
+ 
++// ---- property 23: the lease sweep races GC's revocation of the same lease (#1298) ----
++//
++// Once GC has revoked an expired lease, the entry may be the only record that names the chunk's
++// fragments, until GC has deleted the last of them. `write::sweep_expired_leases` reads the same
++// lease as expired and deletes such entries, so between its read and its commit GC's revocation can
++// land. The sweep must then leave the entry alone, whichever side commits first.
++//
++// The legs in `crates/custodian/tests/gc_revoked_lease_sweep.rs` land GC at one scripted point.
++// Here the sweep is a concurrent task over the simulated-TiKV model, landing where the seed puts
++// it, and its commit can meet the locks of GC's. The pass is held from reclaiming by a
++// `retire:bytes:` row, so the revoked entry has fragments to name for as long as the race runs.
++// The contested chunk is property 22's, and so is the pass's clock.
++
++/// An ordinary lease beside the contested one, expired to the sweep and not yet to the pass. Every
++/// run sweeps it, so no run passes on a sweep that deletes nothing.
++const LEASE_SWEEP_OTHER: ChunkId = 0x1298;
++/// What the sweep's clock reads.
++const LEASE_SWEEP_NOW: u64 = LEASE_EXPIRY + 1;
++/// The row that holds the pass's reclaim on expired leases.
++const LEASE_SWEEP_HOLD: &[u8] = b"retire:bytes:held-by-this-run";
++/// How far into the pass the sweep is drawn, in simulated milliseconds. The pass has revoked the
++/// lease 4 ms in: a hop for the orphan-identity marker, one for the leases, two for its commit. The
++/// coverage leg proves that this spans both sides of it.
++const LEASE_SWEEP_SPAN: u32 = 8;
++/// The longest the sweep waits between its read and its first commit, over the model's own hop.
++const LEASE_SWEEP_PAUSE: u32 = 4;
++
++/// What became of the contested lease, in the order the store saw it.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum LeaseMove {
++    /// The sweep's read of `pending:` was answered.
++    SweepRead,
++    /// A commit that revokes the lease landed.
++    Revoked,
++    /// A commit that deletes the entry landed.
++    Swept,
++}
++
++/// One side's handle on the store: every call forwarded, the moves on the contested lease logged as
++/// they land. Instance state only (ADR-0035).
++struct SweepRaceTap {
++    inner: Arc<SimTikvMetadataStore>,
++    moves: Arc<Mutex<Vec<LeaseMove>>>,
++    /// On the sweep's handle, how long its read's answer takes to come back.
++    sweep_pause: Option<u64>,
++}
++
++#[async_trait]
++impl MetadataStore for SweepRaceTap {
++    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
++        self.inner.get(key).await
++    }
++
++    async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
++        let items = self.inner.scan(prefix).await?;
++        if let Some(pause) = self.sweep_pause {
++            self.moves.lock().unwrap().push(LeaseMove::SweepRead);
++            if pause > 0 {
++                madsim::time::sleep(Duration::from_millis(pause)).await;
++            }
++        }
++        Ok(items)
++    }
++
++    async fn scan_page(
++        &self,
++        prefix: &[u8],
++        after: Option<&[u8]>,
++        limit: usize,
++    ) -> Result<wyrd_traits::ScanPage> {
++        self.inner.scan_page(prefix, after, limit).await
++    }
++
++    async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
++        let entry = metadata::pending_key(LEASE_CHUNK);
++        let made = if batch.deletes.contains(&entry) {
++            Some(LeaseMove::Swept)
++        } else if batch.puts.iter().any(|(key, _)| *key == entry) {
++            Some(LeaseMove::Revoked)
++        } else {
++            None
++        };
++        let outcome = self.inner.commit(batch).await?;
++        if outcome == CommitOutcome::Committed {
++            self.moves.lock().unwrap().extend(made);
++        }
++        Ok(outcome)
++    }
++}
++
++/// One run: a held GC pass at the expiry, and `delay_millis` into it a sweep whose commit follows
++/// its read by `pause_millis`. Asserts that exactly one side had the contested lease; that if GC
++/// did, the entry is as GC wrote it, the sweep does not claim it, and GC finishes the chunk once the
++/// hold is gone; and that the sweep took the other lease either way. Returns the moves the store
++/// saw.
++async fn lease_sweep_races_a_revocation(delay_millis: u64, pause_millis: u64) -> Vec<LeaseMove> {
++    let d = servers();
++    let store = Arc::new(SimTikvMetadataStore::new());
++    let lease = |lease_expiry_millis| PendingEntry {
++        lease_expiry_millis,
++        owner: None,
++        staged: None,
++    };
++    for (index, server) in (0..N as u16).zip(&d) {
++        let frag = FragmentId {
++            chunk: LEASE_CHUNK,
++            index,
++        };
++        let put = server.put_fragment(frag, Bytes::from_static(b"leased"), None);
++        put.await.unwrap();
++    }
++    for (chunk, expiry) in [
++        (LEASE_CHUNK, LEASE_EXPIRY),
++        (LEASE_SWEEP_OTHER, LEASE_SWEEP_NOW),
++    ] {
++        let put = metadata::put_pending(&*store, chunk, &lease(expiry)).await;
++        assert_eq!(put.unwrap(), CommitOutcome::Committed);
++    }
++    let hold = WriteBatch::new().put(LEASE_SWEEP_HOLD.to_vec(), Bytes::from_static(b"held"));
++    assert_eq!(store.commit(hold).await.unwrap(), CommitOutcome::Committed);
++
++    let moves: Arc<Mutex<Vec<LeaseMove>>> = Arc::default();
++    let tap = |sweep_pause| SweepRaceTap {
++        inner: Arc::clone(&store),
++        moves: Arc::clone(&moves),
++        sweep_pause,
++    };
++    let sweeping = tap(Some(pause_millis));
++    let sweep = madsim::task::spawn(async move {
++        // Zero means now: see `RESTORE_NEMESIS_SPAN`.
++        if delay_millis > 0 {
++            madsim::time::sleep(Duration::from_millis(delay_millis)).await;
++        }
++        write::sweep_expired_leases(&sweeping, LEASE_SWEEP_NOW).await
++    });
++
++    let coord = MemCoordination::new();
++    let (zone, custodian) = elect(&coord, "zone-lease-sweep").await;
++    let fleet: [(DServerId, &dyn ChunkStore); 4] = [(0, &d[0]), (1, &d[1]), (2, &d[2]), (3, &d[3])];
++    let collecting = tap(None);
++    let ctx = GcContext {
++        meta: &collecting,
++        fleet: &fleet,
++        grace_window_millis: 50,
++        expired_pending: ExpiredPendingPolicy::Reclaim,
++    };
++    let pass = || {
++        reconcile_step(
++            &zone,
++            &custodian,
++            Some(&ctx),
++            None,
++            None,
++            None,
++            None,
++            LEASE_EXPIRY,
++        )
++    };
++    pass().await.expect("the held pass completes");
++    let swept = sweep.await.expect("the sweep ran to completion");
++
++    let seen = moves.lock().unwrap().clone();
++    let run = format!("sweep {delay_millis} ms in, pausing {pause_millis} ms: {seen:?}");
++    let mut swept = swept.unwrap_or_else(|fault| panic!("the sweep failed ({run}): {fault}"));
++    swept.sort_unstable();
++    let entry = metadata::pending_key(LEASE_CHUNK);
++    let left = store.get(&entry).await.unwrap();
++    assert_eq!(leased_fragments_on_disk(&d), N, "the pass was held ({run})");
++    if seen.contains(&LeaseMove::Revoked) {
++        assert_eq!(
++            left,
++            Some(metadata::encode(&lease(0))),
++            "GC revoked the lease, and its entry is not as GC left it ({run})"
++        );
++        assert_eq!(swept, [LEASE_SWEEP_OTHER], "{run}");
++        let released = store.commit(WriteBatch::new().delete(LEASE_SWEEP_HOLD.to_vec()));
++        assert_eq!(released.await.unwrap(), CommitOutcome::Committed);
++        pass().await.expect("the pass after the hold completes");
++        assert_eq!(
++            (
++                leased_fragments_on_disk(&d),
++                store.get(&entry).await.unwrap()
++            ),
++            (0, None),
++            "GC did not finish the chunk it had revoked ({run})"
++        );
++    } else {
++        assert!(seen.contains(&LeaseMove::Swept), "nobody had it ({run})");
++        assert_eq!(left, None, "{run}");
++        assert_eq!(swept, [LEASE_SWEEP_OTHER, LEASE_CHUNK], "{run}");
++    }
++    let other = metadata::pending_key(LEASE_SWEEP_OTHER);
++    assert_eq!(store.get(&other).await.unwrap(), None, "{run}");
++    seen
++}
++
++/// The campaign leg: the seed picks when the sweep starts and how long its commit trails its read.
++async fn prop_lease_sweep_never_deletes_a_revoked_entry(rng: &mut ChaCha8Rng) {
++    let delay = u64::from(rng.next_u32() % (LEASE_SWEEP_SPAN + 1));
++    let pause = u64::from(rng.next_u32() % (LEASE_SWEEP_PAUSE + 1));
++    lease_sweep_races_a_revocation(delay, pause).await;
++}
++
++/// **Every order is genuinely REACHED.** Walks the whole range the seed draws from, asserting the
++/// property at every point, then asserts that in some run the sweep had the lease, in some GC had
++/// revoked it before the sweep read it, and in some GC revoked it between the sweep's read and its
++/// commit, the order this property is about.
++async fn prop_lease_sweep_reaches_every_order() {
++    let mut runs = Vec::new();
++    for delay in 0..=u64::from(LEASE_SWEEP_SPAN) {
++        for pause in 0..=u64::from(LEASE_SWEEP_PAUSE) {
++            runs.push(lease_sweep_races_a_revocation(delay, pause).await);
++        }
++    }
++    use LeaseMove::{Revoked, SweepRead, Swept};
++    for order in [
++        [SweepRead, Swept],
++        [Revoked, SweepRead],
++        [SweepRead, Revoked],
++    ] {
++        assert!(
++            runs.iter().any(|run| *run == order),
++            "no run saw {order:?}: {runs:?}"
++        );
++    }
++}
++
+ // ---- #625: the multipart reaper's seeded Tier-0 rows (proposal 0016 decision 6) ----
+ 
+ /// The reaper's interleavings (`0016:2254-2278`), each forced at the exact reaper step it names
+@@ -12992,6 +13219,18 @@ dst_campaign_test! {
+     }
+ }
+ 
++dst_campaign_test! {
++    async fn lease_sweep_never_deletes_a_revoked_entry() {
++        prop_lease_sweep_never_deletes_a_revoked_entry(&mut rand_seed()).await;
++    }
++}
++
++dst_campaign_test! {
++    async fn lease_sweep_reaches_every_order() {
++        prop_lease_sweep_reaches_every_order().await;
++    }
++}
++
+ dst_campaign_test! {
+     async fn reaper_x60_progress_reads_source_first() {
+         reaper_rows::prop_x60_progress_reads_source_first(&mut rand_seed()).await;
+@@ -13243,6 +13482,7 @@ dst_replay_test! {
+             completing_reaper_rows::prop_every_completing_exit_cut_never_strands(&mut rng).await;
+             prop_telemetry_provider_released_by_its_last_owner(&mut rng).await;
+             prop_gc_expired_lease_reclaim_never_outruns_a_pinned_batch(&mut rng).await;
++            prop_lease_sweep_never_deletes_a_revoked_entry(&mut rng).await;
+         }
+     }
+ }

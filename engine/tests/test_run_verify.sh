@@ -267,6 +267,15 @@ check "multiple targets -> summed across summaries" \
   "7" \
   "$("$RV" --tests-ran "$TMP/out_multi.txt")"
 
+# The PASS line reports what ran AND what was red (#298): a test that passes with the fix
+# reverted ran, but it was not red.
+check "PASS line: 1 of 3 passes without the fix -> 3 ran, 2 red" \
+  "run-verify.sh: PASS — red without the fix, green with it (3 test(s) ran, 2 red without the fix)." \
+  "$("$RV" --pass-line "$TMP/out_failed.txt")"
+check "PASS line: several targets -> both numbers summed" \
+  "run-verify.sh: PASS — red without the fix, green with it (7 test(s) ran, 1 red without the fix)." \
+  "$("$RV" --pass-line "$TMP/out_multi.txt")"
+
 # 11. the RED leg's verdict is a function of BOTH cargo's status and what ran (Act
 #     2026-08-02). The load-bearing cell is `rc != 0, 0 tests`: a compile error exits
 #     non-zero exactly as a failing assertion does, and before this the leg asked only "did

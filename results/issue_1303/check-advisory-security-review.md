@@ -1,0 +1,10 @@
+Assets: desired-state metadata, fragment placement/integrity, and audit events (§14.1). Boundaries: admin/management → zonal metadata → custodian (L4), and custodian → D servers (§14.2).
+
+No security findings. The diff strengthens fail-closed handling of unreadable drain records; no weakened defence or threat-model wording update was identified.
+
+- `crates/custodian/src/desired_state.rs:196` classifies malformed/refused records without rewriting them. `crates/custodian/src/rebalance.rs:186` reports them, withholds certification, and excludes identifiable held servers from destinations while preserving readable drains. This respects the high-consequence custodian boundary (§14.2; ADR-0045 decision 3). The selector change at `crates/custodian/src/rebalance.rs:582` preserves failure-domain selection and the existing commit/pre-mark protections (§14.5 Torn write / half-commit observable; Premature GC).
+- `crates/custodian/src/rebalance.rs:887` emits a fixed counter and audit action with escaped keys. `crates/custodian/src/desired_state.rs:223` reports value length and fault category, without logging raw values. No new credential or tenant-data disclosure was identified (§14.1 Audit / event log; §14.4 Repudiation and Information disclosure).
+- `crates/custodian/tests/unreadable_drain_record.rs:342` asserts blocked outcomes, unchanged records, per-record attribution and counter increments; cases cover refused/invalid values, invalid keys, destination exclusion, recovery and duplicate IDs. Existing atomicity and referenced-fragment protections remain asserted at `crates/custodian/tests/rebalance.rs:1422` and `crates/custodian/tests/gc.rs:343` (§14.6–§14.7). No missing abuse-case coverage was identified for this change.
+
+Reading-only review of the target and supplied evidence. Frozen `gate-logs/C4-verify.log` records eight tests failing without the fix and passing with it; `gate-logs/C4-ci.log` reports all checks passed. No builds or tests were run during this review.
+<!-- pdca:leaf-complete -->

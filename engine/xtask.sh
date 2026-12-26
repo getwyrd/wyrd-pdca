@@ -33,4 +33,37 @@ fi
 ensure_cargo || exit $?
 
 cd "$wyrd_repo"
-exec cargo xtask "$@"
+
+# The between-waves re-gate keeps no output (eduralph/pdca-harness#1251), so keep it here.
+# It is the one `ci` run with a worktree and no bundle; a bundle's gates have gate-logs/.
+# Remove this block once the harness version in use saves that output itself.
+log=""
+if [[ "${1:-}" == ci && -n "${PDCA_WORKTREE:-}" && -z "${PDCA_BUNDLE:-}" ]]; then
+  log="${PDCA_REGATE_LOG_DIR:-$here/../logs/regate}/$(date -u +%Y%m%dT%H%M%SZ)-$$.log"
+  mkdir -p "${log%/*}" && : >"$log" || log=""   # no log is no reason to fail the gate
+fi
+[[ -n "$log" ]] || exec cargo xtask "$@"
+
+# Diagnostics only: nothing here may change the gate's exit code.
+snapshot() {
+  echo "--- $1: $(date -u +%FT%TZ)"
+  echo "load: $(cat /proc/loadavg 2>/dev/null || true)"
+  free -h 2>/dev/null || true
+  df -h . "${TMPDIR:-/tmp}" 2>/dev/null || true
+}
+{
+  echo "tree: $wyrd_repo"
+  echo "commit: $(git log -1 --format='%H %s' 2>/dev/null || true)"
+  echo "changed files: $(git status --porcelain 2>/dev/null | head -20 || true)"
+  env | grep -E '^(PDCA_[A-Z_]+|TMPDIR|RUSTFLAGS|CARGO_TARGET_DIR|CARGO_BUILD_JOBS|MADSIM_[A-Z_]+)=' | sort || true
+  snapshot start
+} >>"$log" 2>&1
+
+set +e
+cargo xtask "$@" 2>&1 | tee -a "$log"
+rc=${PIPESTATUS[0]}
+set -e
+
+# A run killed at the gate's timeout stops above this line: no "exit:" means it never ended.
+{ snapshot end; echo "exit: $rc after ${SECONDS}s"; } >>"$log" 2>&1 || true
+exit "$rc"

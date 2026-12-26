@@ -3642,3 +3642,117 @@ is the normal state: `cargo xtask fdb-conformance` starts its own and removes it
 ## How effectiveness will be judged
 
 - No bundle is halted on `fdb cluster healthy` while Docker and the image are present.
+
+# Act review — 2026-12-24 — cycles considered: 1281, 1294, 1298, 1303, 1312 (decided by Eduard Ralph in session)
+
+> 1294 was signed off merged-wider on 2026-12-23, and 1281, 1298, 1303 and 1312 on 2026-12-24. The
+> index holds 231; the other 226 were reviewed before. No disposition is re-decided. The follow-ups
+> were filed on 2026-12-25.
+
+## What the records exposed
+
+**Two process changes: C4-verify now reports how many tests were really red, and sign-off checks the
+size budget before it sends a cycle back to build. The larger recurring problem, rebuild rounds spent
+on a prior-art question, is owned upstream. The mutation gate's timeout is now a wyrd issue.**
+
+- **Rebuilt for a question no builder can answer (1298; also 650, 695, 696, 722, 1192, 1246, 1248).**
+  The reviewer often raises "confirm prior art" as NEEDS-HUMAN on its T4 row, and the driver treats
+  that row as build work. Of 187 automatic rebuild rounds, 9 had nothing else to fix. About 40 more
+  carried it among other findings (approximate text match). In each of these five cycles, at least one
+  round's reviewer settled the question by searching GitHub by file path.
+- **C5-mutants tested no mutants (1312; also 690).** The unmutated test run timed out while
+  `wyrd-server` was compiling. The gate's copy has no `.git`, so the server's build script asks for a
+  re-run on every build, and the compile repeats inside the timed test step. Measured: the second
+  build takes 14 s, and 0 s with `WYRD_VERSION` set. The full stall of over 300 s was not reproduced,
+  so the recompile may not be the whole cause. wyrd's own `mutants-pr` job recompiles the same way.
+- **The red-test count was wrong (1281, 1294, 1312; also 690, 1006).** C4-verify printed 123, 8 and
+  22 tests as "ran red"; 63, 7 and 9 were. The verdicts were right.
+- **C5-mutants false survivors (1294: 4; 1298: 2).** The gate runs only the changed crate's tests. All
+  six survivors are caught by the patch's own test in another crate, as the reviewers showed.
+- **Already owned or by design, nothing new:**
+  - Size estimates too low again (1294: 8 → 18 KB; 1303: 10 → 21 KB; 1312: 30 → 63 KB):
+    getwyrd/wyrd-pdca#310.
+  - No advisory database in the reviewer's copy (all five): #313.
+  - 1281's gap between a move and its second mark is wyrd#1311, and its four readers are wyrd#1312.
+- **Watched, not acted on:**
+  - 1281's T4 gate stayed red on one gap that an earlier sign-off had ruled out without an issue
+    number, so the code could not carry a `deferred:` marker. Seen once.
+  - 1298 took six rounds for 17 KB of production code. Of its five rebuilds, one was the prior-art
+    question; the other four each had a real finding.
+
+## Process deltas
+
+- Gate: **C4-verify's PASS line gives both numbers**, for example "8 test(s) ran, 7 red without the
+  fix" (`engine/scripts/run-verify.sh:203`, `:210`, `:574`). Verdicts do not change. Two new cases in
+  `engine/tests/test_run_verify.sh`. Checked: that test script passes, and the new line gives 63 of
+  123, 7 of 8 and 9 of 22 on the recorded logs of 1281, 1294 and 1312. Settles getwyrd/wyrd-pdca#298.
+- Agents: **sign-off checks the size budget before it writes `iterate-do`**
+  (`.claude/agents/signoff.md:51`, `agents/signoff.md:40`). If the brief is over the cap, it asks the
+  human to split it or to record why it stays whole. This edit was already in the working tree when
+  the session started; it is recorded here so that it is not an unlogged change.
+
+**Considered and not made:**
+
+- A local rule in `.claude/agents/reviewer.md` for the prior-art question. It is a template file and
+  the problem is tracked upstream (eduralph/pdca-harness#575).
+- Re-testing C5 survivors against the patch's tests in other crates. The six mutants are caught by the
+  suite as a whole, and the extra runs would cost too much time.
+- Setting `WYRD_VERSION` in `scripts/mutants-in-diff`. The cause and the place for the fix are to be
+  settled in wyrd#1317 first.
+
+## Follow-ups routed
+
+- **getwyrd/wyrd**, from 690 and 1312: #1317 (https://github.com/getwyrd/wyrd/issues/1317): every
+  mutation run recompiles `wyrd-server` inside its test step, and two runs timed out there.
+- **getwyrd/wyrd**, from 1294:
+  - #1318 (https://github.com/getwyrd/wyrd/issues/1318): an early refusal of a large PUT loses its S3
+    error code and message.
+  - #1319 (https://github.com/getwyrd/wyrd/issues/1319): tests for a conditional Complete ahead of the
+    two gates, and stock-SDK cases.
+- **getwyrd/wyrd**, from 1303:
+  - #1320 (https://github.com/getwyrd/wyrd/issues/1320): the deployed custodian never runs rebalance.
+  - #1321 (https://github.com/getwyrd/wyrd/issues/1321): test that unreadable drain records are named
+    before a later store fault.
+- **getwyrd/wyrd**, from 1312: #1322 (https://github.com/getwyrd/wyrd/issues/1322): staging drops the
+  doubt on a damaged slot, though a repair can still let the commit land.
+- **getwyrd/wyrd**, from 1281: #1323 (https://github.com/getwyrd/wyrd/issues/1323): test that an
+  unrelated store fault still holds the session.
+- **getwyrd/wyrd**, from 1298: #1324 (https://github.com/getwyrd/wyrd/issues/1324): assert the key text
+  in the `MalformedKey` error.
+- **eduralph/pdca-harness:** #575
+  (https://github.com/eduralph/pdca-harness/issues/575#issuecomment-8068069623): comment with the
+  rebuild counts and why a T4 row starts a rebuild.
+- **Closed in session:** the second existing test that will fail once redb refuses large values
+  (`crates/metadata-redb/tests/redb_v4_compat.rs:145`) is now in `results/issue_1282/brief.md` §4, at
+  Eduard Ralph's request. Before, it was only in the issue's comment, which the builder does not read.
+- **Open Act item. Owner: Eduard Ralph. Next step:** commit the two deltas above, then close
+  getwyrd/wyrd-pdca#298.
+- **Open Act item (carried, smaller). Owner: Eduard Ralph. Next step:** decide whether to add 766's case
+  to #282 and the new size figures to #310. The third note, the C5 timeout, is now wyrd#1317.
+- **Open Act item (carried). Owner: Eduard Ralph. Next step:** decide whether getwyrd/wyrd#1237 needs
+  scheduling. It is open with no milestone.
+- **Closed Act items (from 2026-12-23):** wyrd#1021 is closed. The planner's size-budget step is
+  committed (`3fcc1a4`). 1280's five readers were settled through 1281 and 1312.
+
+## Effect checks from earlier reviews
+
+- **Adversary cap and sweep limits (2026-12-23):** all 18 adversary runs in these cycles had the 16G
+  cap, and each produced its report. Two reached the cap (1294 round 2, 1312 round 3). No sign of a
+  memory kill was found; the kernel log was not checked. No sample showed two sweeps at once.
+- **C4-ci and C4-diff-cov timeouts:** none seen in 1281, 1303 and 1312; the slowest runs took 533 s and
+  233 s. 1294 and 1298 were not tabulated.
+- **#1294, #1295:** #1294 is closed. #1295 is open with no milestone.
+- **pdca-harness#1263:** still open.
+- **#384 (re-gate between waves):** still open. No evidence of a re-gate was found in these bundles.
+- **#1296, #1297, #1299:** still open.
+
+## How effectiveness will be judged
+
+- **Red count:** in the next ten cycles, no reviewer or adversary reports a wrong red count from
+  C4-verify.
+- **Size check at sign-off:** no rebuild is held on the size budget after an `iterate-do` whose sign-off
+  did not ask about it.
+- **wyrd#1317:** once it is closed, no C5-mutants run ends with "no mutants were tested" because of a
+  timeout.
+- **pdca-harness#575:** once it ships, no round is rebuilt for the prior-art question alone.
+- **Coverage of reviews:** the next review lists every frozen cycle that no earlier entry names.

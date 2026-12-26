@@ -198,6 +198,19 @@ _tests_ran() { # <cargo-test-output> -> total tests executed across every target
     | awk '{ t += $1 + $2 } END { print t + 0 }'
 }
 
+# How many of those FAILED (#298). The RED leg keeps every added test, and one that passes with
+# the fix reverted (a control, or a test that does not catch the bug) ran but was not red.
+_tests_failed() { # <cargo-test-output> -> failed tests across every target
+  printf '%s\n' "$1" \
+    | sed -nE 's/^test result:.*[[:space:]][0-9]+ passed;[[:space:]]([0-9]+) failed;.*/\1/p' \
+    | awk '{ t += $1 } END { print t + 0 }'
+}
+
+# The PASS line: both numbers, so a reader can see how many tests do not tell the two apart.
+_pass_line() { # <tests-ran> <tests-failed>
+  echo "run-verify.sh: PASS — red without the fix, green with it ($1 test(s) ran, $2 red without the fix)."
+}
+
 # --- the RED leg's verdict, from cargo's status AND what actually ran (Act 2026-08-02) ---
 # The RED leg reverts production, keeps the added test, and expects a failing assertion.
 # Cargo's exit status alone cannot say that happened, in EITHER direction:
@@ -322,6 +335,14 @@ if [ "${1:-}" = "--tests-ran" ]; then
   exit 0
 fi
 
+# --pass-line <file>: the PASS line for a RED leg with that captured `cargo test` output (#298).
+# No worktree, no cargo — for engine/tests.
+if [ "${1:-}" = "--pass-line" ]; then
+  out="$(cat "${2:?--pass-line needs a file of cargo test output}")"
+  _pass_line "$(_tests_ran "$out")" "$(_tests_failed "$out")"
+  exit 0
+fi
+
 # --red-verdict <rc> <tests-ran>: the RED leg's verdict for that pair, as the leg itself
 # computes it. No worktree, no cargo — for engine/tests (Act 2026-08-02).
 if [ "${1:-}" = "--red-verdict" ]; then
@@ -434,13 +455,16 @@ ensure_cargo || exit $?
 
 TEST_ENV=()
 TESTS_RAN=0
+TESTS_FAILED=0
 # Captures the harness output so a zero-test run can be told apart from a real pass (#114) —
-# the output still reaches the operator on stderr. Sets $TESTS_RAN; returns cargo's status.
+# the output still reaches the operator on stderr. Sets $TESTS_RAN and $TESTS_FAILED; returns
+# cargo's status.
 run_test() {
   local out rc=0
   out="$( ( cd "$VERIFY" && env "${TEST_ENV[@]+"${TEST_ENV[@]}"}" cargo test --quiet "${TEST_ARGS[@]}" ) 2>&1 )" || rc=$?
   printf '%s\n' "$out" >&2
   TESTS_RAN="$(_tests_ran "$out")"
+  TESTS_FAILED="$(_tests_failed "$out")"
   return "$rc"
 }
 
@@ -547,5 +571,5 @@ case "$(_red_verdict "$RED_RC" "$TESTS_RAN")" in
     ;;
 esac
 
-echo "run-verify.sh: PASS — red without the fix, green with it ($TESTS_RAN test(s) ran red)." >&2
+_pass_line "$TESTS_RAN" "$TESTS_FAILED" >&2
 exit 0

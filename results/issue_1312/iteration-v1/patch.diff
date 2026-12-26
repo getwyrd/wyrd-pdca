@@ -1,0 +1,1102 @@
+diff --git a/crates/core/src/metadata/stored_value.rs b/crates/core/src/metadata/stored_value.rs
+index 5a8969e..15f2ce1 100644
+--- a/crates/core/src/metadata/stored_value.rs
++++ b/crates/core/src/metadata/stored_value.rs
+@@ -158,13 +158,21 @@ pub fn refused_rows(fault: &BoxError) -> &[OversizedValue] {
+         .map_or(&[], |refusal| &refusal.oversized)
+ }
+ 
+-/// Every row under `prefix` ([`MetadataStore::scan`]).
++/// Every row under `prefix` ([`MetadataStore::scan`]). A refusal that names a key outside `prefix`
++/// does not name what was read, so it is the store's own error, whatever rows it carries.
+ pub async fn rows_under(
+     store: &(impl MetadataStore + ?Sized),
+     prefix: &[u8],
+ ) -> Result<StoredRows> {
+     match store.scan(prefix).await {
+         Ok(rows) => Ok(all_read(rows)),
++        Err(fault)
++            if refused_rows(&fault)
++                .iter()
++                .any(|row| !row.key.starts_with(prefix)) =>
++        {
++            Err(fault)
++        }
+         Err(fault) => with_refused(fault).map(|(rows, _)| rows),
+     }
+ }
+@@ -308,13 +316,19 @@ mod tests {
+                 "unchanged"
+             );
+         }
+-        let store = raising(&[], &["p:1"], None);
+-        let fault = pollster::block_on(rows_under(&store, b"p:")).unwrap_err();
+-        assert_eq!(
+-            fault.downcast_ref::<ValueCeilingExceeded>(),
+-            Some(&store.0),
+-            "unchanged"
+-        );
++        for store in [
++            raising(&[], &["p:1"], None),
++            raising(&["q:1"], &["p:1"], None),
++            raising(&["p:2", "q:1"], &["p:1"], None),
++            raising(&["o:1", "p:2"], &["p:1"], None),
++        ] {
++            let fault = pollster::block_on(rows_under(&store, b"p:")).unwrap_err();
++            assert_eq!(
++                fault.downcast_ref::<ValueCeilingExceeded>(),
++                Some(&store.0),
++                "unchanged"
++            );
++        }
+     }
+ 
+     /// A value decodes to what its decoder makes of it, with the bytes it came from; one that does
+diff --git a/crates/core/src/multipart/commit.rs b/crates/core/src/multipart/commit.rs
+index 1742b63..911db0f 100644
+--- a/crates/core/src/multipart/commit.rs
++++ b/crates/core/src/multipart/commit.rs
+@@ -1511,8 +1511,11 @@ async fn lost_commit(
+         .await
+         .map_err(fault)?;
+     // With nothing in doubt only the last session read decides, so what this first session read
+-    // found is passed over. After an unknown outcome `settle` makes the same four reads.
+-    store.get(&session_key).await.map_err(fault)?;
++    // found is passed over, a value the store refuses as too large to read included. After an
++    // unknown outcome `settle` makes the same four reads.
++    metadata::value_at(store, &session_key)
++        .await
++        .map_err(fault)?;
+     let slot = store.get(attempt.slot_key()).await.map_err(fault)?;
+     let last = store.get(&session_key).await.map_err(fault)?;
+     // A changed part key is another writer's record only if it decodes (ADR-0045).
+diff --git a/crates/core/src/multipart/create.rs b/crates/core/src/multipart/create.rs
+index 0bf3b00..9d20034 100644
+--- a/crates/core/src/multipart/create.rs
++++ b/crates/core/src/multipart/create.rs
+@@ -418,11 +418,15 @@ pub async fn create_session(
+         };
+         let current = pinned.get_or_insert(current).clone();
+ 
+-        // The ledger, against its stored limit and its stored profile.
++        // The ledger, against its stored limit and its stored profile. One the store refuses as
++        // too large to read is torn, as one that does not decode is.
+         let prior = match view.ledger {
+             None => None,
+-            Some(bytes) => match decode_admission_record(&bytes) {
+-                Ok(record) => Some((bytes, record)),
++            Some(found) => match found.into_bytes("mpuctl").and_then(|bytes| {
++                let record = decode_admission_record(&bytes)?;
++                Ok((bytes, record))
++            }) {
++                Ok(read) => Some(read),
+                 Err(torn) => return finish(store, &identity, doubt, Ending::Ledger(torn)).await,
+             },
+         };
+@@ -652,7 +656,7 @@ async fn finish(
+ struct View {
+     session: Option<StoredValue>,
+     group: Option<StoredValue>,
+-    ledger: Option<Bytes>,
++    ledger: Option<StoredValue>,
+     /// The bucket as a write pins it: `None` when it has no record or a delete holds it.
+     bucket: Option<metadata::BucketPin>,
+ }
+@@ -669,7 +673,7 @@ impl View {
+         Ok(Self {
+             session: value_at(store, &identity.session_key).await?,
+             group: value_at(store, &identity.group_key).await?,
+-            ledger: store.get(MPUCTL_KEY).await?,
++            ledger: value_at(store, MPUCTL_KEY).await?,
+             bucket: metadata::BucketPin::read(store, bucket).await?,
+         })
+     }
+diff --git a/crates/core/src/multipart/stage.rs b/crates/core/src/multipart/stage.rs
+index bb15503..aace0c0 100644
+--- a/crates/core/src/multipart/stage.rs
++++ b/crates/core/src/multipart/stage.rs
+@@ -223,7 +223,7 @@ use super::{
+     UploadId, UploadPartAnswer, MAX_BATCH_OPS, MAX_SLOT_INDEX,
+ };
+ use crate::erasure::ErasureError;
+-use crate::metadata::{self, ChunkRef, EcScheme};
++use crate::metadata::{self, value_at, ChunkRef, EcScheme, StoredValue};
+ use crate::placement::{select_distinct_domains, SelectorError, Topology};
+ use crate::write::encode_chunk;
+ 
+@@ -1116,6 +1116,12 @@ async fn read_session(store: &impl MetadataStore, upload_id: &UploadId) -> Resul
+     judge_session(found).map_err(Stop::Record)
+ }
+ 
++/// Whether a read found exactly `bytes`. A value the store refused as too large to read never is
++/// ([`StoredValue::is`]).
++fn holds(found: Option<&StoredValue>, bytes: &[u8]) -> bool {
++    found.is_some_and(|found| found.is(bytes))
++}
++
+ /// Every D server with a drain record, whatever its value, one the store refuses as too large to
+ /// read included: `require_absent` tests presence.
+ async fn draining(store: &impl MetadataStore) -> Result<BTreeSet<DServerId>, BoxError> {
+@@ -1703,19 +1709,21 @@ impl Footprint {
+                 None => {
+                     // Settle from the slot: a renewal puts a slot value no batch that landed
+                     // before it put, and two rounds that put the same value put the same bytes
+-                    // everywhere.
+-                    let found = store
+-                        .get(&self.slot_key)
++                    // everywhere. A slot the store refuses as too large to read settles it as one
++                    // that does not decode does: it is not the bytes a round put, nor the bytes
++                    // this attempt last put, which every round required.
++                    let found = value_at(store, &self.slot_key)
+                         .await
+                         .map_err(|fault| doubt.end(&self.upload_id, Stop::Store(fault)))?;
+                     if let Some(at) = sent
+                         .iter()
+-                        .position(|sent| found.as_ref() == Some(&sent.slot))
++                        .position(|sent| holds(found.as_ref(), &sent.slot))
+                     {
+                         (sent.swap_remove(at), None)
+                     } else {
+                         doubt.settle();
+-                        let Some(moved) = self.reconcile(store, found, doubt).await? else {
++                        let Some(moved) = self.reconcile(store, found.as_ref(), doubt).await?
++                        else {
+                             continue;
+                         };
+                         // A round whose outcome was unknown may have landed after the slot read
+@@ -1724,13 +1732,13 @@ impl Footprint {
+                         let again = if sent.is_empty() {
+                             None
+                         } else {
+-                            store
+-                                .get(&self.slot_key)
++                            value_at(store, &self.slot_key)
+                                 .await
+                                 .map_err(|fault| doubt.end(&self.upload_id, Stop::Store(fault)))?
+                         };
+-                        let adopted =
+-                            again.and_then(|again| sent.iter().position(|sent| sent.slot == again));
++                        let adopted = sent
++                            .iter()
++                            .position(|sent| holds(again.as_ref(), &sent.slot));
+                         match adopted {
+                             Some(at) => (sent.swap_remove(at), Some(moved)),
+                             None => {
+@@ -1786,12 +1794,13 @@ impl Footprint {
+     /// as `found`. A session that moved is returned, for the caller to settle any doubtful batch
+     /// by one more read of that batch's own record before it calls [`Self::moved_on`]: such a
+     /// batch may have landed before the session moved. A slot that is not the bytes this attempt
+-    /// last put, under an unchanged session, is [`Stop::SlotLost`]. Anything else (`None`) is a
+-    /// loss no read explains, and the caller retries.
++    /// last put, one the store refuses as too large to read included, is [`Stop::SlotLost`] under
++    /// an unchanged session. Anything else (`None`) is a loss no read explains, and the caller
++    /// retries.
+     async fn reconcile(
+         &mut self,
+         store: &impl MetadataStore,
+-        found: Option<Bytes>,
++        found: Option<&StoredValue>,
+         doubt: &mut Doubt,
+     ) -> Result<Option<Session>, Halt> {
+         let now = store
+@@ -1803,7 +1812,7 @@ impl Footprint {
+                 .map(Some)
+                 .map_err(|err| doubt.end(&self.upload_id, Stop::Record(err)).into());
+         }
+-        if found.as_ref() != Some(&self.slot) {
++        if !holds(found, &self.slot) {
+             // Nothing is in doubt: every doubtful batch required the slot bytes that are gone.
+             return Err(self
+                 .stop(Stop::SlotLost {
+@@ -2362,24 +2371,22 @@ impl<'r> Stager<'r> {
+                 return Err(doubt.end(upload_id, taken).into());
+             }
+             doubt.settle();
+-            let slot = store
+-                .get(&self.footprint.slot_key)
++            // A slot or an entry the store refuses as too large to read settles a batch as one that
++            // does not decode does: it is not the bytes a batch of this attempt put, and a slot that
++            // is not the bytes this attempt last put lets none that required them land.
++            let slot = value_at(store, &self.footprint.slot_key)
+                 .await
+                 .map_err(|fault| doubt.end(upload_id, Stop::Store(fault)))?;
+-            if sent
+-                .iter()
+-                .any(|intent| slot.as_ref() == Some(&intent.slot))
+-            {
++            if sent.iter().any(|intent| holds(slot.as_ref(), &intent.slot)) {
+                 // Only a batch of this attempt puts that slot value: one landed after the entry
+                 // read above. Settle it from the entry, read again; two rounds can put the same
+                 // slot value with different placements, and only the entry tells them apart.
+-                let again = store
+-                    .get(&key)
++                let again = value_at(store, &key)
+                     .await
+                     .map_err(|fault| doubt.end(upload_id, Stop::Store(fault)))?;
+                 if let Some(at) = sent
+                     .iter()
+-                    .position(|intent| again.as_ref() == Some(&intent.owned.bytes))
++                    .position(|intent| holds(again.as_ref(), &intent.owned.bytes))
+                 {
+                     return Ok(self.adopt(sent.swap_remove(at)));
+                 }
+@@ -2388,19 +2395,22 @@ impl<'r> Stager<'r> {
+                 let lost = Stop::EntryLost { key: lossy(&key) };
+                 return Err(self.footprint.stop(lost).into());
+             }
+-            let Some(moved) = self.footprint.reconcile(store, slot, &mut doubt).await? else {
++            let Some(moved) = self
++                .footprint
++                .reconcile(store, slot.as_ref(), &mut doubt)
++                .await?
++            else {
+                 continue;
+             };
+             if !sent.is_empty() {
+                 // A round whose outcome was unknown may have landed after the entry read and
+                 // before the session moved: read the entry again before letting the doubt go.
+-                let again = store
+-                    .get(&key)
++                let again = value_at(store, &key)
+                     .await
+                     .map_err(|fault| doubt.end(upload_id, Stop::Store(fault)))?;
+                 if let Some(at) = sent
+                     .iter()
+-                    .position(|intent| again.as_ref() == Some(&intent.owned.bytes))
++                    .position(|intent| holds(again.as_ref(), &intent.owned.bytes))
+                 {
+                     // Under a session no longer `Open` this is the refusal, and no fragment of
+                     // the chunk is written.
+diff --git a/crates/core/tests/oversized_value_readers.rs b/crates/core/tests/oversized_value_readers.rs
+index 9f025f7..9200f76 100644
+--- a/crates/core/tests/oversized_value_readers.rs
++++ b/crates/core/tests/oversized_value_readers.rs
+@@ -16,8 +16,8 @@
+ //! ([`Leg::refuses`]), so nothing here changes when redb starts to refuse.
+ //!
+ //! Where a reader stops on both, the first may report the store's own error and the second the
+-//! damaged record. Three cases meet that: a read **by name** whose root is oversized, a create whose
+-//! admission ledger is, and a part commit in doubt whose session stays oversized.
++//! damaged record. Two cases meet that: a read **by name** whose root is oversized, and a part commit
++//! in doubt whose session stays oversized.
+ //!
+ //! A multipart verb whose commit is **in doubt**, or lost, reads its records again to settle what
+ //! became of it. A damaged record settles that as far as one can, so a refused one has to as well:
+@@ -1352,7 +1352,7 @@ mod cases {
+         let stopped = create(&store).expect_err("the ledger cannot be read");
+         store.assert_spent();
+         assert!(
+-            matches!(stopped, CreateError::Store(_) | CreateError::Ledger(_)),
++            matches!(&stopped, CreateError::Ledger(torn) if is_malformed(torn, "mpuctl")),
+             "{stopped:?}"
+         );
+     }
+diff --git a/crates/core/tests/refused_value_outcomes.rs b/crates/core/tests/refused_value_outcomes.rs
+new file mode 100644
+index 0000000..c64489a
+--- /dev/null
++++ b/crates/core/tests/refused_value_outcomes.rs
+@@ -0,0 +1,627 @@
++//! Issue #1312: a value the store **refuses** as past the value ceiling and a value it returns but
++//! nothing **decodes** are the same damage, so a part commit, the staging of a part and a create
++//! each give one outcome for both.
++//!
++//! Every case runs twice over the same rows, among them a value of 100,001 bytes that does not
++//! decode either, and states its outcome once:
++//!
++//! * [`Refusing`], redb behind a wrapper that raises [`ValueCeilingExceeded`] for such a value;
++//! * plain in-memory redb, which hands the value over (or, once it holds the ceiling itself,
++//!   refuses it).
++//!
++//! The reads under test follow a batch that did not land, so [`Changing`] scripts one commit's
++//! answer and lands the damage at that commit or right after a later read. The other readers of
++//! such a value are in `oversized_value_readers.rs`; the bucket delete's cases are beside its code
++//! (`crates/server/src/container_delete.rs`).
++
++#![forbid(unsafe_code)]
++
++use std::collections::VecDeque;
++use std::future::Future;
++use std::sync::Mutex;
++
++use async_trait::async_trait;
++use bytes::Bytes;
++use pollster::block_on;
++use wyrd_core::metadata::{bucket_key, decode, EcScheme, SegmentNonce};
++use wyrd_core::multipart::commit::upload_part;
++use wyrd_core::multipart::create::{create_session, CreateError, CreateRequest, CreateRuntime};
++use wyrd_core::multipart::stage::{
++    stage_part, RenewOutcome, StageClock, StageError, StageOutcome, StageRequest, StageRuntime,
++    Stop,
++};
++use wyrd_core::multipart::{
++    mpu_key, part_key, sidx_key, slot_key, AttemptId, Budget, CreateOutcome, PartNumber,
++    RecordError, Refusal, SlotIndex, UploadId, UploadPartOutcome, MPUCTL_KEY,
++};
++use wyrd_core::placement::Topology;
++use wyrd_metadata_redb::RedbMetadataStore;
++use wyrd_traits::{
++    BoxError, ChunkId, ChunkStore, CommitOutcome, CommitUnknownResult, FragmentId, Health,
++    MetadataStore, OversizedValue, PlacementChunkStore, Result, ScanPage, ValueCeilingExceeded,
++    WriteBatch,
++};
++
++/// The ceiling, spelled out so that a change to the shipped constant fails here.
++const CEILING: usize = 100_000;
++const _: () = assert!(CEILING == wyrd_traits::MAX_VALUE_BYTES);
++
++/// One byte past the ceiling, and no record of any namespace.
++fn oversized() -> Bytes {
++    Bytes::from(vec![b'x'; CEILING + 1])
++}
++
++// ─────────────────────────────── the two stores ───────────────────────────────
++
++/// A store one leg of a case runs on. Rows are planted on the redb store itself.
++trait Leg: MetadataStore + Sized {
++    fn over(redb: RedbMetadataStore) -> Self;
++    fn redb(&self) -> &RedbMetadataStore;
++}
++
++impl Leg for RedbMetadataStore {
++    fn over(redb: RedbMetadataStore) -> Self {
++        redb
++    }
++
++    fn redb(&self) -> &RedbMetadataStore {
++        self
++    }
++}
++
++/// redb, returning no value past the ceiling: a read that meets one is refused with the typed
++/// error, carrying the rows it would have returned beside it.
++struct Refusing(RedbMetadataStore);
++
++impl Leg for Refusing {
++    fn over(redb: RedbMetadataStore) -> Self {
++        Self(redb)
++    }
++
++    fn redb(&self) -> &RedbMetadataStore {
++        &self.0
++    }
++}
++
++/// `rows` and their cursor, or the refusal of the read that met them.
++fn refuse_oversized(rows: Vec<(Vec<u8>, Bytes)>, next: Option<Vec<u8>>) -> Result<ScanPage> {
++    let (oversized, admissible): (Vec<_>, Vec<_>) = rows
++        .into_iter()
++        .partition(|(_, value)| value.len() > CEILING);
++    if oversized.is_empty() {
++        return Ok((admissible, next));
++    }
++    let oversized = oversized.into_iter().map(|(key, value)| OversizedValue {
++        key,
++        bytes: value.len(),
++    });
++    Err(Box::new(ValueCeilingExceeded {
++        ceiling: CEILING,
++        oversized: oversized.collect(),
++        admissible,
++        next,
++    }))
++}
++
++#[async_trait]
++impl MetadataStore for Refusing {
++    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
++        let Some(value) = self.0.get(key).await? else {
++            return Ok(None);
++        };
++        let (mut row, _) = refuse_oversized(vec![(key.to_vec(), value)], None)?;
++        Ok(row.pop().map(|(_, value)| value))
++    }
++
++    async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
++        refuse_oversized(self.0.scan(prefix).await?, None).map(|(rows, _)| rows)
++    }
++
++    async fn scan_page(
++        &self,
++        prefix: &[u8],
++        after: Option<&[u8]>,
++        limit: usize,
++    ) -> Result<ScanPage> {
++        let (rows, next) = self.0.scan_page(prefix, after, limit).await?;
++        refuse_oversized(rows, next)
++    }
++
++    async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
++        self.0.commit(batch).await
++    }
++}
++
++/// When a change lands: at the scripted commit, or right after the answer to the next `get` of a
++/// key once every change before it has landed.
++enum When {
++    Now,
++    AfterGetOf(Vec<u8>),
++}
++
++/// A leg on which one commit, the first that puts `key`, is answered with `answer` while
++/// `changes`, made from its batch, land instead of it.
++struct Changing<'a, S> {
++    leg: &'a S,
++    script: Mutex<Option<Script>>,
++    later: Mutex<VecDeque<(Vec<u8>, WriteBatch)>>,
++}
++
++struct Script {
++    key: Vec<u8>,
++    answer: Result<CommitOutcome>,
++    changes: fn(WriteBatch) -> Vec<(When, WriteBatch)>,
++}
++
++impl<'a, S: Leg> Changing<'a, S> {
++    fn at_commit(
++        leg: &'a S,
++        key: Vec<u8>,
++        answer: Result<CommitOutcome>,
++        changes: fn(WriteBatch) -> Vec<(When, WriteBatch)>,
++    ) -> Self {
++        Self {
++            leg,
++            script: Mutex::new(Some(Script {
++                key,
++                answer,
++                changes,
++            })),
++            later: Mutex::default(),
++        }
++    }
++
++    /// Everything scripted happened, so the call went through the window the case is about.
++    fn assert_spent(&self) {
++        assert!(self.script.lock().unwrap().is_none());
++        assert!(self.later.lock().unwrap().is_empty());
++    }
++}
++
++#[async_trait]
++impl<S: Leg> MetadataStore for Changing<'_, S> {
++    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
++        let answer = self.leg.get(key).await;
++        let mut later = self.later.lock().unwrap();
++        if later.front().is_some_and(|(after, _)| after == key) {
++            let (_, change) = later.pop_front().unwrap();
++            land(self.leg, change);
++        }
++        answer
++    }
++
++    async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
++        self.leg.scan(prefix).await
++    }
++
++    async fn scan_page(
++        &self,
++        prefix: &[u8],
++        after: Option<&[u8]>,
++        limit: usize,
++    ) -> Result<ScanPage> {
++        self.leg.scan_page(prefix, after, limit).await
++    }
++
++    async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
++        let script = self
++            .script
++            .lock()
++            .unwrap()
++            .take_if(|script| batch.puts.iter().any(|(key, _)| *key == script.key));
++        let Some(script) = script else {
++            return self.leg.commit(batch).await;
++        };
++        for (when, change) in (script.changes)(batch) {
++            match when {
++                When::Now => land(self.leg, change),
++                When::AfterGetOf(key) => self.later.lock().unwrap().push_back((key, change)),
++            }
++        }
++        script.answer
++    }
++}
++
++/// A commit's unknown outcome: the batch may still land.
++fn unknown() -> Result<CommitOutcome> {
++    Err(Box::new(CommitUnknownResult {
++        backend: "scripted",
++        code: None,
++        detail: "scripted unknown outcome".into(),
++        may_still_commit: true,
++    }))
++}
++
++fn land(leg: &impl Leg, batch: WriteBatch) {
++    assert_eq!(
++        block_on(leg.redb().commit(batch)).unwrap(),
++        CommitOutcome::Committed
++    );
++}
++
++/// A store holding exactly `rows`.
++fn holding<S: Leg>(rows: impl IntoIterator<Item = (Vec<u8>, Bytes)>) -> S {
++    let leg = S::over(RedbMetadataStore::in_memory().unwrap());
++    let batch = rows
++        .into_iter()
++        .fold(WriteBatch::new(), |batch, (key, value)| {
++            batch.put(key, value)
++        });
++    land(&leg, batch);
++    leg
++}
++
++/// Each case as two tests, one per store.
++macro_rules! on_both_stores {
++    ($($case:ident)*) => {$(
++        mod $case {
++            #[test]
++            fn on_a_store_that_refuses_the_value() {
++                let leg: super::Refusing = super::holding([(b"k".to_vec(), super::oversized())]);
++                let read = super::block_on(super::MetadataStore::get(&leg, b"k"));
++                assert!(read.unwrap_err().is::<super::ValueCeilingExceeded>());
++                super::cases::$case::<super::Refusing>();
++            }
++
++            #[test]
++            fn on_plain_redb() {
++                super::cases::$case::<super::RedbMetadataStore>();
++            }
++        }
++    )*};
++}
++
++on_both_stores! {
++    a_part_commit_passes_over_a_session_oversized_only_at_the_first_read
++    an_oversized_slot_under_a_deleted_session_is_the_sessions_answer
++    an_oversized_slot_under_an_unchanged_session_is_a_lost_slot
++    an_entry_oversized_after_its_batch_landed_is_a_lost_entry
++    an_entry_oversized_after_the_session_moved_is_the_sessions_answer
++    a_create_without_a_bucket_is_refused_past_an_oversized_ledger
++    a_create_stops_on_an_oversized_ledger_and_writes_nothing
++}
++
++// ─────────────────────────────── fixtures ───────────────────────────────
++
++const BUCKET: &str = "photos";
++const T0: u64 = 1_000_000;
++
++/// Mints one identity, always the same; waits for nothing.
++struct Minting;
++
++impl CreateRuntime for Minting {
++    fn mint(&mut self) -> (UploadId, SegmentNonce) {
++        (upload(), SegmentNonce::new("5a".repeat(16)).unwrap())
++    }
++
++    fn jitter(&mut self) -> u64 {
++        0
++    }
++
++    fn wait(&mut self, _millis: u64) -> impl Future<Output = ()> + Send {
++        std::future::ready(())
++    }
++}
++
++/// Create a session in [`BUCKET`].
++fn create(store: &impl MetadataStore) -> std::result::Result<CreateOutcome, CreateError> {
++    let profile: Budget = decode(
++        br#"{"w_ref":16,"max_part_chunks":1,"max_parts_per_session":1,"max_inflight_parts":1,"max_staged_chunks":1}"#,
++    )
++    .unwrap();
++    let request = CreateRequest {
++        bucket: BUCKET,
++        parent: 0,
++        object: "photos/object",
++        content_type: None,
++        created_at_millis: T0,
++        clock_source: "wall",
++    };
++    block_on(create_session(store, &profile, &request, &mut Minting))
++}
++
++/// The record of [`BUCKET`].
++fn bucket() -> (Vec<u8>, Bytes) {
++    let record = br#"{"name":"photos","created_at_millis":1}"#;
++    (bucket_key(BUCKET), Bytes::from_static(record))
++}
++
++/// A store with [`BUCKET`] in it and one upload into it, [`upload`].
++fn uploading<S: Leg>() -> S {
++    let leg: S = holding([bucket()]);
++    let created = create(&leg).unwrap();
++    assert!(
++        matches!(&created, CreateOutcome::Created { upload_id } if *upload_id == upload()),
++        "{created:?}"
++    );
++    leg
++}
++
++fn upload() -> UploadId {
++    UploadId::new("01".repeat(16)).unwrap()
++}
++
++fn part_number() -> PartNumber {
++    PartNumber::new(1).unwrap()
++}
++
++/// The upload's session.
++fn session() -> Vec<u8> {
++    mpu_key(&upload())
++}
++
++/// The slot of the one attempt a case makes.
++fn slot() -> Vec<u8> {
++    slot_key(&upload(), SlotIndex::new(0).unwrap())
++}
++
++/// The owned entry of the attempt's one chunk.
++fn entry() -> Vec<u8> {
++    sidx_key(&upload(), part_number(), 1)
++}
++
++/// The part it uploads.
++fn part() -> Vec<u8> {
++    part_key(&upload(), part_number())
++}
++
++/// A clock that stands still, a timer that never fires, and chunks 1, 2 and so on.
++struct Staging(ChunkId);
++
++impl StageClock for Staging {
++    fn now_millis(&self) -> u64 {
++        T0
++    }
++}
++
++impl StageRuntime for Staging {
++    fn next_chunk_id(&mut self) -> ChunkId {
++        self.0 += 1;
++        self.0
++    }
++
++    fn wait(&self, _millis: u64) -> impl Future<Output = ()> + Send {
++        std::future::pending()
++    }
++}
++
++/// D servers that accept every fragment.
++struct Fleet;
++
++#[async_trait]
++impl ChunkStore for Fleet {
++    async fn put_fragment(&self, _: FragmentId, _: Bytes, _: Option<u64>) -> Result<()> {
++        Err("a staged write must address a D server".into())
++    }
++
++    async fn get_fragment(&self, _: FragmentId) -> Result<Option<Bytes>> {
++        Ok(None)
++    }
++
++    async fn list_fragments(&self) -> Result<Vec<FragmentId>> {
++        Ok(Vec::new())
++    }
++
++    async fn delete_fragment(&self, _: FragmentId) -> Result<()> {
++        Ok(())
++    }
++
++    async fn health(&self) -> Result<Health> {
++        Ok(Health::Healthy)
++    }
++}
++
++#[async_trait]
++impl PlacementChunkStore for Fleet {
++    async fn put_fragment_at(&self, _: u64, _: FragmentId, _: Bytes, _: Option<u64>) -> Result<()> {
++        Ok(())
++    }
++}
++
++/// `run` over the request for the one attempt a case makes, at a part of one chunk.
++fn attempting<T>(run: impl FnOnce(&StageRequest<'_>) -> T) -> T {
++    let mut topology = Topology::default();
++    topology.register(0, "d0".to_owned());
++    run(&StageRequest {
++        upload_id: &upload(),
++        part_number: part_number(),
++        attempt_id: &AttemptId::new("02".repeat(16)).unwrap(),
++        max_inflight_parts: 1,
++        lease_ttl_millis: 10_000,
++        chunk_size: 64,
++        scheme: EcScheme::None,
++        topology: &topology,
++        write_window_millis: 3_000,
++        max_part_chunks: 1,
++        body_idle_millis: 1_000_000,
++    })
++}
++
++fn body() -> impl futures_util::Stream<Item = Result<Bytes>> + Unpin {
++    futures_util::stream::iter([Ok::<_, BoxError>(Bytes::from_static(b"part one"))])
++}
++
++fn stage(store: &impl MetadataStore) -> std::result::Result<StageOutcome, Box<StageError>> {
++    attempting(|request| {
++        let mut runtime = Staging(0);
++        block_on(stage_part(store, &Fleet, &mut runtime, request, body())).map_err(Box::new)
++    })
++}
++
++/// How staging ended, short of a staged part.
++#[derive(Debug)]
++enum Ended {
++    Refused(Refusal),
++    /// With nothing in doubt.
++    Stopped(Stop),
++}
++
++fn stopped(err: StageError) -> Ended {
++    match err {
++        StageError::Stopped { cause, .. } => Ended::Stopped(cause),
++        StageError::InDoubt(doubt) => panic!("nothing should be in doubt: {doubt:?}"),
++    }
++}
++
++/// Stage the part, whose intent's outcome is unknown while `changes` land instead of it.
++fn after_an_unknown_intent<S: Leg>(changes: fn(WriteBatch) -> Vec<(When, WriteBatch)>) -> Ended {
++    let leg: S = uploading();
++    let store = Changing::at_commit(&leg, entry(), unknown(), changes);
++    let answer = stage(&store);
++    store.assert_spent();
++    match answer {
++        Ok(StageOutcome::Refused(refusal)) => Ended::Refused(refusal),
++        Ok(staged) => panic!("the intent did not land: {staged:?}"),
++        Err(err) => stopped(*err),
++    }
++}
++
++/// Stage the part, then renew its leases; the renewal's outcome is unknown while `changes` land
++/// instead of it.
++fn after_an_unknown_renewal<S: Leg>(changes: fn(WriteBatch) -> Vec<(When, WriteBatch)>) -> Ended {
++    let leg: S = uploading();
++    let StageOutcome::Staged(mut staged) = stage(&leg).unwrap() else {
++        panic!("the part stages on an undamaged store");
++    };
++    let store = Changing::at_commit(&leg, slot(), unknown(), changes);
++    let answer = block_on(staged.renew(&store, &Staging(0), 1_000));
++    store.assert_spent();
++    match answer {
++        Ok(RenewOutcome::Refused(refusal)) => Ended::Refused(refusal),
++        Ok(covered) => panic!("the renewal did not land: {covered:?}"),
++        Err(err) => stopped(err),
++    }
++}
++
++// ─────────────────────────────── the cases ───────────────────────────────
++
++mod cases {
++    use super::*;
++
++    /// (a) The commit lost, and the session is oversized only at the first read that follows. That
++    /// read decides nothing, so the part commits once the later reads explain no conflict.
++    pub fn a_part_commit_passes_over_a_session_oversized_only_at_the_first_read<S: Leg>() {
++        let leg: S = uploading();
++        let store = Changing::at_commit(&leg, part(), Ok(CommitOutcome::Conflict), |lost| {
++            // The bytes the commit required, which repair the session.
++            let open = lost.preconditions.iter().find_map(|required| {
++                (required.key == session()).then(|| required.expected.clone().unwrap())
++            });
++            vec![
++                (When::Now, WriteBatch::new().put(session(), oversized())),
++                (
++                    When::AfterGetOf(session()),
++                    WriteBatch::new().put(session(), open.expect("the session is required")),
++                ),
++            ]
++        });
++        let outcome = attempting(|request| {
++            let mut runtime = Staging(0);
++            block_on(upload_part(&store, &Fleet, &mut runtime, request, body())).map_err(Box::new)
++        });
++        store.assert_spent();
++        assert!(
++            matches!(outcome, Ok(UploadPartOutcome::Committed { .. })),
++            "{outcome:?}"
++        );
++    }
++
++    /// (b) The batch did not land: the slot is not what it put, and none can land now that the
++    /// session it required is gone. So the session's answer stands, and nothing is in doubt.
++    pub fn an_oversized_slot_under_a_deleted_session_is_the_sessions_answer<S: Leg>() {
++        for after in [after_an_unknown_intent::<S>, after_an_unknown_renewal::<S>] {
++            let ended = after(|_| {
++                let change = WriteBatch::new().put(slot(), oversized()).delete(session());
++                vec![(When::Now, change)]
++            });
++            assert!(
++                matches!(ended, Ended::Refused(Refusal::NoSuchUpload)),
++                "{ended:?}"
++            );
++        }
++    }
++
++    /// (b) With the session unchanged the attempt has lost its slot, and that alone settles the
++    /// batch: it required the slot's bytes.
++    pub fn an_oversized_slot_under_an_unchanged_session_is_a_lost_slot<S: Leg>() {
++        for after in [after_an_unknown_intent::<S>, after_an_unknown_renewal::<S>] {
++            let ended = after(|_| vec![(When::Now, WriteBatch::new().put(slot(), oversized()))]);
++            assert!(
++                matches!(&ended, Ended::Stopped(Stop::SlotLost { key }) if key.as_bytes() == slot()),
++                "{ended:?}"
++            );
++        }
++    }
++
++    /// (c) The intent lands after the first read of its entry, so the slot shows it, and the entry
++    /// is oversized when it is read again.
++    pub fn an_entry_oversized_after_its_batch_landed_is_a_lost_entry<S: Leg>() {
++        let ended = after_an_unknown_intent::<S>(|intent| {
++            vec![
++                (When::AfterGetOf(entry()), intent),
++                (
++                    When::AfterGetOf(slot()),
++                    WriteBatch::new().put(entry(), oversized()),
++                ),
++            ]
++        });
++        assert!(
++            matches!(&ended, Ended::Stopped(Stop::EntryLost { key }) if key.as_bytes() == entry()),
++            "{ended:?}"
++        );
++    }
++
++    /// (c) The intent did not land and the session is gone. The entry, read once more after that,
++    /// is oversized: not what the intent put, so the session's answer stands.
++    pub fn an_entry_oversized_after_the_session_moved_is_the_sessions_answer<S: Leg>() {
++        let ended = after_an_unknown_intent::<S>(|_| {
++            vec![
++                (When::Now, WriteBatch::new().delete(session())),
++                (
++                    When::AfterGetOf(slot()),
++                    WriteBatch::new().put(entry(), oversized()),
++                ),
++            ]
++        });
++        assert!(
++            matches!(ended, Ended::Refused(Refusal::NoSuchUpload)),
++            "{ended:?}"
++        );
++    }
++
++    /// The create left the oversized ledger as it was, and no session beside it.
++    fn assert_nothing_written(leg: &impl Leg) {
++        for prefix in [&b"mpu:"[..], b"seggrp:"] {
++            assert_eq!(block_on(leg.redb().scan(prefix)).unwrap(), []);
++        }
++        land(leg, WriteBatch::new().require(MPUCTL_KEY, oversized()));
++    }
++
++    /// (d) The bucket is judged before the ledger, so a create without one says so.
++    pub fn a_create_without_a_bucket_is_refused_past_an_oversized_ledger<S: Leg>() {
++        let leg: S = holding([(MPUCTL_KEY.to_vec(), oversized())]);
++        let outcome = create(&leg);
++        assert!(
++            matches!(outcome, Ok(CreateOutcome::Refused(Refusal::NoSuchBucket))),
++            "{outcome:?}"
++        );
++        assert_nothing_written(&leg);
++    }
++
++    /// (d) With the bucket there, the create stops on the ledger as on any torn one.
++    pub fn a_create_stops_on_an_oversized_ledger_and_writes_nothing<S: Leg>() {
++        let leg: S = holding([bucket(), (MPUCTL_KEY.to_vec(), oversized())]);
++        let outcome = create(&leg);
++        assert!(
++            matches!(
++                outcome,
++                Err(CreateError::Ledger(RecordError::MalformedRecordValue {
++                    namespace: "mpuctl",
++                    ..
++                }))
++            ),
++            "{outcome:?}"
++        );
++        assert_nothing_written(&leg);
++    }
++}
+diff --git a/crates/server/src/container_delete.rs b/crates/server/src/container_delete.rs
+index 54820f0..4bc126f 100644
+--- a/crates/server/src/container_delete.rs
++++ b/crates/server/src/container_delete.rs
+@@ -49,8 +49,9 @@
+ //! # A step that fails
+ //!
+ //! A step that fails after the fence may have landed (a store error, a commit whose outcome the
+-//! store cannot report, a session record that does not decode) cleans up before the error is
+-//! answered, and the cleanup must not end while a fence of this delete can still appear.
++//! store cannot report, a session record that does not decode or that the store refuses to return)
++//! cleans up before the error is answered, and the cleanup must not end while a fence of this
++//! delete can still appear.
+ //!
+ //! * **The take itself failed.** It may have landed, and it may land later still: a distributed
+ //!   store may apply a batch after it answered `CommitUnknownResult { may_still_commit: true }`
+@@ -200,8 +201,9 @@ fn expired(taken_millis: u64, now: u64) -> bool {
+ 
+ /// Whether the bucket `name` is empty (module doc): no dirent under the bucket's prefix, and no
+ /// `Open` or `Completing` session on a key in it. A session key or record that does not decode is
+-/// an error, never skipped (ADR-0045): the bucket is not judged empty past a session it cannot
+-/// read.
++/// an error, never skipped (ADR-0045), and so is a record the store refuses to return: the bucket
++/// is not judged empty past a session it cannot read. The sessions are judged in key order, so a
++/// live one before it answers first.
+ async fn is_empty(meta: &impl MetadataStore, name: &str) -> Result<bool> {
+     let in_bucket = format!("{name}/");
+     // One bounded page: a dirent is enough to keep the bucket, however many there are, and
+@@ -221,7 +223,7 @@ async fn is_empty(meta: &impl MetadataStore, name: &str) -> Result<bool> {
+     if occupied {
+         return Ok(false);
+     }
+-    for (key, value) in meta.scan(MPU_PREFIX).await? {
++    for (key, value) in metadata::rows_under(meta, MPU_PREFIX).await? {
+         let torn = |reason: &dyn std::fmt::Display| -> BoxError {
+             format!(
+                 "delete bucket {name}: the session record at {} is invalid: {reason}",
+@@ -230,7 +232,9 @@ async fn is_empty(meta: &impl MetadataStore, name: &str) -> Result<bool> {
+             .into()
+         };
+         parse_mpu_key(&key).map_err(|err| torn(&err))?;
+-        let session = decode_session_record(&value).map_err(|err| torn(&err))?;
++        let session = value
++            .decoded(decode_session_record)
++            .map_err(|reason| torn(&reason))?;
+         if session.parent() != ROOT || !session.object().starts_with(&in_bucket) {
+             continue;
+         }
+@@ -334,6 +338,7 @@ async fn release_then(
+ mod tests {
+     use super::*;
+     use crate::tests::{oversized, refusal, Failing, Refusing};
++    use wyrd_core::multipart::{mpu_key, UploadId};
+     use wyrd_traits::WriteBatch;
+ 
+     #[test]
+@@ -379,6 +384,119 @@ mod tests {
+         }
+     }
+ 
++    /// The key of an upload session, `n` its place in key order.
++    fn session_key(n: u8) -> Vec<u8> {
++        mpu_key(&UploadId::new(format!("{n:032x}")).unwrap())
++    }
++
++    /// An `Open` session on a key of `photos`.
++    fn live_upload() -> Bytes {
++        let session = Bytes::from_static(
++            br#"{"parent":0,"object":"photos/cat","created_at_millis":1,"clock_source":"wall","segment_nonce":"0123456789abcdef0123456789abcdef","epoch":0,"attempts":0,"state":{"kind":"Open"}}"#,
++        );
++        assert_eq!(decode_session_record(&session).unwrap().parent(), ROOT);
++        session
++    }
++
++    /// The answer of a delete of `photos`, which left no fence.
++    fn deleted_without_a_fence(meta: &impl MetadataStore) -> Result<ContainerDeleteAnswer> {
++        let answer = pollster::block_on(delete_held(meta, NAME));
++        let fence = pollster::block_on(meta.get(&metadata::bucket_fence_key(NAME)));
++        assert_eq!(fence.unwrap(), None, "{answer:?}");
++        answer
++    }
++
++    /// The answers of a delete of `photos` beside `sessions`, on a store that refuses an oversized
++    /// value and on plain redb. Neither left a fence.
++    fn on_both_stores(sessions: &[(Vec<u8>, Bytes)]) -> [Result<ContainerDeleteAnswer>; 2] {
++        let store = || bucket_and(sessions.iter().cloned());
++        [
++            deleted_without_a_fence(&store()),
++            deleted_without_a_fence(&store().redb),
++        ]
++    }
++
++    /// #1312: the sessions are judged in key order, so a live upload keeps the bucket though a
++    /// session after it is refused, as it does though that one does not decode.
++    #[test]
++    fn a_live_upload_before_a_session_the_store_refuses_keeps_the_bucket() {
++        let sessions = [
++            (session_key(1), live_upload()),
++            (session_key(2), oversized()),
++        ];
++        for answer in on_both_stores(&sessions) {
++            assert_eq!(answer.unwrap(), ContainerDeleteAnswer::NotEmpty);
++        }
++    }
++
++    /// #1312: a session that sorts first, or has no live upload beside it, is an error that names
++    /// it, whether the store refuses it or it does not decode.
++    #[test]
++    fn a_session_the_store_refuses_is_named_as_one_that_does_not_decode_is() {
++        let damaged = (session_key(1), oversized());
++        let live = (session_key(2), live_upload());
++        let named = format!(
++            "the session record at {} is invalid",
++            session_key(1).escape_ascii()
++        );
++        for sessions in [vec![damaged.clone(), live], vec![damaged]] {
++            for answer in on_both_stores(&sessions) {
++                let fault = answer.unwrap_err().to_string();
++                assert!(fault.contains(&named), "{fault}");
++            }
++        }
++    }
++
++    /// A store whose every `scan` is refused for the key beside it, whatever the prefix asked for,
++    /// with the rows it found.
++    struct Straying(Refusing, Vec<u8>);
++
++    #[async_trait::async_trait]
++    impl MetadataStore for Straying {
++        async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
++            self.0.get(key).await
++        }
++
++        async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
++            Err(refusal(
++                [self.1.clone()],
++                (self.0.scan(prefix).await?, None),
++            ))
++        }
++
++        async fn scan_page(
++            &self,
++            prefix: &[u8],
++            after: Option<&[u8]>,
++            limit: usize,
++        ) -> Result<wyrd_traits::ScanPage> {
++            self.0.scan_page(prefix, after, limit).await
++        }
++
++        async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
++            self.0.commit(batch).await
++        }
++    }
++
++    /// A refusal that names no session is the store's own fault: the scan is not judged by the rows
++    /// that came with it, though one of them is a live upload in the bucket.
++    #[test]
++    fn a_refusal_of_a_row_that_is_no_session_is_the_stores_own_error() {
++        let live = (session_key(1), live_upload());
++        let raised = |fault: BoxError| {
++            *fault
++                .downcast::<wyrd_traits::ValueCeilingExceeded>()
++                .expect("the store's own error")
++        };
++        // One sorts after the live upload, one before it.
++        for stray in [b"pending:1".to_vec(), metadata::inode_key(1)] {
++            let store = Straying(bucket_and([live.clone()]), stray.clone());
++            let fault = deleted_without_a_fence(&store).unwrap_err();
++            let own = refusal([stray], (vec![live.clone()], None));
++            assert_eq!(raised(fault), raised(own));
++        }
++    }
++
+     /// The emptiness check answers only for a row of the bucket. Any other failed read, the refusal
+     /// of a row outside it included, is an error, never an empty bucket nor a full one.
+     #[test]

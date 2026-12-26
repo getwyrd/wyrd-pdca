@@ -1,0 +1,10 @@
+Assets: pending-lease metadata and chunk fragments; boundaries: zonal metadata/coordination (L4/L5), custodian maintenance (L4), and its D-server reclamation authority (§14.1–§14.2).
+
+No security findings. The diff strengthens existing lease/GC protections; no weakened defence, missing abuse-case test, or required threat-model update was identified.
+
+- `crates/core/src/write.rs:921`, `crates/core/src/write.rs:975`, `crates/core/src/write.rs:994`: revoked entries are retained, and both batch deletes and individual conflict retries require the exact bytes read. Only committed deletes are reported; store errors propagate. This strengthens the ledger discipline supporting §14.5 “Premature GC” and “Torn write / half-commit observable”.
+- `crates/core/src/metadata/pending.rs:14`, `crates/custodian/src/gc.rs:2101`, `crates/core/src/write.rs:969`, `crates/core/src/write.rs:1006`: the shared revocation definition preserves expiry zero and GC behaviour. Value validation and oversized-value refusal remain intact; noncanonical keys are now skipped and reported. No clock, grace-window, fencing, or publication check is relaxed (§14.5 “Premature GC”, “Clock skew”, and “Split-brain custodian”).
+- `crates/custodian/tests/gc_revoked_lease_sweep.rs:349`, `crates/custodian/tests/gc_revoked_lease_sweep.rs:431`, `crates/dst/tests/custodian.rs:8938`, `crates/dst/tests/custodian.rs:8993`: regression assertions cover preservation across renewal/revocation races, fragment deletion before ledger removal, and all three sweep/GC orderings. Existing referenced-fragment and reader-grace assertions remain at `crates/dst/tests/custodian.rs:1084` and `crates/dst/tests/custodian.rs:1108` (§14.6–§14.7).
+
+Read-only review using the target source, SECURITY.md, relevant ADRs, and frozen gate evidence. C4-ci records the relevant tests passing; C4-verify records all five integration tests failing before the fix and passing afterward. No build or tests were run for this review. Existing deferrals #1301 and #1302 are not re-raised.
+<!-- pdca:leaf-complete -->

@@ -1,0 +1,9 @@
+Assets: pending-lease metadata, commit integrity, and chunk fragments; boundaries: zonal metadata (L4), custodian maintenance authority, and its control of D-server reclamation (§14.1–§14.2).
+
+- No security findings. The patch strengthens §14.5 **Torn write / half-commit observable** and **Premature GC** orphan-ledger discipline: revoked entries survive the sweep, and every deletion requires the exact bytes read, including individual retries after a conflict (`crates/core/src/write.rs:924`, `crates/core/src/write.rs:978`, `crates/core/src/write.rs:998`). Store errors propagate, and commits are bounded.
+- The shared revocation value remains zero (`crates/core/src/metadata/pending.rs:13`, `crates/custodian/src/gc.rs:2044`), preserving §14.5 **Clock skew** and **Premature GC** safeguards. GC's reference checks, reader-safe grace, fencing, and default deferral are unchanged. No new disclosure, external input surface, dependency, or threat-model wording update was identified.
+- Abuse-case coverage remains substantive (§14.6–§14.7): tests assert revoked and renewed entries survive byte-for-byte, fragments are deleted before their ledger entry, and the seeded race reaches both commit orders and revocation between read and commit (`crates/custodian/tests/gc_revoked_lease_sweep.rs:337`, `crates/custodian/tests/gc_revoked_lease_sweep.rs:414`, `crates/dst/tests/custodian.rs:9013`). No missing abuse-case test identified for this change.
+
+Reading-only review. Frozen `gate-logs/C4-verify.log` records all four regressions failing before the fix and passing afterward; `gate-logs/C4-ci.log` records passing race, grace-window, and referenced-fragment tests. No builds or tests were run during this review. Existing deferrals #1301 and #1302 remain outside this finding set.
+
+<!-- pdca:leaf-complete -->
