@@ -39,7 +39,7 @@
 - **Citations expected:** path:line on the target branch for every change. Peer for a shared clause:
   `contract_scan_page_limit_bounds_the_page` and `run_all`,
   `crates/metadata-conformance/src/lib.rs:1176`, `:1526-1548`.
-- **Depends on:** 1280, 1281
+- **Depends on:** 1280, 1281, 1311, 1312, 1303
 - **Ordering note:** last of three, and the only one that changes production behaviour. Its PR must
   not merge before the other two: without them every containing reader stops on an oversized row.
 - **Disposition hint:** new-feature
@@ -98,9 +98,12 @@ Show that the clause can fail: a deliberately broken store in the suite's existi
 
 **§4. Fallout to expect.**
 
-- Existing tests that read an over-ceiling value back through redb now fail and must be updated. One
-  is known: `crates/core/src/metadata/placement_move.rs:457-480` takes a whole-store `scan(b"")`
-  around an oversized row. List each in `build-notes.md`. Never weaken what a test asserts.
+- Existing tests that read an over-ceiling value back through redb now fail and must be updated. Two
+  are known: `crates/core/src/metadata/placement_move.rs:457-480` takes a whole-store `scan(b"")`
+  around an oversized row, and `crates/metadata-redb/tests/redb_v4_compat.rs:145-198`
+  (`current_redb_reads_every_record_redb_v4_wrote`) reads back a dataset with 300,000-byte values
+  (`:58`) through `get`, `scan` and `scan_page`. List each in `build-notes.md`. Never weaken what a
+  test asserts.
 - Comments that say this bound is still missing need correcting: `crates/core/src/metadata/resolve.rs`
   `:24-32` and `:218-222`.
 - The living architecture document changes in the same PR (`AGENTS.md`, "Docs currency"):
