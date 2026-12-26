@@ -5,7 +5,7 @@
 # `cwd=cfg.root`), but `cargo xtask` must run inside the Wyrd checkout. This wrapper is
 # the one place that knows where that checkout is: it `cd`s there and execs
 # `cargo xtask "$@"`. It re-declares NO gates — Wyrd owns every gate definition; PDCA
-# only orchestrates this runner (`[gates] runner = "./engine/xtask.sh"`, subcmd = "ci").
+# only orchestrates this runner (`[gates] runner` in pdca.toml, subcmd = "ci").
 #
 # Where it runs, in priority order:
 #   1. $PDCA_WORKTREE — the per-cycle git worktree the driver creates for Do/Check when
