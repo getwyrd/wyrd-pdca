@@ -1,0 +1,10 @@
+Assets: metadata/namespace and fragment durability (§14.1); boundaries: zonal metadata-store reads into core readers and the custodian/GC maintenance plane (§14.2).
+
+No security findings or NEEDS-HUMAN items. The diff strengthens the oversized-metadata defence; no weakening of an existing defence was identified.
+
+- **Oversized-value containment holds** (§14.5 “One oversized metadata value…”): `crates/traits/src/lib.rs:667` checks length before retaining/copying a value; `crates/traits/src/lib.rs:729` counts refused rows, and `crates/traits/src/lib.rs:749` preserves the merged page cursor. The backend paths retain scan-cap precedence and consistent transactions (`crates/metadata-redb/src/lib.rs:233`, `crates/metadata-tikv/src/lib.rs:1219`, `crates/metadata-fdb/src/lib.rs:1423`). Error formatting omits stored values (`crates/traits/src/lib.rs:375`).
+- **GC remains fail-closed and abuse coverage is present** (§14.5 Premature GC; §14.7 Oversized metadata value): refused inode rows enter the incomplete reference set, which protects every fragment (`crates/custodian/src/gc.rs:1536`, `crates/custodian/src/gc.rs:1482`). The new shared clauses assert refusal, healthy-row preservation, cursor progress and cap precedence (`crates/metadata-conformance/src/lib.rs:1752`, `crates/metadata-conformance/src/lib.rs:1837`). The threat model records the mitigation, tests and remaining transient-read/page-byte limitations (`docs/design/architecture/14-threat-model.md:114`, `docs/design/architecture/14-threat-model.md:153`).
+
+Reading-only review. Frozen evidence reports the redb regression failing before the fix and passing afterwards, plus passing reader, shared conformance and seeded GC cases (`gate-logs/C4-verify.log`, `gate-logs/C4-ci.log`). `gate-logs/host-tikv.log` establishes feature compilation/linting, not live TiKV behaviour; the supplied evidence does not establish live FDB/TiKV conformance or FDB-feature compilation. No builds or tests were run for this review.
+
+<!-- pdca:leaf-complete -->
