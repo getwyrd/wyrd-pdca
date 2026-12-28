@@ -1,0 +1,5 @@
+- NEEDS-HUMAN [impl] — `docs/publishing/tools/render_site.py:533` and `docs/publishing/tools/render_site.py:554`: Escaping generated index URLs makes `--check` reject existing pages whose filenames contain ampersands. A target `/adr/a&b.html` now produces `href="/adr/a&amp;b.html"`, but `audit()` at `docs/publishing/tools/render_site.py:614` checks the escaped spelling as a literal filesystem path, falsely blocking docs checks and publishing. Confirmed with the target renderer/audit against an in-memory filesystem containing that target; the two frozen T4 findings describe this same defect. Decode HTML character references before resolving audited paths, retain the output escaping, and extend `xtask/tests/docs_render_raw_html.rs:316` to check auditing with an existing target, rather than only the emitted link text.
+
+No additional correctness or reuse/simplification/efficiency findings. The workflow filter passed all four brief cases and a nested tools case; test and full-build results were assessed from the frozen gate logs.
+
+<!-- pdca:leaf-complete -->

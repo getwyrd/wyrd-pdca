@@ -1,0 +1,7 @@
+Assets/boundaries touched: published-site integrity; documentation text, YAML links and source filenames → browser HTML; renderer changes → CI regression checks. No storage-runtime assets or boundaries are changed.
+
+- Threat-model currency — `docs/publishing/tools/render_site.py:218`, `docs/publishing/tools/render_site.py:296` and `docs/publishing/tools/render_site.py:385` establish HTML escaping, single-pass template substitution and fail-closed link validation. The living model does not describe this publishing boundary or these mitigations (§14.2, `docs/design/architecture/14-threat-model.md:35`; §14.5, `docs/design/architecture/14-threat-model.md:93`), and §14.7 (`docs/design/architecture/14-threat-model.md:142`) omits the new regressions in `xtask/tests/docs_render_raw_html.rs:156`. Record the documentation-source/browser boundary, the trusted renderer/templates, and the mitigation-to-test mapping. This is a documentation update, not a missing implementation test.
+
+No weakened defence, new disclosure, fail-open path or supply-chain expansion identified in this diff. The patch strengthens publishing security; the CI filter includes renderer changes without changing dependency pins or permissions. The frozen C4 evidence reports seven passing renderer tests and five failing with the production fix reverted. Review was read-only; no builds or tests were run.
+
+<!-- pdca:leaf-complete -->

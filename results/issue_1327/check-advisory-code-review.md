@@ -1,0 +1,7 @@
+- NEEDS-HUMAN [impl] — `crates/traits/src/lib.rs:1570`: The default pager ignores `after.incarnation` even though it issues only incarnation 0. If an endpoint changes from an incarnation-aware backend to one using this default, a continuation from the previous store can return an empty, terminal `Ok`. The service echoes the supplied cursor (`crates/chunkstore-grpc/src/server.rs:232`), so the client's echo check accepts it and reports a truncated listing as complete. Reject nonzero incarnations before listing, with a regression covering a foreign cursor whose remaining range is empty. This confirms the corresponding frozen batch-review finding.
+
+- NEEDS-HUMAN [impl] — `crates/chunkstore-fs/src/lib.rs:633`: The new root-handle acquisition uses ordinary `File::open`, which can block indefinitely when the root path names a FIFO without a writer. Previously, `read_dir` required a directory and rejected that path. This open runs inside `spawn_blocking` (`crates/chunkstore-fs/src/lib.rs:252`); timing out the RPC does not stop the worker, so it remains stuck and can prevent runtime shutdown. Acquire the handle with directory-only open semantics so an invalid root fails promptly. This confirms the corresponding frozen batch-review finding.
+
+No additional reuse, simplification, or efficiency findings. Review used the target source and frozen gate evidence; tests were not rerun. Frozen CI and red/green verification passed; the batch review reports the two defects above.
+
+<!-- pdca:leaf-complete -->

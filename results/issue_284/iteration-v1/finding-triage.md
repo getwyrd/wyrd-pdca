@@ -1,0 +1,16 @@
+**Would:** rebuild — 2 IMPL P0-P2 finding\(s\); gating gate red: T4 batched multi-pass rubric review \(3x codex, union, triaged\); 1 HUMAN finding\(s\) held for the handover.  
+**Today's rule (auto-iterate, as `pdca flow` applies it) decides:** rebuild.  
+**Success criterion met (model's view):** yes.
+
+| Type | Prio | Finding | Where | Source |
+|---|---|---|---|---|
+| IMPL | P0 | Escaping the generated index URLs \(html.escape at render\_site.py:533 and :554\) makes \`--check\` reject existing pages and diagrams whose filenames contain an apostrophe, ampersand, \`&lt;\` or quote, because \`audit\(\)\` resolves the entity-encoded attribute text as a literal path without decoding it. | docs/publishing/tools/render\_site.py:614 | T4 batched multi-pass rubric review \(gating, fail\); also check-review T3/T5, advisory adversary, advisory code-review |
+| IMPL | P2 | The new test \`template\_placeholder\_in\_text\_is\_not\_filled\` asserts a literal \`&lt;meta name="description" content="\{\{CONTENT\}\}"&gt;\` taken from \`docs/publishing/templates/page.html:7\` and \`home.html:7\`, which the CI filter still treats as docs-only, so a template-only PR skips the Rust job and the test then breaks on a later unrelated code PR. | xtask/tests/docs\_render\_raw\_html.rs:299 | advisory adversary |
+| IMPL | P3 | The living threat model \(§14.2, §14.5, §14.7\) does not describe the documentation-source-to-browser publishing boundary, the new escaping and link-validation mitigations, or their regression tests. | docs/design/architecture/14-threat-model.md:35 | advisory security-review |
+| HUMAN | P3 | Prior-art coverage for the affected paths \(ci.yml, tools README, render\_site.py, the new test\) cannot be confirmed: the brief records only a renderer-path search, and the target snapshot has a single synthetic commit. | brief.md:80 | check-review T4 Contribution \(NEEDS-HUMAN\) |
+
+Proposed follow-up issues (IMPL P3):
+
+* Threat model: record the docs-source→published-site boundary and the renderer escaping mitigations with their tests
+
+Notes: The success criterion itself is met. C4-verify shows 5 red tests turning green, and the reviewers found no live tag, handler or script link across about 30 hostile inputs. Output for the current corpus is byte-identical before and after. The round still fails on the gating T4 batch review, whose two blockers are one defect: the audit does not decode the newly escaped filename URLs. The builder asks you to confirm two hardenings beyond the brief's Included list: single-pass template filling and filename-URL escaping. The reviewer judged both within the brief's invariant; the escaping is also what exposed the audit regression. The two \[human\] rows in §6 \(the proof command passing without CI=1, and the regression not running on renderer-only changes\) look like earlier plan-review items. The current brief and patch already address them \(CI=1 with setup: failures; the ci.yml filter now counts tools/ non-Markdown files as code\), so they appear stale. The patch was cut from a base that includes the folded #282, about 14 lines offset from the reviewed target. PyYAML locally is 6.0.3 against CI's 6.0.2 pin. C5 mutants \(pending\) and T4 contribution \(deferred to publish\) are not findings.

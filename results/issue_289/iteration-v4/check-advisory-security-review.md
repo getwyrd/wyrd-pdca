@@ -1,0 +1,9 @@
+Assets and boundaries: CI execution and supply-chain integrity; GitHub workflow-context values → runner shell (§14.5 Supply-chain compromise). No storage-runtime assets or trust boundaries change.
+
+- Threat-model documentation update — `AGENTS.md:96` and `xtask/tests/workflow_run_expressions.rs:470` introduce an enforced defense against workflow expression interpolation into scripts. Record that mitigation and its regression suite in `docs/design/architecture/14-threat-model.md:116` (§14.5 Supply-chain compromise) and `docs/design/architecture/14-threat-model.md:160` (§14.7 Threat → test map), consistent with §14.6's requirement to map defended attacks to tests. The current rows omit this newly added defense. This is a documentation finding only.
+
+No weakened defense or missing abuse-case test identified by this reading review. The workflow changes at `.github/workflows/mutants.yml:137`, `.github/workflows/mutants.yml:229`, and `.github/workflows/mutants.yml:280` pass values through environment variables and consume them in quoted arguments. Shard expansion occurs before `sudo systemd-run`. Permissions, action pins, dependencies, and runtime security checks are unchanged (§14.5 Supply-chain compromise; §14.9 Build / release integrity; ADR-0030).
+
+The guard turns parsing errors into failures (`xtask/tests/workflow_run_expressions.rs:492`); fixtures cover script comments, scalar styles, expression-bearing structural keys, and unsupported syntax (§14.6–§14.7). Frozen `gate-logs/C4-verify.log` records nine passing tests and rejection of all four original interpolations when the workflow fix is reverted; `gate-logs/C4-ci.log` confirms the suite runs in CI. No builds or tests were run for this review; live GitHub Actions behavior was not verified.
+
+<!-- pdca:leaf-complete -->

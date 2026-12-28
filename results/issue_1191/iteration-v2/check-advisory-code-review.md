@@ -1,0 +1,7 @@
+- NEEDS-HUMAN [impl] — `crates/server/tests/s3_request_body_idle.rs:424`: The new socket helpers leave connection establishment and writes outside any timeout (`send_part` does the same at line 476; shutdown at line 772 is also unbounded). `PROMPT` and `PATIENCE` start only inside `read_reply`, so a stalled setup/write can hang the regression before its bounded response assertion. Bound each exchange or its individual I/O operations, allowing for intentional pacing; the existing `exchange_paced` in `crates/server/tests/s3_multipart_parts.rs:1068` demonstrates the whole-exchange pattern.
+
+- NEEDS-HUMAN [impl] — `crates/server/tests/s3_request_body_idle.rs:137`: Discarding the serving task's `JoinHandle` detaches the indefinite serve loop. Dropping `Served` removes its chunk directory without stopping the listener/gateway, leaving cleanup dependent on eventual runtime teardown and violating the rubric's abort-on-drop requirement. Retain the handle and abort it when the fixture drops, keeping storage alive for the task's lifetime; the existing fixture at `crates/server/tests/s3_multipart_parts.rs:690` already implements abort-on-drop.
+
+No additional production correctness defects or actionable reuse/efficiency findings identified. Reviewed the target source and frozen gate evidence; no builds were rerun. The review gate's three reported findings reduce to the two distinct issues above.
+
+<!-- pdca:leaf-complete -->

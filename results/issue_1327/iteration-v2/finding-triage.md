@@ -1,0 +1,23 @@
+**Would:** rebuild — 2 IMPL P0-P2 finding\(s\); 1 AI-decided DESIGN P2/P3 to build; gating gate red: T4 batched multi-pass rubric review \(3x codex, union, triaged\); 3 HUMAN finding\(s\) held for the handover.  
+**Today's rule (auto-iterate, as `pdca flow` applies it) decides:** rebuild.  
+**Success criterion met (model's view):** yes.
+
+| Type | Prio | Finding | Where | Source |
+|---|---|---|---|---|
+| HUMAN | P1 | The client accumulates every listing page in \`listed\` with only the time budget as a bound, so a faulty or compromised D server can make the custodian allocate on the order of 160 GB within the default 600 s; the gating T4 batch review stays red until this is fixed or a rejection is recorded. | crates/chunkstore-grpc/src/client.rs:346 | T4-batch-review \(gating, 2 duplicate findings\); check-advisory-adversary; check-review T4 Contribution |
+| HUMAN | P1 | The time budget applies to each listing rather than each pass, so GC can hold the serial custodian loop, and with it scrub and reconstruction, for far longer than 10 minutes. | crates/custodian/src/gc.rs:829 | check-advisory-adversary \(also deferred from an earlier round\) |
+| IMPL | P2 | The threat model does not map the new complete-or-error listing validation, the bounded listing duration or their seeded tests, and does not describe the remaining aggregate-memory limitation. | docs/design/architecture/14-threat-model.md:93 | check-advisory-security-review |
+| IMPL | P2 | The building-block view presents the listing budget as what stops a faulty server holding the custodian loop, without saying that the hold multiplies across servers and retirement relists. | docs/design/architecture/05-building-block-view.md:195 | check-advisory-adversary |
+| DESIGN | P2 | One transient failure on any page, such as load shedding above 64 in-flight requests, aborts the whole listing, so GC becomes much less reliable on servers that list fine in one message today. | crates/chunkstore-grpc/src/client.rs:315 | check-advisory-adversary \(also deferred from an earlier round\) |
+| HUMAN | P2 | The default 10-minute whole-listing budget becomes the first limit a large D server meets \(about 3.4M chunks on warm NVMe, extrapolated\), and the maintenance/shutdown delay it allows has not been validated on deployment disks. | docs/design/architecture/05-building-block-view.md:197 | build-notes \(Please decide\); check-review Validation row |
+| IMPL | P3 | The deferred expired-pending GC data-loss race \(#1314\) now spans listings that can take minutes per server instead of at most 10 s. | crates/custodian/src/gc.rs:986 | check-advisory-adversary |
+
+AI-decided (DESIGN P2/P3):
+
+* One transient failure on any page, such as load shedding above 64 in-flight requests, aborts the whole listing, so GC becomes much less reliable on servers that list fine in one message today. → Add a bounded retry of the same page \(for example 3 attempts with short backoff\) for transient/unavailable errors only, inside the whole-listing budget, and fail the whole call on non-transient errors or when retries run out. This keeps complete-or-error intact, because the client holds the cursor and the server is stateless, and it leaves the binding tests' non-transient injected faults unchanged.
+
+Proposed follow-up issues (IMPL P3):
+
+* 1314: record the longer mark-to-delete window caused by paged fragment listings
+
+Notes: The success criterion is met. The 400,000-id leg is genuinely red on the base \('decoded message length too large'\) and green with the fix, with no message limit raised, and CI, diff coverage and the 50-seed DST runs pass. The overall gate is red only because of T4-batch-review, whose single \(duplicated\) memory finding the brief explicitly scopes out. A rebuild without the human's disposition will hit the same gate again, so the memory decision should be made before another round is spent. Three older §6 items are already settled by the current brief and are left out: the 'fleet-wide impact overstated' item \(the defect text now distinguishes the passes\), the 'liveness promise exceeds filesystem work' item \(the 'What this does not promise' section and #1364 cover it\), and the 'missing simulation coverage' item \(the brief now specifies seeded DST legs, which the patch implements\). The deferred C5 causal-adequacy item depends on C5-mutants, which is pending for the settled round; the reviewer independently passed C5. The build notes also mention that a D server restarted over an empty root mid-walk still returns Ok, for which a follow-up was proposed in round 1. The patch applies only on a base that has 1276 folded in.

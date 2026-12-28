@@ -1,0 +1,5 @@
+- NEEDS-HUMAN [impl] — `xtask/tests/workflow_run_expressions.rs:427`: Handle expression-derived structural keys before literal matching. The frozen `gate-logs/T4-batch-review.log` records that GitHub normalizes constant-expression mapping keys, while this reader retains their source text and only collects a scalar under the literal key `run`. Consequently, a script can be omitted from the new guard without a parsing error. Reject unsupported expression-bearing structural keys explicitly, or normalize supported keys before traversal, and cover that behavior with a regression test. The literal `jobs`/`steps` lookups at `xtask/tests/workflow_run_expressions.rs:405` and `xtask/tests/workflow_run_expressions.rs:408` need the same treatment. This corroborates the frozen T4 finding; it is not an additional gate.
+
+No additional correctness findings or actionable reuse/simplification findings. All 11 committed tests passed when compiled directly from the read-only target; the three edited workflow scripts passed `bash -n`. These checks do not establish GitHub runtime behavior.
+
+<!-- pdca:leaf-complete -->

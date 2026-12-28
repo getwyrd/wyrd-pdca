@@ -1,0 +1,9 @@
+Assets: bulk chunk data / fragment integrity and availability (§14.1); boundaries: untrusted fragment bytes from the least-trusted D-server tier into the format reader and its storage/read/repair consumers (§14.2).
+
+No security findings. The diff strengthens malformed-fragment rejection; no weakening of a defence or missing abuse-case test was identified.
+
+- `crates/chunk-format/src/codec.rs:132` rejects trailing bytes after header-checksum validation and checked length arithmetic, preserving truncation errors and payload-checksum verification before returning data. The new error contains no fragment data (`crates/chunk-format/src/error.rs:79`). This strengthens §14.5 **Malformed / malicious fragment parse** and preserves **Silent bit rot / fragment corruption** (ADR-0019).
+- `crates/chunk-format/tests/trailing_bytes.rs:38` asserts both valid-input acceptance and exact `TrailingBytes` rejection for empty, non-empty and extended-header fragments. Existing checksum and truncation assertions remain at `crates/chunk-format/src/codec.rs:291`, `:348` and `:355`. The added conformance case (`xtask/src/vectors.rs:237`; `docs/design/specs/conformance/invalid/v1/trailing-bytes.reason.txt:1`) enforces the updated reader rule (`docs/design/specs/chunk-format/v1.md:120`), consistent with §14.6–§14.7 **Malformed-fragment parse** and §14.5 **Multi-language client divergence** (ADR-0002).
+
+Frozen evidence: C4-verify records all three new tests red without the fix and green with it; C4-ci records the existing rejection tests and all 5 valid / 7 invalid conformance vectors passing. C4-diff-cov reports 30.8% coverage, with misses in the error's Display arm and vector generator; the new decoder rejection branch is covered. This does not establish a missing security assertion. Review was read-only; no builds or tests were run.
+<!-- pdca:leaf-complete -->
