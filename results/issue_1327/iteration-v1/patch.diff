@@ -1,0 +1,1405 @@
+diff --git a/crates/chunkstore-fs/src/lib.rs b/crates/chunkstore-fs/src/lib.rs
+index 6750935..faf226f 100644
+--- a/crates/chunkstore-fs/src/lib.rs
++++ b/crates/chunkstore-fs/src/lib.rs
+@@ -13,6 +13,7 @@
+ use std::fmt;
+ use std::fs;
+ use std::io::ErrorKind;
++use std::num::NonZeroUsize;
+ use std::path::{Path, PathBuf};
+ use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::Arc;
+@@ -22,8 +23,8 @@ use bytes::Bytes;
+ use wyrd_chunk_format::{decode, FragmentError};
+ use wyrd_testkit::{Clock, SystemClock};
+ use wyrd_traits::{
+-    ChunkId, ChunkStore, FragmentId, Health, IntegrityFault, PlacementChunkStore, Result,
+-    WriteDeadlineExpired,
++    chunk_hex, ChunkId, ChunkStore, FragmentId, FragmentPage, Health, IntegrityFault,
++    PlacementChunkStore, Result, WriteDeadlineExpired,
+ };
+ 
+ /// A [`ChunkStore`] that keeps each fragment as a file under a root directory.
+@@ -465,40 +466,24 @@ impl<C: Clock + Send + Sync + 'static> ChunkStore for FsChunkStore<C> {
+         let root = self.root.clone();
+         offload(move || -> Result<Vec<FragmentId>> {
+             let mut ids = Vec::new();
+-            let chunk_dirs = match fs::read_dir(&root) {
+-                Ok(dirs) => dirs,
+-                // A never-written store has no root contents yet — an empty walk.
+-                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(ids),
+-                Err(e) => return Err(e.into()),
+-            };
+-            for chunk_entry in chunk_dirs {
+-                let chunk_entry = chunk_entry?;
+-                if !chunk_entry.file_type()?.is_dir() {
+-                    continue;
+-                }
+-                let Some(chunk) = chunk_entry
+-                    .file_name()
+-                    .to_str()
+-                    .and_then(parse_chunk_dir_name)
+-                else {
+-                    continue;
+-                };
+-                for frag_entry in fs::read_dir(chunk_entry.path())? {
+-                    let frag_entry = frag_entry?;
+-                    if let Some(index) = frag_entry
+-                        .file_name()
+-                        .to_str()
+-                        .and_then(parse_fragment_file_name)
+-                    {
+-                        ids.push(FragmentId { chunk, index });
+-                    }
+-                }
++            for chunk in chunk_ids(&root)?.unwrap_or_default() {
++                let indexes = fragment_indexes(&root, chunk)?;
++                ids.extend(indexes.into_iter().map(|index| FragmentId { chunk, index }));
+             }
+             Ok(ids)
+         })
+         .await
+     }
+ 
++    async fn list_fragments_page(
++        &self,
++        after: Option<FragmentId>,
++        limit: NonZeroUsize,
++    ) -> Result<FragmentPage> {
++        let root = self.root.clone();
++        offload(move || list_page(&root, after, limit.get())).await
++    }
++
+     async fn delete_fragment(&self, id: FragmentId) -> Result<()> {
+         let path = self.fragment_path(id);
+         offload(move || -> Result<()> {
+@@ -599,11 +584,114 @@ pub fn fragment_path(root: &Path, id: FragmentId) -> PathBuf {
+         .join(format!("{:05}.frag", id.index))
+ }
+ 
++/// The chunks that have a directory under `root`, in no particular order, or `None` when
++/// `root` itself is missing. Reads the root's names only, never a chunk directory.
++fn chunk_ids(root: &Path) -> Result<Option<Vec<ChunkId>>> {
++    let entries = match fs::read_dir(root) {
++        Ok(entries) => entries,
++        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
++        Err(e) => return Err(e.into()),
++    };
++    let mut chunks = Vec::new();
++    for entry in entries {
++        let entry = entry?;
++        let Some(chunk) = entry.file_name().to_str().and_then(parse_chunk_dir_name) else {
++            continue;
++        };
++        if entry.file_type()?.is_dir() {
++            chunks.push(chunk);
++        }
++    }
++    Ok(Some(chunks))
++}
++
++/// The indexes of the fragments published under `chunk`, ascending, each once.
++fn fragment_indexes(root: &Path, chunk: ChunkId) -> Result<Vec<u16>> {
++    let mut indexes = Vec::new();
++    for entry in fs::read_dir(root.join(chunk_hex(chunk)))? {
++        if let Some(index) = entry?
++            .file_name()
++            .to_str()
++            .and_then(parse_fragment_file_name)
++        {
++            indexes.push(index);
++        }
++    }
++    indexes.sort_unstable();
++    indexes.dedup();
++    Ok(indexes)
++}
++
++/// One piece of the walk ([`ChunkStore::list_fragments_page`]): at most `limit` ids, from at
++/// most `limit` chunk directories. The second bound is what bounds the work: reclaim leaves
++/// empty directories behind until the next `open`, and a run of them would otherwise be walked
++/// to its end for a piece that holds nothing.
++fn list_page(root: &Path, after: Option<FragmentId>, limit: usize) -> Result<FragmentPage> {
++    // deferred: #1364 — every piece reads all the root's names again, so a listing costs
++    // (chunks × pieces) name reads.
++    let mut chunks = match (chunk_ids(root)?, after) {
++        (Some(chunks), _) => chunks,
++        // A store with no root holds nothing...
++        (None, None) => Vec::new(),
++        // ...but one that lost its root part way through a walk did hold something. Ending
++        // the walk here would pass the pieces before it off as the whole listing.
++        (None, Some(_)) => {
++            return Err(std::io::Error::new(
++                ErrorKind::NotFound,
++                format!(
++                    "the store root {} went missing part way through a listing",
++                    root.display()
++                ),
++            )
++            .into())
++        }
++    };
++    // Each directory that can still hold an id past the cursor; only the lowest `limit` of them.
++    chunks.retain(|&chunk| Some(end_of(chunk)) > after);
++    let more = chunks.len() > limit;
++    if more {
++        chunks.select_nth_unstable(limit);
++        chunks.truncate(limit);
++    }
++    chunks.sort_unstable();
++
++    let mut ids = Vec::new();
++    for &chunk in &chunks {
++        for index in fragment_indexes(root, chunk)? {
++            let id = FragmentId { chunk, index };
++            if Some(id) <= after {
++                continue;
++            }
++            if ids.len() == limit {
++                let next = ids.last().copied();
++                return Ok(FragmentPage { ids, next });
++            }
++            ids.push(id);
++        }
++    }
++    let next = if more {
++        chunks.last().copied().map(end_of)
++    } else {
++        None
++    };
++    Ok(FragmentPage { ids, next })
++}
++
++/// The last position a fragment of `chunk` can have: a cursor there is past its directory.
++fn end_of(chunk: ChunkId) -> FragmentId {
++    FragmentId {
++        chunk,
++        index: u16::MAX,
++    }
++}
++
+ /// Recover a chunk id from a chunk directory name, inverting the `{:032x}` in
+ /// [`fragment_path`]. `None` for any name that is not exactly 32 lowercase-hex
+-/// digits, so a foreign directory is skipped by the walk rather than misread.
++/// digits, so a foreign directory is skipped by the walk rather than misread. Uppercase
++/// digits make a name foreign too: they parse to the id of *another* directory, the one
++/// the store reads and writes.
+ fn parse_chunk_dir_name(name: &str) -> Option<ChunkId> {
+-    if name.len() != 32 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
++    if name.len() != 32 || !name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+         return None;
+     }
+     ChunkId::from_str_radix(name, 16).ok()
+diff --git a/crates/chunkstore-fs/tests/conformance.rs b/crates/chunkstore-fs/tests/conformance.rs
+index 0b2a0b0..92a3bd6 100644
+--- a/crates/chunkstore-fs/tests/conformance.rs
++++ b/crates/chunkstore-fs/tests/conformance.rs
+@@ -8,11 +8,13 @@
+ 
+ #![forbid(unsafe_code)]
+ 
++use std::num::NonZeroUsize;
++
+ use bytes::Bytes;
+ use pollster::block_on;
+ use wyrd_chunk_format::{encode, FragmentHeader};
+ use wyrd_chunkstore_fs::{fragment_path, FsChunkStore};
+-use wyrd_traits::{ChunkId, ChunkStore, FragmentId, Health};
++use wyrd_traits::{ChunkId, ChunkStore, FragmentId, FragmentPage, Health, Result};
+ 
+ fn fid(chunk: ChunkId, index: u16) -> FragmentId {
+     FragmentId { chunk, index }
+@@ -165,6 +167,185 @@ fn list_skips_foreign_and_temp_entries() {
+     });
+ }
+ 
++// ---- The listing in pieces (issue #1327) -----------------------------------
++
++/// One piece of `store`'s listing after `after`, at most `limit` ids, checked against the
++/// clauses of `ChunkStore::list_fragments_page` that a single piece can show.
++fn piece(store: &impl ChunkStore, after: Option<FragmentId>, limit: usize) -> FragmentPage {
++    let page =
++        block_on(store.list_fragments_page(after, NonZeroUsize::new(limit).unwrap())).unwrap();
++    assert!(page.ids.len() <= limit, "more than {limit} ids: {page:?}");
++    let mut last = after;
++    for &id in &page.ids {
++        assert!(Some(id) > last, "not ascending from {after:?}: {page:?}");
++        last = Some(id);
++    }
++    if page.next.is_some() {
++        assert!(page.next > after, "no progress from {after:?}: {page:?}");
++        assert!(page.next >= last, "the cursor is before an id: {page:?}");
++    }
++    page
++}
++
++/// Every id of a walk from the start in pieces of `limit`, and how many pieces it took.
++/// `between` runs after each piece but the last, with the cursor the walk will resume from.
++fn walk(
++    store: &impl ChunkStore,
++    limit: usize,
++    mut between: impl FnMut(FragmentId),
++) -> (Vec<FragmentId>, usize) {
++    let (mut ids, mut pieces, mut after) = (Vec::new(), 0, None);
++    loop {
++        let page = piece(store, after, limit);
++        ids.extend(page.ids);
++        pieces += 1;
++        let Some(next) = page.next else {
++            return (ids, pieces);
++        };
++        between(next);
++        after = Some(next);
++    }
++}
++
++/// A store that implements only `list_fragments`, so it lists in pieces through the trait's
++/// default body. Its listing is unordered and names one fragment twice.
++struct ListsWholeOnly(Vec<FragmentId>);
++
++#[async_trait::async_trait]
++impl ChunkStore for ListsWholeOnly {
++    async fn put_fragment(&self, _: FragmentId, _: Bytes, _: Option<u64>) -> Result<()> {
++        Err("this double only lists".into())
++    }
++    async fn get_fragment(&self, _: FragmentId) -> Result<Option<Bytes>> {
++        Err("this double only lists".into())
++    }
++    async fn list_fragments(&self) -> Result<Vec<FragmentId>> {
++        Ok(self.0.clone())
++    }
++    async fn delete_fragment(&self, _: FragmentId) -> Result<()> {
++        Err("this double only lists".into())
++    }
++    async fn health(&self) -> Result<Health> {
++        Ok(Health::Healthy)
++    }
++}
++
++/// At every piece size, the pieces join into every fragment once: across a chunk whose
++/// fragments span several pieces, and at both ends of the id space. The filesystem store's own
++/// walk and the trait's default body answer to the same clauses.
++#[test]
++fn a_walk_in_pieces_lists_every_fragment_once_at_every_piece_size() {
++    let (s, _dir) = store();
++    let mut held = vec![fid(0, 0), fid(0, u16::MAX), fid(7, 2), fid(u128::MAX, 0)];
++    held.extend((0..5).map(|index| fid(6, index)));
++    held.push(fid(u128::MAX, u16::MAX));
++    for &id in &held {
++        block_on(s.put_fragment(id, fragment(id, b"held"), None)).unwrap();
++    }
++    let mut unordered = held.clone();
++    unordered.push(held[2]);
++    let default_body = ListsWholeOnly(unordered);
++    held.sort_unstable();
++
++    for limit in 1..=held.len() + 1 {
++        assert_eq!(walk(&s, limit, |_| ()).0, held, "in pieces of {limit}");
++        assert_eq!(
++            walk(&default_body, limit, |_| ()).0,
++            held,
++            "default body, in pieces of {limit}"
++        );
++    }
++}
++
++/// Fragments added and deleted between the pieces, on both sides of the cursor, never cost the
++/// walk a fragment that was held throughout.
++#[test]
++fn a_fragment_held_throughout_a_walk_is_listed_once_beside_adds_and_deletes() {
++    let (s, _dir) = store();
++    let put = |id| block_on(s.put_fragment(id, fragment(id, b"x"), None)).unwrap();
++    let held: Vec<FragmentId> = (1..=20).map(|n| fid(n * 100, 1)).collect();
++    held.iter().copied().for_each(put);
++    // The transient fragments share chunk directories with the held ones, and have their own.
++    let transient: Vec<FragmentId> = (1..=20)
++        .flat_map(|n| [fid(n * 100, 0), fid(n * 100, 2), fid(n * 100 + 50, 0)])
++        .collect();
++
++    for limit in [1, 3, 8] {
++        transient.iter().step_by(2).copied().for_each(put);
++        let mut present = true;
++        let (listed, pieces) = walk(&s, limit, |_| {
++            // Swap which half of the transient fragments is stored.
++            present = !present;
++            for (n, &id) in transient.iter().enumerate() {
++                if (n % 2 == 0) == present {
++                    put(id);
++                } else {
++                    block_on(s.delete_fragment(id)).unwrap();
++                }
++            }
++        });
++        assert!(pieces >= 3, "too few pieces for a race: {pieces}");
++        // `piece` asserted that the ids only ascend, so none is listed twice.
++        let kept: Vec<_> = listed.into_iter().filter(|id| held.contains(id)).collect();
++        assert_eq!(kept, held, "in pieces of {limit}");
++    }
++}
++
++/// Reclaim leaves empty chunk directories behind, so a piece is bounded by the directories it
++/// opens too, not only by the ids it finds. It ends without an id rather than walking on.
++#[test]
++fn a_piece_opens_no_more_chunk_directories_than_its_limit() {
++    let (s, dir) = store();
++    for chunk in 1..=5u128 {
++        std::fs::create_dir(dir.path().join(format!("{chunk:032x}"))).unwrap();
++    }
++    let id = fid(6, 0);
++    block_on(s.put_fragment(id, fragment(id, b"past them"), None)).unwrap();
++
++    let first = piece(&s, None, 2);
++    assert_eq!(first.ids, []);
++    assert_eq!(first.next, Some(fid(2, u16::MAX)));
++    assert_eq!(walk(&s, 2, |_| ()), (vec![id], 3));
++}
++
++/// The walk in pieces skips what the whole listing skips: scratch, foreign files and foreign
++/// directories. An uppercase name is foreign: its digits spell the id of the lowercase one.
++#[test]
++fn a_walk_in_pieces_skips_foreign_and_temp_entries() {
++    let (s, dir) = store();
++    let id = fid(0xabc, 1);
++    block_on(s.put_fragment(id, fragment(id, b"real"), None)).unwrap();
++    let chunk_dir = dir.path().join(format!("{:032x}", id.chunk));
++    std::fs::write(chunk_dir.join("00000.7.tmp"), b"interrupted").unwrap();
++    std::fs::write(chunk_dir.join("notes.txt"), b"foreign").unwrap();
++    std::fs::create_dir(dir.path().join("not-a-chunk")).unwrap();
++    std::fs::write(dir.path().join(format!("{:032x}", 1)), b"a file").unwrap();
++    let uppercase = dir.path().join(format!("{:032X}", 0xdef));
++    std::fs::create_dir(&uppercase).unwrap();
++    std::fs::write(uppercase.join("00000.frag"), b"foreign").unwrap();
++
++    assert_eq!(walk(&s, 1, |_| ()).0, [id]);
++    assert_eq!(block_on(s.list_fragments()).unwrap(), [id]);
++}
++
++/// A store with an empty or a missing root has nothing to list. One whose root goes missing
++/// part way through a walk is an error: the pieces so far are not the whole listing.
++#[test]
++fn a_missing_root_is_an_empty_listing_only_at_the_start_of_a_walk() {
++    let (s, dir) = store();
++    assert_eq!(walk(&s, 1, |_| ()), (vec![], 1), "an empty root");
++
++    for id in [fid(1, 0), fid(2, 0)] {
++        block_on(s.put_fragment(id, fragment(id, b"held"), None)).unwrap();
++    }
++    let next = piece(&s, None, 1).next;
++    assert!(next.is_some());
++    std::fs::remove_dir_all(dir.path()).unwrap();
++    let resumed = block_on(s.list_fragments_page(next, NonZeroUsize::MIN));
++    assert!(resumed.is_err(), "a cut-off walk ended as {resumed:?}");
++    assert_eq!(walk(&s, 1, |_| ()), (vec![], 1), "a missing root");
++}
++
+ // ---- Integrity (filesystem-specific) ---------------------------------------
+ 
+ #[test]
+diff --git a/crates/chunkstore-grpc/src/client.rs b/crates/chunkstore-grpc/src/client.rs
+index 77d84a5..33bcb4e 100644
+--- a/crates/chunkstore-grpc/src/client.rs
++++ b/crates/chunkstore-grpc/src/client.rs
+@@ -7,8 +7,8 @@ use tonic::transport::{Channel, Endpoint};
+ use tonic::{Code, Request, Status};
+ use wyrd_proto::v0::chunk_store_client::ChunkStoreClient;
+ use wyrd_proto::v0::{
+-    FragmentDeleteRequest, FragmentGetRequest, FragmentListRequest, FragmentPutRequest,
+-    HealthRequest,
++    FragmentDeleteRequest, FragmentGetRequest, FragmentListPageRequest, FragmentListRequest,
++    FragmentPutRequest, HealthRequest,
+ };
+ use wyrd_traits::{
+     BlockReadFault, BoxError, ChunkStore, ErrorClass, FragmentId, Health, IntegrityFault, Result,
+@@ -194,6 +194,14 @@ fn classify_put_status(id: FragmentId, status: Status, deadline_millis: Option<u
+     })
+ }
+ 
++/// A D server answered a listing with a piece that cannot be joined to the others. Terminal,
++/// not transient: the server broke the protocol, and asking again asks the same server.
++fn broken_listing(what: &str) -> BoxError {
++    transport_error(Status::internal(format!(
++        "the D server's fragment listing has {what}"
++    )))
++}
++
+ /// A [`ChunkStore`] implemented over a gRPC channel to one D server.
+ ///
+ /// The trait's `&self` methods clone the inner tonic client per call — tonic
+@@ -308,18 +316,62 @@ impl ChunkStore for GrpcChunkStore {
+         Ok(response.into_inner().fragment.map(Bytes::from))
+     }
+ 
++    /// Reads the listing in pieces, one request each, so its size is not capped by one
++    /// message (issue #1327). A channel timeout bounds each piece, not the call. The result
++    /// is the whole listing or an error: a piece that fails, or that breaks the order the
++    /// pieces are joined by, fails the call, and what was read before it is dropped.
++    ///
++    /// **Mixed-version caveat:** an old D server ignores the request for a piece and
++    /// answers with everything it holds, or fails when that does not fit one message.
+     async fn list_fragments(&self) -> Result<Vec<FragmentId>> {
+         let mut client = self.client.clone();
+-        let response = client
+-            .list_fragments(Request::new(FragmentListRequest {}))
+-            .await
+-            .map_err(transport_error)?;
+-        response
+-            .into_inner()
+-            .ids
+-            .into_iter()
+-            .map(|wire| conv::from_wire_fragment_id(Some(wire)).map_err(Into::into))
+-            .collect()
++        let mut listed = Vec::new();
++        let mut after: Option<FragmentId> = None;
++        loop {
++            let request = FragmentListRequest {
++                page: Some(FragmentListPageRequest {
++                    after: after.map(conv::to_wire_fragment_id),
++                }),
++            };
++            let reply = client
++                .list_fragments(Request::new(request))
++                .await
++                .map_err(transport_error)?
++                .into_inner();
++            let ids = reply
++                .ids
++                .into_iter()
++                .map(|wire| conv::from_wire_fragment_id(Some(wire)))
++                .collect::<std::result::Result<Vec<_>, _>>()?;
++            let Some(page) = reply.page else {
++                // An old D server: this one reply is all it holds. That is so even when
++                // earlier pieces came from a newer one (it was rolled back in between), so
++                // the reply replaces them; joined to them it would repeat their ids.
++                return Ok(ids);
++            };
++            let next = page
++                .next
++                .map(|wire| conv::from_wire_fragment_id(Some(wire)))
++                .transpose()?;
++
++            // The pieces join into "each id once" only if they are in order, and the loop
++            // ends only if each one advances. Neither is taken on trust.
++            let mut last = after;
++            for &id in &ids {
++                if Some(id) <= last {
++                    return Err(broken_listing("an id out of order"));
++                }
++                last = Some(id);
++            }
++            if next.is_some() && (next <= after || next < last) {
++                return Err(broken_listing("a cursor that does not advance"));
++            }
++            listed.extend(ids);
++            if next.is_none() {
++                return Ok(listed);
++            }
++            after = next;
++        }
+     }
+ 
+     async fn delete_fragment(&self, id: FragmentId) -> Result<()> {
+@@ -347,6 +399,188 @@ impl ChunkStore for GrpcChunkStore {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use std::sync::{Arc, Mutex};
++    use tokio_stream::wrappers::TcpListenerStream;
++    use tonic::Response;
++    use wyrd_proto::v0::chunk_store_server::{ChunkStore as ChunkStoreRpc, ChunkStoreServer};
++    use wyrd_proto::v0::{
++        FragmentDeleteResponse, FragmentGetResponse, FragmentListPage, FragmentListResponse,
++        FragmentPutResponse, HealthResponse,
++    };
++
++    /// A D server that answers each listing request with the next of its scripted replies, and
++    /// repeats the last one for good. It records the cursor of each request.
++    #[derive(Clone)]
++    struct ScriptedDServer {
++        replies: Arc<Vec<FragmentListResponse>>,
++        cursors: Arc<Mutex<Vec<Option<FragmentId>>>>,
++    }
++
++    #[tonic::async_trait]
++    impl ChunkStoreRpc for ScriptedDServer {
++        async fn list_fragments(
++            &self,
++            request: Request<FragmentListRequest>,
++        ) -> std::result::Result<Response<FragmentListResponse>, Status> {
++            let page = request
++                .into_inner()
++                .page
++                .expect("the client asks in pieces");
++            let after = page
++                .after
++                .map(|id| conv::from_wire_fragment_id(Some(id)))
++                .transpose()?;
++            let mut cursors = self.cursors.lock().unwrap();
++            let nth = cursors.len().min(self.replies.len() - 1);
++            cursors.push(after);
++            Ok(Response::new(self.replies[nth].clone()))
++        }
++
++        async fn put_fragment(
++            &self,
++            _: Request<FragmentPutRequest>,
++        ) -> std::result::Result<Response<FragmentPutResponse>, Status> {
++            Err(Status::unimplemented("this server only lists"))
++        }
++
++        async fn get_fragment(
++            &self,
++            _: Request<FragmentGetRequest>,
++        ) -> std::result::Result<Response<FragmentGetResponse>, Status> {
++            Err(Status::unimplemented("this server only lists"))
++        }
++
++        async fn delete_fragment(
++            &self,
++            _: Request<FragmentDeleteRequest>,
++        ) -> std::result::Result<Response<FragmentDeleteResponse>, Status> {
++            Err(Status::unimplemented("this server only lists"))
++        }
++
++        async fn health(
++            &self,
++            _: Request<HealthRequest>,
++        ) -> std::result::Result<Response<HealthResponse>, Status> {
++            Err(Status::unimplemented("this server only lists"))
++        }
++    }
++
++    fn at(chunk: u128) -> FragmentId {
++        FragmentId { chunk, index: 0 }
++    }
++
++    fn wire(chunks: &[u128]) -> Vec<wyrd_proto::v0::FragmentId> {
++        chunks
++            .iter()
++            .map(|&chunk| conv::to_wire_fragment_id(at(chunk)))
++            .collect()
++    }
++
++    /// One piece: the fragments of `chunks`, resuming after `next`.
++    fn piece(chunks: &[u128], next: Option<u128>) -> FragmentListResponse {
++        FragmentListResponse {
++            ids: wire(chunks),
++            page: Some(FragmentListPage {
++                next: next.map(|chunk| conv::to_wire_fragment_id(at(chunk))),
++            }),
++        }
++    }
++
++    /// What a D server from before #1327 answers: everything, whatever was asked.
++    fn unpaged(chunks: &[u128]) -> FragmentListResponse {
++        FragmentListResponse {
++            ids: wire(chunks),
++            page: None,
++        }
++    }
++
++    /// List a D server that gives these replies through the real client. Returns the outcome
++    /// and the cursors the client asked with.
++    async fn list_from(
++        replies: Vec<FragmentListResponse>,
++    ) -> (Result<Vec<FragmentId>>, Vec<Option<FragmentId>>) {
++        let server = ScriptedDServer {
++            replies: Arc::new(replies),
++            cursors: Arc::default(),
++        };
++        let cursors = Arc::clone(&server.cursors);
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let endpoint = format!("http://{}", listener.local_addr().unwrap());
++        let serving = tokio::spawn(
++            tonic::transport::Server::builder()
++                .add_service(ChunkStoreServer::new(server))
++                .serve_with_incoming(TcpListenerStream::new(listener)),
++        );
++        let client = GrpcChunkStore::connect(endpoint).await.unwrap();
++        // The bound is only for a client that never stops asking.
++        let outcome =
++            tokio::time::timeout(std::time::Duration::from_secs(30), client.list_fragments())
++                .await
++                .expect("the listing must end");
++        serving.abort();
++        let cursors = cursors.lock().unwrap().clone();
++        (outcome, cursors)
++    }
++
++    /// Pieces are joined in order and each request resumes from the reply before it, not from
++    /// the last id it carried. A piece with no ids is not the last one: a D server skipping
++    /// empty chunk directories sends them.
++    #[tokio::test]
++    async fn a_listing_is_joined_from_its_pieces_and_an_empty_piece_does_not_end_it() {
++        let (listed, cursors) = list_from(vec![
++            piece(&[1, 2], Some(3)),
++            piece(&[], Some(7)),
++            piece(&[8], None),
++        ])
++        .await;
++        assert_eq!(listed.unwrap(), [at(1), at(2), at(8)]);
++        assert_eq!(cursors, [None, Some(at(3)), Some(at(7))]);
++    }
++
++    /// A D server that says "more" without advancing is an error, not an endless loop. So is
++    /// one whose pieces overlap or run out of order: joined, they would list an id twice.
++    #[tokio::test]
++    async fn a_listing_that_does_not_advance_is_an_error() {
++        for (what, replies) in [
++            ("the same cursor for ever", vec![piece(&[], Some(5))]),
++            ("the same piece for ever", vec![piece(&[4, 5], Some(5))]),
++            (
++                "a cursor that moves back",
++                vec![piece(&[5], Some(5)), piece(&[], Some(3))],
++            ),
++            (
++                "a cursor before the piece's own ids",
++                vec![piece(&[4, 6], Some(5)), piece(&[6], None)],
++            ),
++            (
++                "an id from an earlier piece",
++                vec![piece(&[4, 5], Some(5)), piece(&[5, 6], None)],
++            ),
++            ("ids out of order", vec![piece(&[5, 4], None)]),
++        ] {
++            let count = replies.len();
++            let (listed, cursors) = list_from(replies).await;
++            let err = listed.expect_err(what);
++            assert!(
++                !wyrd_traits::classify(err.as_ref()).is_transient(),
++                "{what}: a broken protocol is not worth a retry: {err}"
++            );
++            assert!(cursors.len() <= count + 1, "{what}: asked {cursors:?}");
++        }
++    }
++
++    /// An old D server ignores the request for a piece: its one reply is the whole listing, in
++    /// any order. That holds in the middle of a walk too, when the server was rolled back
++    /// between two pieces: the reply stands alone instead of repeating the ids before it.
++    #[tokio::test]
++    async fn an_old_d_servers_reply_is_the_whole_listing() {
++        let (listed, cursors) = list_from(vec![unpaged(&[9, 1, 5])]).await;
++        assert_eq!(listed.unwrap(), [at(9), at(1), at(5)]);
++        assert_eq!(cursors, [None]);
++
++        let (listed, _) = list_from(vec![piece(&[1, 5], Some(5)), unpaged(&[9, 1, 5])]).await;
++        assert_eq!(listed.unwrap(), [at(9), at(1), at(5)]);
++    }
+ 
+     /// `:51` — every code of proposal 0010's transient trio must sit in [`class_of`]'s
+     /// transient arm. The integration tests exercise `UNAVAILABLE` (dead server) and
+diff --git a/crates/chunkstore-grpc/src/server.rs b/crates/chunkstore-grpc/src/server.rs
+index 0c0ab8b..a0ea274 100644
+--- a/crates/chunkstore-grpc/src/server.rs
++++ b/crates/chunkstore-grpc/src/server.rs
+@@ -1,6 +1,7 @@
+ //! [`ChunkStoreService`]: the D-server-side gRPC service, generic over the
+ //! [`ChunkStore`] it hosts.
+ 
++use std::num::NonZeroUsize;
+ use std::sync::Arc;
+ 
+ use bytes::Bytes;
+@@ -8,13 +9,22 @@ use tonic::{Code, Request, Response, Status};
+ use wyrd_proto::v0::chunk_store_server::ChunkStore as ChunkStoreRpc;
+ use wyrd_proto::v0::{
+     FragmentDeleteRequest, FragmentDeleteResponse, FragmentGetRequest, FragmentGetResponse,
+-    FragmentListRequest, FragmentListResponse, FragmentPutRequest, FragmentPutResponse,
+-    HealthRequest, HealthResponse,
++    FragmentListPage, FragmentListRequest, FragmentListResponse, FragmentPutRequest,
++    FragmentPutResponse, HealthRequest, HealthResponse,
+ };
+ use wyrd_traits::ChunkStore;
+ 
+ use crate::conv;
+ 
++/// The most ids one piece of a listing carries (issue #1327).
++///
++/// Encoded, an id takes at most 26 bytes, so a full piece stays under 110 KB of tonic's
++/// 4 MiB message limit. What decides the number is the work behind a piece: the filesystem
++/// store opens up to this many chunk directories for it, and the request must be answered
++/// within the custodian client's 10 s timeout. A larger piece risks that on a slow disk; a
++/// smaller one makes the store read its root directory more often per listing (#1364).
++const LIST_PIECE: NonZeroUsize = NonZeroUsize::new(4_096).unwrap();
++
+ /// The wire status for a store error that is not one of `get_fragment`'s two *permanent*
+ /// fault categories — the outbound half of the seam's class mapping.
+ ///
+@@ -174,15 +184,40 @@ impl<S: ChunkStore + 'static> ChunkStoreRpc for ChunkStoreService<S> {
+ 
+     async fn list_fragments(
+         &self,
+-        _request: Request<FragmentListRequest>,
++        request: Request<FragmentListRequest>,
+     ) -> std::result::Result<Response<FragmentListResponse>, Status> {
+-        let ids = self
++        let Some(page) = request.into_inner().page else {
++            // A client from before #1327: it reads one reply and takes it as the whole
++            // listing, so it is sent the whole listing or an error, never a piece. One
++            // too big for a message is refused by that client's own decode limit.
++            let ids = self
++                .inner
++                .list_fragments()
++                .await
++                .map_err(|e| transient_or_internal(&e))?;
++            return Ok(Response::new(FragmentListResponse {
++                ids: ids.into_iter().map(conv::to_wire_fragment_id).collect(),
++                page: None,
++            }));
++        };
++        let after = page
++            .after
++            .map(|id| conv::from_wire_fragment_id(Some(id)))
++            .transpose()?;
++        let piece = self
+             .inner
+-            .list_fragments()
++            .list_fragments_page(after, LIST_PIECE)
+             .await
+             .map_err(|e| transient_or_internal(&e))?;
+         Ok(Response::new(FragmentListResponse {
+-            ids: ids.into_iter().map(conv::to_wire_fragment_id).collect(),
++            ids: piece
++                .ids
++                .into_iter()
++                .map(conv::to_wire_fragment_id)
++                .collect(),
++            page: Some(FragmentListPage {
++                next: piece.next.map(conv::to_wire_fragment_id),
++            }),
+         }))
+     }
+ 
+diff --git a/crates/chunkstore-grpc/tests/list_fragments_beyond_one_message.rs b/crates/chunkstore-grpc/tests/list_fragments_beyond_one_message.rs
+new file mode 100644
+index 0000000..4c2f536
+--- /dev/null
++++ b/crates/chunkstore-grpc/tests/list_fragments_beyond_one_message.rs
+@@ -0,0 +1,211 @@
++//! Issue #1327: a D server that holds more fragment ids than fit one gRPC message must still
++//! be listable over [`GrpcChunkStore`], and a listing is either complete or an error.
++//!
++//! The D-server service here hosts an in-memory [`ChunkStore`] double that holds ids and no
++//! bytes, on a loopback listener, so the listing crosses the real HTTP/2 framing, the real
++//! prost encoding and tonic's default 4 MiB decode limit.
++//!
++//! This file calls only API that predates the fix, so it also builds against the unfixed tree.
++//! There the 400,000-id leg fails with tonic's "decoded message length too large".
++
++#![forbid(unsafe_code)]
++
++use std::collections::HashSet;
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::Arc;
++
++use async_trait::async_trait;
++use bytes::Bytes;
++use tokio_stream::wrappers::TcpListenerStream;
++use tonic::transport::Server;
++use wyrd_chunkstore_grpc::{ChunkStoreServer, ChunkStoreService, GrpcChunkStore};
++use wyrd_proto::v0::chunk_store_client::ChunkStoreClient;
++use wyrd_proto::v0::FragmentListRequest;
++use wyrd_traits::{ChunkStore, FragmentId, Health, Result};
++
++/// More than twice what one message carries: an id takes about 24 bytes on the wire, and the
++/// limit is 4 MiB (about 174,700 ids).
++const BEYOND_ONE_MESSAGE: usize = 400_000;
++
++/// A listing that fits one message, though not by much: about 2.4 MB.
++const WITHIN_ONE_MESSAGE: usize = 100_000;
++
++/// `n` distinct ids, in no useful order: the trait promises none. Several fragments share a
++/// chunk, and both ends of the id space are among them.
++fn ids(n: usize) -> Vec<FragmentId> {
++    // Multiplying by an odd constant is a bijection modulo 2^128, so distinct chunk numbers
++    // stay distinct while consecutive ones land far apart.
++    const SCATTER: u128 = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835;
++    let mut ids: Vec<FragmentId> = (0..n - 1)
++        .map(|i| FragmentId {
++            chunk: (i as u128 / 3).wrapping_mul(SCATTER),
++            index: (i % 3) as u16,
++        })
++        .collect();
++    ids.push(FragmentId {
++        chunk: u128::MAX,
++        index: u16::MAX,
++    });
++    ids
++}
++
++/// A D server's store that holds ids and no bytes. It implements only what every
++/// [`ChunkStore`] must.
++struct IdsOnly {
++    ids: Vec<FragmentId>,
++    /// How many times the service has asked this store for a listing.
++    listings: AtomicUsize,
++    /// The listing (counted from 1) that fails, if any.
++    fails_on: Option<usize>,
++}
++
++impl IdsOnly {
++    fn holding(ids: Vec<FragmentId>) -> Self {
++        Self {
++            ids,
++            listings: AtomicUsize::new(0),
++            fails_on: None,
++        }
++    }
++}
++
++#[async_trait]
++impl ChunkStore for IdsOnly {
++    async fn put_fragment(&self, _: FragmentId, _: Bytes, _: Option<u64>) -> Result<()> {
++        Err("this double only lists".into())
++    }
++
++    async fn get_fragment(&self, _: FragmentId) -> Result<Option<Bytes>> {
++        Err("this double only lists".into())
++    }
++
++    async fn list_fragments(&self) -> Result<Vec<FragmentId>> {
++        let nth = self.listings.fetch_add(1, Ordering::Relaxed) + 1;
++        if self.fails_on == Some(nth) {
++            return Err("the disk failed part way through the listing".into());
++        }
++        Ok(self.ids.clone())
++    }
++
++    async fn delete_fragment(&self, _: FragmentId) -> Result<()> {
++        Err("this double only lists".into())
++    }
++
++    async fn health(&self) -> Result<Health> {
++        Ok(Health::Healthy)
++    }
++}
++
++/// Serve `store` as a D server on an ephemeral loopback port and return its endpoint. The
++/// listener is bound before anyone dials, so there is no startup race.
++async fn serve(store: Arc<IdsOnly>) -> (String, tokio::task::JoinHandle<()>) {
++    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
++        .await
++        .expect("bind loopback");
++    let endpoint = format!("http://{}", listener.local_addr().expect("local addr"));
++    let server = tokio::spawn(async move {
++        Server::builder()
++            .add_service(ChunkStoreServer::new(ChunkStoreService::from_arc(store)))
++            .serve_with_incoming(TcpListenerStream::new(listener))
++            .await
++            .expect("serve");
++    });
++    (endpoint, server)
++}
++
++/// Assert that `listed` is every id of `held`, each exactly once.
++fn assert_each_exactly_once(listed: Vec<FragmentId>, held: Vec<FragmentId>) {
++    let count = listed.len();
++    let listed: HashSet<FragmentId> = listed.into_iter().collect();
++    assert_eq!(listed.len(), count, "an id was listed more than once");
++    assert_eq!(count, held.len(), "the listing has the wrong length");
++    let held: HashSet<FragmentId> = held.into_iter().collect();
++    assert!(listed == held, "the listing names other ids than are held");
++}
++
++/// The success criterion: 400,000 ids, each returned exactly once, with no message-size limit
++/// raised on either end.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_d_server_with_more_ids_than_one_message_carries_is_listed_whole() {
++    let held = ids(BEYOND_ONE_MESSAGE);
++    let (endpoint, server) = serve(Arc::new(IdsOnly::holding(held.clone()))).await;
++    let client = GrpcChunkStore::connect(endpoint).await.expect("connect");
++
++    let listed = client
++        .list_fragments()
++        .await
++        .expect("the size of one gRPC message must not decide whether a D server can be listed");
++    assert_each_exactly_once(listed, held);
++    server.abort();
++}
++
++/// A store whose listing fails part way fails the whole call. What was listed before the fault
++/// is never returned as an `Ok`: GC would read it as "nothing else is held here".
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_listing_that_fails_part_way_is_an_error_and_never_a_shorter_listing() {
++    let store = Arc::new(IdsOnly {
++        fails_on: Some(3),
++        ..IdsOnly::holding(ids(BEYOND_ONE_MESSAGE))
++    });
++    let (endpoint, server) = serve(Arc::clone(&store)).await;
++    let client = GrpcChunkStore::connect(endpoint).await.expect("connect");
++
++    let outcome = client.list_fragments().await;
++    assert!(
++        outcome.is_err(),
++        "a listing that failed part way was returned as {} ids",
++        outcome.map_or(0, |listed| listed.len())
++    );
++    assert_eq!(
++        store.listings.load(Ordering::Relaxed),
++        3,
++        "the store must have served two pieces before it failed"
++    );
++    server.abort();
++}
++
++/// An old client sends today's empty request. It gets the whole listing in the one message it
++/// reads: a piece of it would look complete to that client.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn an_old_client_gets_the_whole_listing_when_it_fits_one_message() {
++    let held = ids(WITHIN_ONE_MESSAGE);
++    let (endpoint, server) = serve(Arc::new(IdsOnly::holding(held.clone()))).await;
++    let mut old_client = ChunkStoreClient::connect(endpoint).await.expect("connect");
++
++    let response = old_client
++        .list_fragments(FragmentListRequest::default())
++        .await
++        .expect("a listing that fits one message is answered as before");
++    let listed = response
++        .into_inner()
++        .ids
++        .into_iter()
++        .map(|id| {
++            let chunk = id.chunk.expect("a chunk id");
++            FragmentId {
++                chunk: (u128::from(chunk.hi) << 64) | u128::from(chunk.lo),
++                index: u16::try_from(id.index).expect("a u16 index"),
++            }
++        })
++        .collect();
++    assert_each_exactly_once(listed, held);
++    server.abort();
++}
++
++/// The same old client against a D server whose listing does not fit: an error, never a part of
++/// the listing it would take as the whole.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn an_old_client_gets_an_error_when_the_listing_does_not_fit_one_message() {
++    let (endpoint, server) = serve(Arc::new(IdsOnly::holding(ids(BEYOND_ONE_MESSAGE)))).await;
++    let mut old_client = ChunkStoreClient::connect(endpoint).await.expect("connect");
++
++    let outcome = old_client
++        .list_fragments(FragmentListRequest::default())
++        .await;
++    assert!(
++        outcome.is_err(),
++        "an old client was handed {} of {BEYOND_ONE_MESSAGE} ids as the whole listing",
++        outcome.map_or(0, |response| response.into_inner().ids.len())
++    );
++    server.abort();
++}
+diff --git a/crates/dst/tests/network.rs b/crates/dst/tests/network.rs
+index 71365c0..eedfe19 100644
+--- a/crates/dst/tests/network.rs
++++ b/crates/dst/tests/network.rs
+@@ -26,7 +26,8 @@
+ //! custodian GC reclaiming expired-lease garbage, over D servers that publish each
+ //! write on their own schedule, on the simulated-TiKV metadata model
+ //! (`support/mod.rs`). Its streaming brink leg (issue #1276) runs the same race for a
+-//! streaming PUT.
++//! streaming PUT. Property 10 (issue #1327) lists a D server in pieces while fragments
++//! are added to it and deleted from it, and while one of those pieces fails.
+ //!
+ //! Determinism holds despite the parallel fan-out: `try_join_all` /
+ //! `FuturesUnordered` poll cooperatively on one task, so completion ordering is
+@@ -239,12 +240,12 @@ impl Cluster {
+         Self::start_serving(faults.map(|fault| Arc::new(DStore::new(fault)))).await
+     }
+ 
+-    /// Stand up `N` D servers, D server `i` serving `stores[i]` over the real gRPC
+-    /// service, and a client node. Returns once every server is bound and accepting.
+-    async fn start_serving<S: ChunkStore + 'static>(stores: [Arc<S>; N]) -> Self {
++    /// Stand up one D server per store, D server `i` serving `stores[i]` over the real
++    /// gRPC service, and a client node. Returns once every server is bound and accepting.
++    async fn start_serving<S: ChunkStore + 'static, const D: usize>(stores: [Arc<S>; D]) -> Self {
+         let handle = Handle::current();
+-        let mut server_ids = Vec::with_capacity(N);
+-        let mut endpoints = Vec::with_capacity(N);
++        let mut server_ids = Vec::with_capacity(D);
++        let mut endpoints = Vec::with_capacity(D);
+ 
+         for (i, store) in stores.into_iter().enumerate() {
+             let ip: IpAddr = format!("10.0.0.{}", i + 2).parse().unwrap();
+@@ -2326,6 +2327,198 @@ fn the_streaming_brink_leg_reaches_every_outcome_of_the_race() {
+     );
+ }
+ 
++// ---- Property 10 (issue #1327): a D server listed in pieces, beside adds and deletes ----
++
++/// Fragments held for the whole of a property-10 listing: just enough that it takes three
++/// pieces of the D server's 4,096 ids. Both legs fail if it took fewer.
++const LISTED_HELD: usize = 10_000;
++
++/// What happened at property 10's D server, in order.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Listed {
++    /// The store served one piece of the listing.
++    Piece,
++    /// The store failed a piece of the listing.
++    Failed,
++    Added(FragmentId),
++    Deleted(FragmentId),
++}
++
++/// Property 10's D server: it holds fragment ids and no bytes, and records what is done to it.
++/// It leaves `list_fragments_page` to the trait's default body, which calls `list_fragments`
++/// once for each piece, so each call here is one piece.
++struct ListedDServer {
++    held: Mutex<BTreeSet<FragmentId>>,
++    events: Mutex<Vec<Listed>>,
++    /// The piece (counted from 1) that fails, if any.
++    fails_on: Option<usize>,
++}
++
++impl ListedDServer {
++    fn holding(held: impl IntoIterator<Item = FragmentId>, fails_on: Option<usize>) -> Arc<Self> {
++        Arc::new(Self {
++            held: Mutex::new(held.into_iter().collect()),
++            events: Mutex::new(Vec::new()),
++            fails_on,
++        })
++    }
++
++    fn events(&self) -> Vec<Listed> {
++        self.events.lock().unwrap().clone()
++    }
++}
++
++#[async_trait]
++impl ChunkStore for ListedDServer {
++    async fn put_fragment(&self, id: FragmentId, _: Bytes, _: Option<u64>) -> Result<()> {
++        self.held.lock().unwrap().insert(id);
++        self.events.lock().unwrap().push(Listed::Added(id));
++        Ok(())
++    }
++
++    async fn get_fragment(&self, _: FragmentId) -> Result<Option<Bytes>> {
++        Err("property 10's D server holds no bytes".into())
++    }
++
++    async fn list_fragments(&self) -> Result<Vec<FragmentId>> {
++        let mut events = self.events.lock().unwrap();
++        let pieces = events.iter().filter(|&&e| e == Listed::Piece).count();
++        if self.fails_on == Some(pieces + 1) {
++            events.push(Listed::Failed);
++            return Err("the disk failed part way through the listing".into());
++        }
++        events.push(Listed::Piece);
++        Ok(self.held.lock().unwrap().iter().copied().collect())
++    }
++
++    async fn delete_fragment(&self, id: FragmentId) -> Result<()> {
++        self.held.lock().unwrap().remove(&id);
++        self.events.lock().unwrap().push(Listed::Deleted(id));
++        Ok(())
++    }
++
++    async fn health(&self) -> Result<Health> {
++        Ok(Health::Healthy)
++    }
++}
++
++/// A fragment at a seed-chosen place in the id space. Its index is even for a fragment held
++/// throughout and odd for one that comes and goes, so no id is ever both.
++fn listed_id(rng: &mut rand_chacha::ChaCha8Rng, held: bool) -> FragmentId {
++    FragmentId {
++        chunk: (u128::from(rng_u64(rng)) << 64) | u128::from(rng_u64(rng)),
++        index: between(rng, 0, 4) as u16 * 2 + u16::from(!held),
++    }
++}
++
++/// List the cluster's first D server once through the real client on the client node.
++async fn list_over_network(cluster: &Cluster) -> Result<Vec<FragmentId>> {
++    let endpoint = cluster.endpoints[0].clone();
++    on_client(cluster, move || async move {
++        GrpcChunkStore::connect(endpoint)
++            .await
++            .expect("connect")
++            .list_fragments()
++            .await
++    })
++    .await
++}
++
++/// Property 10 (issue #1327), race leg — fragments are added to a D server and deleted from it at
++/// seed-chosen moments while one listing reads it in pieces. Every fragment held from the
++/// listing's start to its end is listed, exactly once, and nothing is listed that was never held.
++/// A held fragment missing from an `Ok` listing is what GC must never see: it would delete that
++/// position's mark while the bytes are still there.
++#[madsim::test]
++async fn a_listing_in_pieces_beside_adds_and_deletes_keeps_every_held_fragment() {
++    let mut rng = rand_seed();
++    let held: BTreeSet<FragmentId> = (0..LISTED_HELD)
++        .map(|_| listed_id(&mut rng, true))
++        .collect();
++    // The fragments that come and go: these are stored at the start, the rest are added later.
++    let mut present: Vec<FragmentId> = (0..64).map(|_| listed_id(&mut rng, false)).collect();
++    let mut ever: BTreeSet<FragmentId> = held.iter().chain(&present).copied().collect();
++    let store = ListedDServer::holding(ever.iter().copied(), None);
++    let cluster = Cluster::start_serving([Arc::clone(&store)]).await;
++
++    // An add and a delete every 0.8 ms at most. The network takes at least 1 ms each way, so
++    // both land between any two pieces, at every seed. Some fragments share a chunk with a held
++    // one, and any may be on either side of the listing's cursor.
++    let churn = madsim::task::spawn({
++        let store = Arc::clone(&store);
++        let chunks: Vec<u128> = held.iter().map(|id| id.chunk).collect();
++        async move {
++            loop {
++                let mut id = listed_id(&mut rng, false);
++                if rng_u64(&mut rng).is_multiple_of(2) {
++                    id.chunk = chunks[rng_u64(&mut rng) as usize % chunks.len()];
++                }
++                sleep(Duration::from_micros(between(&mut rng, 0, 400))).await;
++                store.put_fragment(id, Bytes::new(), None).await.unwrap();
++                present.push(id);
++                sleep(Duration::from_micros(between(&mut rng, 0, 400))).await;
++                let gone = present.swap_remove(rng_u64(&mut rng) as usize % present.len());
++                store.delete_fragment(gone).await.unwrap();
++            }
++        }
++    });
++    let listed = list_over_network(&cluster).await.expect("list");
++    churn.abort();
++    let events = store.events();
++
++    let once: BTreeSet<FragmentId> = listed.iter().copied().collect();
++    assert_eq!(once.len(), listed.len(), "a fragment was listed twice");
++    let missing = held.difference(&once).count();
++    assert_eq!(
++        missing, 0,
++        "{missing} held fragments are not in the listing"
++    );
++    ever.extend(events.iter().filter_map(|event| match event {
++        Listed::Added(id) => Some(*id),
++        _ => None,
++    }));
++    assert!(once.is_subset(&ever), "a fragment never held was listed");
++
++    // The leg reached its case. What lies between two pieces is what `split` leaves inside.
++    let around: Vec<&[Listed]> = events.split(|&event| event == Listed::Piece).collect();
++    let pieces = around.len() - 1;
++    assert!(pieces >= 3, "the listing took only {pieces} pieces");
++    assert!(
++        around[1..pieces].iter().any(|between| {
++            between.iter().any(|e| matches!(e, Listed::Added(_)))
++                && between.iter().any(|e| matches!(e, Listed::Deleted(_)))
++        }),
++        "no add and delete landed between two pieces"
++    );
++}
++
++/// Property 10 (issue #1327), fault leg — the D server's store fails a seed-chosen piece after the
++/// first. The whole listing is an error; the pieces already read are never returned as if they
++/// were all of it.
++#[madsim::test]
++async fn a_listing_whose_later_piece_fails_is_an_error() {
++    let mut rng = rand_seed();
++    let held: BTreeSet<FragmentId> = (0..LISTED_HELD)
++        .map(|_| listed_id(&mut rng, true))
++        .collect();
++    let fails_on = between(&mut rng, 2, 3) as usize;
++    let store = ListedDServer::holding(held, Some(fails_on));
++    let cluster = Cluster::start_serving([Arc::clone(&store)]).await;
++
++    let outcome = list_over_network(&cluster).await;
++    let events = store.events();
++    assert_eq!(
++        events,
++        [vec![Listed::Piece; fails_on - 1], vec![Listed::Failed]].concat(),
++        "the listing must have read every piece before the one that failed, and none after"
++    );
++    assert!(
++        outcome.is_err(),
++        "a listing that failed on piece {fails_on} was returned as {} ids",
++        outcome.map_or(0, |listed| listed.len())
++    );
++}
++
+ /// A seed-derived RNG for the per-test fault selection, drawn from madsim's
+ /// seeded global RNG so the whole campaign — *which* links are faulted included —
+ /// reproduces from the run seed (ADR-0009).
+diff --git a/crates/proto/proto/wyrd/v0/chunk.proto b/crates/proto/proto/wyrd/v0/chunk.proto
+index 3db8935..af3518e 100644
+--- a/crates/proto/proto/wyrd/v0/chunk.proto
++++ b/crates/proto/proto/wyrd/v0/chunk.proto
+@@ -74,14 +74,47 @@ message FragmentGetResponse {
+   optional bytes fragment = 1;
+ }
+ 
+-// Walk what a D server holds (M3, proposal 0005): scrub enumerates a store's
+-// fragments to diff them against the chunk map. No request parameters — a store
+-// reports the whole set it holds.
+-message FragmentListRequest {}
++// Walk what a D server holds (M3, proposal 0005): GC diffs a store's fragments
++// against the chunk map. The whole set need not fit one message (issue #1327), so
++// a client asks for it in pieces: it sends `page`, and repeats the call from the
++// reply's `page.next` until a reply carries none. A listing is complete or it is an
++// error: when any piece fails, the pieces before it are not the whole set.
++//
++// **Additive and optional**, so either end may be one version behind. The two
++// sides tell each other apart by the presence of `page`, never by a version:
++//   no `page` in the request — a client from before #1327. It takes one reply as
++//                  the whole set, so the server sends the whole set or an error,
++//                  never a piece. A set too big for one message stays unreadable
++//                  to such a client, as it always was.
++//   no `page` in the reply   — a server from before #1327, which ignored the
++//                  request's `page`. `ids` is the whole set, whatever the client
++//                  had asked to resume from.
++message FragmentListRequest {
++  FragmentListPageRequest page = 1;
++}
++
++// Ask for one piece. The server bounds its size and the work it does for it, so a
++// piece may hold few ids, or none, and still not be the last.
++message FragmentListPageRequest {
++  // Resume strictly after this position: the `next` of the previous reply. Absent
++  // in the first request.
++  FragmentId after = 1;
++}
+ 
+ message FragmentListResponse {
+-  // Every fragment id this store currently holds. Order is unspecified.
++  // Without `page`: every fragment id this store currently holds, in no promised
++  // order. With `page`: the ids of this piece, strictly ascending by chunk id and
++  // then by index, all of them after the request's `after`.
+   repeated FragmentId ids = 1;
++  FragmentListPage page = 2;
++}
++
++// Marks a reply as one piece of the listing.
++message FragmentListPage {
++  // Where to resume. A position, not necessarily a fragment the store holds; past
++  // the request's `after`, and not before any id in this reply. Absent only in the
++  // last piece.
++  FragmentId next = 1;
+ }
+ 
+ // Reclaim a fragment's bytes (M3, proposal 0005): GC deletes orphaned fragments.
+diff --git a/crates/traits/src/lib.rs b/crates/traits/src/lib.rs
+index 4c07a87..c97cf7b 100644
+--- a/crates/traits/src/lib.rs
++++ b/crates/traits/src/lib.rs
+@@ -16,6 +16,7 @@
+ #![forbid(unsafe_code)]
+ 
+ use std::fmt;
++use std::num::NonZeroUsize;
+ use std::time::Duration;
+ 
+ use async_trait::async_trait;
+@@ -41,7 +42,10 @@ pub fn chunk_hex(id: ChunkId) -> String {
+ /// `ec_fragment_index` (ADR-0019). A chunk under `replication(1)`/`none` has a
+ /// single fragment at index 0; an erasure-coded chunk has `k + m` fragments at
+ /// indices `0..k+m`.
+-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++///
++/// Ordered by chunk id, then by index: the order a listing in pieces walks
++/// ([`ChunkStore::list_fragments_page`]).
++#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+ pub struct FragmentId {
+     /// The chunk this fragment belongs to.
+     pub chunk: ChunkId,
+@@ -1401,6 +1405,17 @@ pub enum Health {
+     Unhealthy,
+ }
+ 
++/// One piece of a store's fragment listing, as
++/// [`ChunkStore::list_fragments_page`] returns it.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct FragmentPage {
++    /// The fragments in this piece, strictly ascending.
++    pub ids: Vec<FragmentId>,
++    /// The cursor to resume from, or `None` when nothing is left to list. A
++    /// position in the order, not necessarily a fragment the store holds.
++    pub next: Option<FragmentId>,
++}
++
+ /// Stores and retrieves erasure-coded chunk fragments, addressed by
+ /// [`FragmentId`] — chunk id plus fragment index.
+ ///
+@@ -1507,8 +1522,57 @@ pub trait ChunkStore: Send + Sync {
+     /// since an absent fragment by definition never appears in it. Added
+     /// additively for M3; it neither moves bytes nor interprets them beyond
+     /// their addressing.
++    ///
++    /// The listing is **complete or an error**: every fragment held from the start
++    /// of the call to its end is in it. GC deletes the marks of positions no listing
++    /// reported, so a store that could not read part of what it holds must fail
++    /// rather than return what it did read.
+     async fn list_fragments(&self) -> Result<Vec<FragmentId>>;
+ 
++    /// List **one bounded piece** of what this store holds, starting strictly after
++    /// `after`. A D server serves its listing through this, so that no piece outgrows
++    /// one message or one request timeout however much the store holds (issue #1327).
++    /// The counterpart for metadata keys is [`MetadataStore::scan_page`].
++    ///
++    /// Calling it from `None` and then from each [`FragmentPage::next`] until that is
++    /// `None` walks the whole store. The clauses that make such a walk as complete as
++    /// one [`list_fragments`](ChunkStore::list_fragments) bind every implementation:
++    ///
++    /// 1. **Order.** `ids` is strictly ascending in [`FragmentId`]'s order, and every
++    ///    id in it is after `after`.
++    /// 2. **Bound.** At most `limit` ids. An implementation bounds its work by `limit`
++    ///    too, so it may return fewer, or none, with `next` still set: a short piece is
++    ///    not the last one.
++    /// 3. **Progress.** `next` is after `after` and not before any id in `ids`. It is
++    ///    `None` only when nothing is left to list.
++    /// 4. **No skip.** A fragment held from the start of the walk to its end is in
++    ///    exactly one piece. One added or deleted meanwhile may be in it or not; no
++    ///    snapshot is required.
++    /// 5. **Whole or `Err`**, as for [`list_fragments`](ChunkStore::list_fragments).
++    ///
++    /// The default body cuts the piece out of a full `list_fragments`. It is correct on
++    /// every store, and it does the whole listing's work for each piece: a store whose
++    /// listing is expensive overrides it.
++    async fn list_fragments_page(
++        &self,
++        after: Option<FragmentId>,
++        limit: NonZeroUsize,
++    ) -> Result<FragmentPage> {
++        let limit = limit.get();
++        let mut ids = self.list_fragments().await?;
++        ids.retain(|&id| Some(id) > after);
++        let more = ids.len() > limit;
++        if more {
++            // The `limit` lowest ids move to the front; only those need sorting.
++            ids.select_nth_unstable(limit);
++            ids.truncate(limit);
++        }
++        ids.sort_unstable();
++        ids.dedup();
++        let next = if more { ids.last().copied() } else { None };
++        Ok(FragmentPage { ids, next })
++    }
++
+     /// Remove the bytes stored for `id`. **Idempotent**: deleting a fragment the
+     /// store does not hold succeeds with `Ok(())`, so a retried or duplicated GC
+     /// reclaim is not an error. The maintenance plane's **GC** loop (M3, proposal
+diff --git a/docs/design/architecture/05-building-block-view.md b/docs/design/architecture/05-building-block-view.md
+index 07931b0..f63614d 100644
+--- a/docs/design/architecture/05-building-block-view.md
++++ b/docs/design/architecture/05-building-block-view.md
+@@ -190,6 +190,10 @@ Where atomicity lives and where the bulk of correctness risk concentrates.
+ 
+ A zone is the unit of atomicity and the unit of (intra-provider) federation.
+ 
++**Listing a D server (#1327).** GC, the reconcile after a restore and the retirement listing each need every fragment id a D server holds. `ListFragments` sends them in pieces of at most 4,096 ids, ascending by chunk id and then by index. Each reply names the position to resume after, and the client repeats the call until a reply names none, so the size of one gRPC message does not decide whether a D server can be listed. The D server keeps nothing between two pieces. A listing is **complete or an error**: every fragment held from the start of the call to its end is in it exactly once, and a piece that fails, repeats an id or does not advance fails the whole call. That is a safety rule, because GC deletes the marks of positions that no listing reported. A fragment written or deleted while the listing runs may be in it or not.
++
++A limit remains, and the disk sets it. The filesystem store keeps one directory per chunk under one root. For each piece it reads all the root's names again and opens at most 4,096 chunk directories, so one listing costs (chunks × pieces) name reads, and each piece must still be answered within the custodian client's 10-second timeout. How many fragments a D server can hold before that fails has not been measured (#1364).
++
+ #### The metadata model
+ 
+ Hierarchical: **inode + dirent**, not path-as-key.
+diff --git a/docs/design/architecture/08-crosscutting-concepts.md b/docs/design/architecture/08-crosscutting-concepts.md
+index f6e7eaa..1351c54 100644
+--- a/docs/design/architecture/08-crosscutting-concepts.md
++++ b/docs/design/architecture/08-crosscutting-concepts.md
+@@ -86,6 +86,8 @@ A half-upgraded fleet is the normal state during a rolling upgrade (constraint 2
+ 
+ **Two compatibility axes.** *Wire*: every inter-component contract is versioned protobuf (`proto`), evolved by addition — neighbours interoperate across at least a one-version gap, so fields are never repurposed and removals lag deprecation by a release. *On-disk*: the chunk/fragment format carries its own version and EC-scheme id (ADR-0002, ADR-0019); a reader accepts every format version it claims to support, because data outlives the software that wrote it — old-format data is read, never rejected.
+ 
++**The fragment listing is a worked example (#1327).** `ListFragments` grew from one reply to a series of pieces (section 5, L4) by one added field in the request and one in the reply, and each end recognises an older peer by the absence of that field. A new client against an old D server gets what it always got: the whole listing in one reply, or an error when that does not fit one message. An old client against a new D server gets the same. The D server never sends it a piece, because that client would take the piece for the whole. So custodians and D servers can be upgraded in either order, and a D server whose listing does not fit one message can be listed once both are new.
++
+ **Tested, not hoped.** Skew is exercised under the deterministic-simulation harness (ADR-0009): a simulated zone runs mixed-version nodes from a seed and asserts the commit protocol and read path stay correct across the gap. On-disk compatibility is pinned by conformance vectors per format version (`specs/conformance/`) that every reader must accept, and a mixed-version matrix in CI gates the one-version-gap guarantee (Q8) — the structural complement to the load/fault scenarios in section 10.
+ 
+ **A metadata record's shape evolves the same way (proposal 0016 decision 7(a)).** An inode's chunk map is either **flat** (the chunk list inline, a JSON array — the shape every record written before segmentation carries, needed because one metadata value has a size ceiling far below the launch object-size target) or **segmented** (a JSON object: the segment-group identity `{nonce, epoch}`, a segment count, and the segment table, with the chunks themselves in per-segment `seg:<nonce>:<epoch>:<index>` records). The two are told apart by JSON *type*, so a pre-existing record decodes and re-encodes **byte-identically** — a correctness requirement, not hygiene: every metadata compare-and-swap in the system is `require(key, encode(prior))` compared byte-for-byte against the stored value, so an encoding that gained a tag or a wrapper would turn every overwrite, backfill, reconstruction and rebalance of every pre-existing object into a permanent conflict. `seg:`/`seggrp:` are **new key prefixes** over which nothing older reads, so their introduction needs no migration and rewrites no existing record. Structural invariants of the segmented shape — the segment count agreeing with the table, a gap-free ascending index sequence, every index inside the fixed-width key space the `seg:` grammar can address (which is therefore also the *format's* maximum segment count), a contiguous byte tiling that spans exactly the object's recorded size (and one whose arithmetic stays inside `u64`, since a wrapped span would agree with a forged size), a well-formed nonce, and one segment record's chunk lengths summing (checked, never wrapped) to the span it declares — are enforced **at decode**: a malformed record is an error, never a value a consumer could half-resolve. **Capacity** is deliberately not one of those invariants: the ceiling on how many segments a root may name is a number a deployment picks, so it is enforced only where a table becomes *work* — a publication that writes one, and the range read that would spend one — and a limit that moves later can never make an already-published object *undecodable*. That ceiling is itself sized with **2× headroom**: a worst-case segment *table* encodes to at most *half* the tightest backend's value limit and the other half is a reserve for the rest of the record — the object metadata a client supplies, whose width is the caller's, and whatever field a later revision adds — because a root that only just fits is one a later field addition would make unwritable, and an object whose root can no longer be re-written is an object whose placement can never be repaired. The nonce is a **validated type** rather than a string for the same class of reason: the `seg:` range derived from it is what a cleanup pass deletes, so a nonce carrying the key grammar's separator would name another generation's live range. The key space is the opposite case and that is why it *is* checked at decode: a segment past it has no canonical key at any setting, so no reader, GC pass or repair could ever address its record. Symmetrically, a shape this build cannot yet resolve or publish is refused **on the way in** as well: until the staged-publication committer exists, creating an inode with a segmented map, or superseding one, is a typed error rather than a root written over segments that do not exist (or one whose `seg:` records nothing would ever reclaim). Every *existing* consumer of a chunk map obeys the same rule from the other side — the read path, the delete that must orphan an object's fragments, the maintenance loops that reclaim or move them, the id recovery that must not re-mint them all treat a shape they cannot resolve as a typed error **for that object** rather than as an empty chunk list, because "this object owns no chunks" is indistinguishable from a zero-length object and is precisely how a live object's fragments would become unreferenced and be collected. Landing the shape and its codec ahead of any producer or resolver (this slice) keeps the byte-identical, always-flat behaviour of every object in the fleet unchanged until a later slice actually publishes a segmented map.
