@@ -1,0 +1,13 @@
+**Would:** stop-for-human — 5 HUMAN finding\(s\).  
+**Today's rule (auto-iterate, as `pdca flow` applies it) decides:** rebuild.  
+**Success criterion met (model's view):** yes.
+
+| Type | Prio | Finding | Where | Source |
+|---|---|---|---|---|
+| HUMAN | P1 | Approve the new normative reader rule that a v1 fragment with bytes after its payload checksum MUST be rejected. | docs/design/specs/chunk-format/v1.md:120 | check-review C1 Spec \(NEEDS-HUMAN\) |
+| HUMAN | P1 | Decide whether to add the trailing-bytes vector to v1 without a format\_version bump, given that conformance/v1.md:65 says adding a vector is a version bump, and whether to reword that line in this PR. | docs/design/specs/conformance/v1.md:65 | check-review T5 Judgment \(NEEDS-HUMAN\); check-advisory-adversary |
+| HUMAN | P1 | Accept that stored fragments with trailing bytes become unreadable and stop being repair sources, with no recovery tool, so single-copy chunks become data loss. | crates/custodian/src/reconstruction.rs:998 | check-review Validation — fitness-to-purpose \(concrete objection\) |
+| HUMAN | P2 | The mutation gate tested zero of 9 mutants because cargo mutants copies the tree without .git and two existing advisory-db tests fail on the unmutated baseline. Accept the narrower evidence or require a Git-aware rerun. | gate-logs/C5-mutants.log:329 | C5-mutants gate \(fail, non-gating\); check-review C5 Causal adequacy \(NEEDS-HUMAN\) |
+| HUMAN | P3 | Confirm the merged and closed-unmerged prior-art search for every affected path, especially xtask/src/vectors.rs; the reviewer's one-commit checkout with no remote cannot verify it. | brief.md:75 | check-review T4 Contribution \(NEEDS-HUMAN\) |
+
+Notes: No builder-fixable defect remains. The gating gates pass, red→green is independently reproduced for the empty, non-empty and extended-header cases, diff coverage is 100%, and the code and security reviews are clean. A further rebuild would not help: this is round 3, and every open item needs human authority. Two §6 rows appear stale against the current brief. The 'stored-data recovery rests on an unsupported guarantee' item is already corrected, since the brief now says repair is not guaranteed and lists the conditions. The 'scope leaves the versioning conflict unresolved' item is now named explicitly as sign-off decision 2. Both fold into the HUMAN findings above. The many deferred rows duplicate the five findings listed. The mutants gate needs a harness fix: add --copy-vcs=true to scripts/mutants-in-diff. The builder reports that, with that flag, the baseline passes and the 9 mutants give 7 caught, 2 unviable and 0 missed. This is worth a harness follow-up issue whatever the human decides.

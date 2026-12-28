@@ -1,0 +1,10 @@
+Assets: bulk chunk data / fragment integrity (§14.1); boundaries: untrusted fragment bytes from the least-trusted D-server tier into storage verification, readers and custodian maintenance (§14.2).
+
+No security findings or NEEDS-HUMAN items. This diff strengthens malformed-fragment rejection; no weakened defence or threat-model mismatch was found.
+
+- `crates/chunk-format/src/codec.rs:133` rejects trailing bytes after header-checksum verification and checked length arithmetic, before payload copying. Existing truncation, payload-checksum and identity checks remain effective; downstream verification propagates rejection (`crates/chunkstore-fs/src/lib.rs:167`, `crates/core/src/repair.rs:125`). The new error contains no fragment data (`crates/chunk-format/src/error.rs:79`). This reinforces §14.5 “Malformed / malicious fragment parse” and preserves “Silent bit rot / fragment corruption” and “Tampered-fragment substitution”.
+- Abuse-case coverage asserts rejection, not merely successful execution: `crates/chunk-format/tests/trailing_bytes.rs:38` covers empty/non-empty payloads, header extensions and multiple suffix forms; `crates/chunk-format/tests/trailing_bytes.rs:78` preserves truncation/corruption errors. The new invalid vector requires `TrailingBytes` (`xtask/src/vectors.rs:237`), enforced by `xtask/src/conformance.rs:84`. These satisfy the touched §14.6–§14.7 malformed-fragment surface.
+- The normative rule (`docs/design/specs/chunk-format/v1.md:120`) and generator/fixture consistency check (`xtask/src/vectors.rs:287`) reinforce §14.5 “Multi-language client divergence”. The generator refactor uses repository-defined paths and fixtures; no dependency, feature, build script or CI-action changes widen §14.5 “Supply-chain compromise”.
+
+Read-only review. Frozen C4-verify evidence records four tests passing with the fix and three failing without it; C4-ci records existing corruption tests, generator consistency and all conformance vectors passing. No builds or tests were run for this review.
+<!-- pdca:leaf-complete -->

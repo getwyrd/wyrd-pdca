@@ -1,0 +1,34 @@
+Issue #289 hardens workflow shell scripts against GitHub expression interpolation; independent checks pass with no implementation finding, while live Actions behavior and fitness-to-purpose remain human decisions.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | Acceptance is locally falsifiable and distinguishes the interpolation rule from retained runtime behavior; `brief.md:15`, `brief.md:54`. |
+| C2 Reproduction (red pre-fix) | PASS | Independently stashing the tracked fix makes the repository scan fail on exactly the four original expressions while all eight fixture tests pass; `reviewer-red-green.log:46`, `reviewer-red-green.log:57`. |
+| C3 Change | PASS | The affected jobs retain their triggers, permissions, matrix and artifact definitions; parsed comparison isolates the intended environment bindings and four substitutions; `reviewer-workflow-check.log:4`, `.github/workflows/mutants.yml:137`. |
+| C4 Verification (red→green) | PASS | Restoring the patch makes all nine tests pass; independent formatting and targeted clippy checks also pass, with full CI supported by frozen output; `reviewer-red-green.log:93`, `reviewer-static-checks.log:14`, `gate-logs/C4-ci.log:6627`. |
+| C5 Causal adequacy | PASS | Quoted environment data removes the script-text interpolation cause, including expansion before the privileged scope; no capability probe or fallback masks it; `.github/workflows/mutants.yml:139`, `.github/workflows/mutants.yml:237`, `.github/workflows/mutants.yml:287`. |
+| T1 Structure | PASS | Enforcement runs in the existing xtask test target without adding a production dependency or changing runtime architecture; the new test root forbids unsafe code; `xtask/tests/workflow_run_expressions.rs:13`, `gate-logs/C4-ci.log:5695`. |
+| T2 Shape | PASS | Failures identify the source file and line, and the documented unsupported YAML forms produce errors; formatting and lint checks pass; `xtask/tests/workflow_run_expressions.rs:485`, `xtask/tests/workflow_run_expressions.rs:767`, `reviewer-static-checks.log:1`. |
+| T3 Runtime | NEEDS-HUMAN | Confirm fetch/diff, scoped shard execution and report discovery in real GitHub Actions — that runtime was not exercised, so local evidence establishes parsing and shell syntax only; `brief.md:54`, `reviewer-workflow-check.log:6`, `reviewer-prior-art.log:38`. |
+| T4 Contribution | PASS | Merged history and closed/unmerged PR file lists were checked against all three affected paths; no rejected equivalent was found; contribution-artifact auditing is N/A until publish; `reviewer-prior-art.log:3`, `reviewer-prior-art.log:37`, `gate-logs/T4-contribution.log:10`. |
+| T5 Judgment | PASS | The regression cases now exercise the earlier script/data-boundary and structural-key concerns; no additional builder-fixable defect was established; `xtask/tests/workflow_run_expressions.rs:646`, `xtask/tests/workflow_run_expressions.rs:741`, `reviewer-red-green.log:93`. |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Accept the no-interpolation policy and the guard's documented YAML subset for future workflow authoring — passing tests cannot decide whether those authoring constraints fit maintainers' needs; `AGENTS.md:96`, `xtask/tests/workflow_run_expressions.rs:7`, `brief.md:25`. |
+
+Source citations resolve under `$PDCA_TARGET`; evidence citations resolve in this leaf directory. The disposable target matched `patch.diff` before and after the stash/pop rerun (`reviewer-red-green.log:1`, `reviewer-red-green.log:96`). No target-state caveat arose, and the patch was restored unchanged. No `INTEGRATION.md` was supplied or found under the target.
+
+Independent verification used the actual Cargo test target, with no tool shim. A separate PyYAML scan found no expressions in 73 scripts across 21 workflow files, and all three edited scripts passed `bash -n` (`reviewer-workflow-check.log:1`). This supports local correctness, not live Actions execution. The broad instance-scoped gate wrappers were not rerun; their frozen logs were read:
+
+- **C4-ci: PASS from captured execution.** The log includes the regression suite, dependency audits, conformance, statics checks and DST, ending successfully (`gate-logs/C4-ci.log:5695`, `gate-logs/C4-ci.log:5850`, `gate-logs/C4-ci.log:6627`).
+- **C4-verify: PASS, independently corroborated.** The frozen red leg names the same four original expressions (`gate-logs/C4-verify.log:27`). **C4-diff-cov: N/A**, because no production Rust lines change (`gate-logs/C4-diff-cov.log:10`).
+- **T4-batch-review: PASS from captured execution**, with three clean passes (`gate-logs/T4-batch-review.log:10`). **host-tikv: PASS from captured compilation**, for both the backend and server feature selection (`gate-logs/host-tikv.log:114`, `gate-logs/host-tikv.log:213`).
+- **T4-contribution: N/A.** The description is drafted later, and the substantive audit must rerun at publish (`gate-logs/T4-contribution.log:10`). **C5-mutants remains pending**, explicitly assigned to the settled round; it supplies no green evidence here (`check-gates.json:70`).
+
+The earlier prior-art uncertainty is resolved by direct investigation. Path-filtered main history returned 31 workflow commits, seven policy commits and no existing regression-test commits. All 28 closed/unmerged search candidates had their changed-file lists inspected; the five touching this workflow changed only install-action versions. Exact source URLs and relevant diffs are retained in `reviewer-prior-art.json`; the concise results are in `reviewer-prior-art.log:1`. The nine currently open PRs are Dependabot changes, so no open PR carrying this patch was available for runtime observation (`reviewer-prior-art.log:38`).
+
+To discharge T3, inspect actual logs rather than job conclusions, because both mutation steps retain `continue-on-error` (`.github/workflows/mutants.yml:120`, `.github/workflows/mutants.yml:213`):
+
+1. Once the draft PR exists, locate its run with `gh run list -R getwyrd/wyrd --workflow mutants.yml --event pull_request`, then select it with `gh run view -R getwyrd/wyrd --log`. Verify its revision includes this patch, fetch/diff against `main` produce no Git errors, and `mutants in this diff: N` follows. Zero mutants alone is insufficient.
+2. After merge, inspect the next nightly run, or launch the planned manual sweep with `gh workflow run mutants.yml -R getwyrd/wyrd --ref main`. Read one shard's log and confirm actual mutant execution, no shard-argument error, and an uploaded report.
+3. In that same run, compare downloaded reports with the survivors result. Every downloaded shard must count as present; any `Incomplete: shard(s)` list must name only shards without reports (`.github/workflows/mutants.yml:271`, `.github/workflows/mutants.yml:287`).
+
+<!-- pdca:leaf-complete -->

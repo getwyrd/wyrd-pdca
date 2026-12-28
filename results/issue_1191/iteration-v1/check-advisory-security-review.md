@@ -1,0 +1,8 @@
+Assets: gateway availability, object/chunk integrity, metadata/namespace and commit point; boundaries: Internet clients → S3 gateway (L1), and L1 → storage/metadata.
+
+No implementation-level security weakening found. The patch strengthens resistance to silent request bodies while preserving authentication-before-read, size and integrity checks, and failure-before-publication/deletion. It introduces no dependency, unsafe code, or additional sensitive error detail.
+
+- Threat-model currency — `crates/gateway-s3/src/dispatch.rs:55` extends the shared 30-second transport-idle defence to every body-reading route, but `docs/design/architecture/14-threat-model.md:113` (§14.5 Write-path DoS / resource exhaustion) still describes only admission controls, and `docs/design/architecture/14-threat-model.md:141` (§14.7 Threat → test map) omits this defence's coverage. Record the expanded mitigation, link the updated runtime description at `docs/design/architecture/06-runtime-view.md:26`, and map the existing regression at `crates/server/tests/s3_request_body_idle.rs:728`. Describe its body-read scope accurately: this is an inactivity bound, not a total request deadline.
+
+Abuse-case coverage checks timeout responses, released connections and unchanged object/bucket/upload state; successful complete-body and slow-client controls prevent vacuous success. Frozen `gate-logs/C4-verify.log` records all 17 stalled cases failing before the fix and all four tests passing afterward; `gate-logs/C4-ci.log` also records the existing UploadPart and timer regressions passing. Review was read-only; no builds or tests were run.
+<!-- pdca:leaf-complete -->

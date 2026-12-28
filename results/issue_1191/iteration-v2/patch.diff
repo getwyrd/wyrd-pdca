@@ -1,0 +1,1867 @@
+diff --git a/crates/gateway-s3/Cargo.toml b/crates/gateway-s3/Cargo.toml
+index 4c9b8c5..a62ef9d 100644
+--- a/crates/gateway-s3/Cargo.toml
++++ b/crates/gateway-s3/Cargo.toml
+@@ -36,12 +36,12 @@ crc32c.workspace = true
+ # and delete nothing; delegating the whole grammar to a vetted parser (rather than a hand-rolled
+ # well-formedness pass) is what makes that invariant structural instead of a list of point checks.
+ roxmltree.workspace = true
+-# The runtime that hosts the listener, and times an UploadPart body that sends nothing
++# The runtime that hosts the listener, and times a request body that sends nothing
+ # (`multipart_body`). The aws-chunked decoder spawns no task (#1192).
+ tokio.workspace = true
+ 
+ [dev-dependencies]
+-# `test-util` adds the `start_paused` virtual clock, so the UploadPart body's idle bound
++# `test-util` adds the `start_paused` virtual clock, so a request body's idle bound
+ # (`multipart_body`) is tested at its real 30 s without the test waiting that long.
+ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+ # The access-line test asserts on what the subscriber ACTUALLY emitted — a capturing `fmt`
+diff --git a/crates/gateway-s3/src/bucket.rs b/crates/gateway-s3/src/bucket.rs
+index db4a553..c1a4edb 100644
+--- a/crates/gateway-s3/src/bucket.rs
++++ b/crates/gateway-s3/src/bucket.rs
+@@ -6,7 +6,6 @@
+ //! and the S3 answers — and the composition root holds the record, which it creates once under
+ //! `require_absent` and never changes, and removes only behind the bucket's deletion fence.
+ 
+-use axum::body::Body;
+ use axum::http::{HeaderMap, HeaderValue, StatusCode};
+ use axum::response::Response;
+ use wyrd_gateway_core::{
+@@ -18,6 +17,7 @@ use crate::bulk_delete::{char_data, malformed_xml};
+ use crate::error::{error_response, gateway_error_response, xml_escape};
+ use crate::listing::{iso8601, list_response};
+ use crate::multipart::{read_intact_body, xml10_text};
++use crate::multipart_body::RequestBody;
+ use crate::object::empty_response;
+ use crate::request_id::RequestId;
+ use crate::routing::{parse_part_number, DecodedQuery};
+@@ -278,7 +278,7 @@ pub(crate) async fn create_bucket<G>(
+     query: &DecodedQuery,
+     headers: &HeaderMap,
+     payload: sigv4::PayloadHash,
+-    body: Body,
++    body: RequestBody,
+ ) -> Response
+ where
+     G: ContainerGateway,
+@@ -349,10 +349,6 @@ where
+     // gateway does (`x-amz-acl: private`, `x-amz-object-ownership: BucketOwnerEnforced`).
+     // deferred: #513 — refuse ACL, grant and object-ownership headers instead of ignoring them
+     // Nothing reaches the seam, which commits, until the body has arrived whole and as signed.
+-    // This read waits on the client with no deadline, as multipart Create's does
+-    // (`multipart::intact_body`); a request-body deadline for every route but UploadPart, which
+-    // has its own (`PartBody`), is #1191's.
+-    // deferred: #1191
+     let body = match read_intact_body(request_id, payload, body, MAX_CREATE_BUCKET_BODY_BYTES).await
+     {
+         Ok(body) => body,
+@@ -435,7 +431,7 @@ pub(crate) async fn delete_bucket<G>(
+     request_id: RequestId,
+     bucket: &str,
+     payload: sigv4::PayloadHash,
+-    body: Body,
++    body: RequestBody,
+ ) -> Response
+ where
+     G: ContainerGateway,
+@@ -444,7 +440,6 @@ where
+     // one owner, ADR-0046 decision 4).
+     // deferred: #513 — answer x-amz-expected-bucket-owner on every verb
+     // Nothing reaches the seam, which commits, until the body has arrived whole and as signed.
+-    // deferred: #1191 — a request-body deadline, as for CreateBucket's read
+     if let Err(refused) =
+         read_intact_body(request_id, payload, body, MAX_DELETE_BUCKET_BODY_BYTES).await
+     {
+diff --git a/crates/gateway-s3/src/bulk_delete.rs b/crates/gateway-s3/src/bulk_delete.rs
+index cfceb0c..945ce3d 100644
+--- a/crates/gateway-s3/src/bulk_delete.rs
++++ b/crates/gateway-s3/src/bulk_delete.rs
+@@ -1,4 +1,3 @@
+-use axum::body::Body;
+ use axum::http::StatusCode;
+ use axum::response::Response;
+ use futures_util::StreamExt;
+@@ -11,6 +10,7 @@ use crate::error::{
+     classify, error_response, gateway_error_response, record_gateway_error, xml_escape,
+ };
+ use crate::listing::list_response;
++use crate::multipart_body::{RequestBody, RequestBodyError};
+ use crate::request_id::RequestId;
+ use crate::sigv4;
+ use crate::AppState;
+@@ -62,12 +62,16 @@ const _: () = assert!(
+      stay under the 9 MiB oversized-body test's body",
+ );
+ 
+-/// Why buffering a bulk-delete body was refused: over the byte cap, or a broken read. Also the
+-/// answer of the multipart session verbs' body read (`multipart::intact_body`, #668).
++/// Why buffering a request body was refused: over the byte cap, a client that went quiet, or a
++/// broken read. Each route that buffers its body ([`buffer_capped`]) answers the first and the
++/// last as its operation does, and a quiet client `400 RequestTimeout`, as every route does.
+ pub(crate) enum BufferError {
+     /// The accumulated bytes would exceed the cap — refused AS READ, by construction (never by
+     /// trusting `Content-Length`), before the whole body is resident.
+     TooLarge,
++    /// The client sent nothing for the body's bound (#1191). It carries the body's own error,
++    /// which [`gateway_error_response`] answers `400 RequestTimeout` and logs.
++    Stalled(BoxError),
+     /// The request-body stream yielded an error before it completed (a truncated / aborted body).
+     Read(#[allow(dead_code)] BoxError),
+ }
+@@ -77,12 +81,21 @@ pub(crate) enum BufferError {
+ /// that would breach it, so an oversized body is never fully resident (issue #509, DeleteObjects
+ /// buffering). Used ONLY for small bodies — the signed bulk-delete body, and the body of a
+ /// multipart Create or Abort, which carries nothing (`multipart::intact_body`, #668); the object
+-/// PUT/GET paths stay streaming.
+-pub(crate) async fn buffer_capped(body: Body, cap: usize) -> Result<Vec<u8>, BufferError> {
+-    let mut stream = body.into_data_stream();
++/// PUT/GET paths stay streaming. How long it waits on a client that sends nothing is the body's
++/// own bound ([`RequestBody`]).
++pub(crate) async fn buffer_capped(
++    mut body: RequestBody,
++    cap: usize,
++) -> Result<Vec<u8>, BufferError> {
+     let mut buf: Vec<u8> = Vec::new();
+-    while let Some(frame) = stream.next().await {
+-        let chunk = frame.map_err(|e| BufferError::Read(Box::new(e) as BoxError))?;
++    while let Some(piece) = body.next().await {
++        let chunk = piece.map_err(|err| {
++            if RequestBodyError::is_stalled(&err) {
++                BufferError::Stalled(err)
++            } else {
++                BufferError::Read(err)
++            }
++        })?;
+         if buf.len() + chunk.len() > cap {
+             return Err(BufferError::TooLarge);
+         }
+@@ -164,17 +177,19 @@ pub(crate) async fn delete_objects<G>(
+     request_id: RequestId,
+     bucket: &str,
+     payload: sigv4::PayloadHash,
+-    body: Body,
++    body: RequestBody,
+ ) -> Response
+ where
+     G: ObjectGateway + ContainerGateway + MultipartGateway,
+ {
+     // Buffer the signed body whole under the byte cap (refused as read; see [`buffer_capped`]).
+-    // An over-cap body is `MalformedXML` — S3 refuses an over-large request body, and this fires
+-    // before any key is touched.
++    // An over-cap body is `MalformedXML` — S3 refuses an over-large request body — and so is one
++    // that broke off; a client that went quiet is `RequestTimeout` (#1191). Each fires before any
++    // key is touched.
+     let bytes = match buffer_capped(body, MAX_DELETE_BODY_BYTES).await {
+         Ok(bytes) => bytes,
+-        Err(_) => return malformed_xml(request_id),
++        Err(BufferError::Stalled(quiet)) => return gateway_error_response(request_id, &quiet),
++        Err(BufferError::TooLarge | BufferError::Read(_)) => return malformed_xml(request_id),
+     };
+ 
+     // **Body integrity is a PRECONDITION of the destructive fan-out**, not an optional extra: the
+diff --git a/crates/gateway-s3/src/copy.rs b/crates/gateway-s3/src/copy.rs
+index 10794a2..b792fab 100644
+--- a/crates/gateway-s3/src/copy.rs
++++ b/crates/gateway-s3/src/copy.rs
+@@ -22,7 +22,6 @@
+ use std::fmt;
+ use std::sync::Arc;
+ 
+-use axum::body::Body;
+ use axum::http::{HeaderMap, StatusCode};
+ use axum::response::Response;
+ use wyrd_gateway_core::{ContentHash, GatewayError, Generation, ObjectGateway, PublishedObject};
+@@ -33,6 +32,7 @@ use crate::dates::{date_header, epoch_secs_now, parse_http_date, shown_modified}
+ use crate::error::{error_response, gateway_error_response};
+ use crate::listing::{iso8601, list_response};
+ use crate::multipart::{verify_intact, xml10_text};
++use crate::multipart_body::RequestBody;
+ use crate::object::{
+     declared_content_type, etag_header, evaluate_conditionals, no_such_key, precondition_failed,
+     quote_etag, Conditionals,
+@@ -96,7 +96,7 @@ pub(crate) async fn copy_object<G>(
+     object_key: &str,
+     headers: &HeaderMap,
+     payload: sigv4::PayloadHash,
+-    body: Body,
++    body: RequestBody,
+ ) -> Response
+ where
+     G: ObjectGateway,
+@@ -161,9 +161,7 @@ where
+              without changing the object's metadata",
+         );
+     }
+-    // Nothing reaches the seam until the body is known to be empty and as signed. This read
+-    // waits on the client with no deadline, as CreateBucket's does (`bucket::create_bucket`).
+-    // deferred: #1191
++    // Nothing reaches the seam until the body is known to be empty and as signed.
+     if let Err(refused) = read_empty_body(request_id, payload, body).await {
+         return refused;
+     }
+@@ -395,7 +393,7 @@ impl SourceRefusal {
+ async fn read_empty_body(
+     request_id: RequestId,
+     payload: sigv4::PayloadHash,
+-    body: Body,
++    body: RequestBody,
+ ) -> Result<(), Response> {
+     let not_empty = || {
+         error_response(
+@@ -408,6 +406,7 @@ async fn read_empty_body(
+     let bytes = match buffer_capped(body, MAX_COPY_BODY_BYTES).await {
+         Ok(bytes) => bytes,
+         Err(BufferError::TooLarge) => return Err(not_empty()),
++        Err(BufferError::Stalled(quiet)) => return Err(gateway_error_response(request_id, &quiet)),
+         Err(BufferError::Read(_)) => {
+             return Err(error_response(
+                 request_id,
+diff --git a/crates/gateway-s3/src/dispatch.rs b/crates/gateway-s3/src/dispatch.rs
+index eb89b6c..0fb2ba8 100644
+--- a/crates/gateway-s3/src/dispatch.rs
++++ b/crates/gateway-s3/src/dispatch.rs
+@@ -1,10 +1,8 @@
+ use std::time::SystemTime;
+ 
+-use axum::body::Body;
+ use axum::extract::Request;
+ use axum::http::{HeaderMap, Method, StatusCode};
+ use axum::response::Response;
+-use futures_util::StreamExt;
+ use wyrd_gateway_core::{ContainerGateway, ContentHash, MultipartGateway, ObjectGateway};
+ use wyrd_traits::BoxError;
+ 
+@@ -17,6 +15,7 @@ use crate::copy::{copy_object, unsigned_copy_header, COPY_SOURCE};
+ use crate::error::{error_response, gateway_error_response};
+ use crate::listing::list_objects;
+ use crate::multipart::{multipart_response, MultipartTarget};
++use crate::multipart_body::{RequestBody, RequestBodyError};
+ use crate::object::{
+     declared_content_type, empty_response, put_object_response, serve_get, serve_head,
+ };
+@@ -50,6 +49,9 @@ where
+     G: ObjectGateway + ContainerGateway + MultipartGateway,
+ {
+     let (parts, body) = req.into_parts();
++    // Every route is handed the request body as this, and nothing else to read it from, so none
++    // waits on a client that has stopped sending past the one bound (#1191). Nothing is read here.
++    let body = RequestBody::of(body);
+     let method = parts.method.clone();
+     let path = parts.uri.path().to_string();
+     let query = parts.uri.query().unwrap_or("").to_string();
+@@ -371,11 +373,7 @@ where
+                     );
+                 }
+             };
+-            // The raw request-body byte stream (never buffered whole).
+-            let raw = Box::pin(
+-                body.into_data_stream()
+-                    .map(|item| item.map_err(|e| Box::new(e) as BoxError)),
+-            );
++            // The body is streamed into the write path as it arrives, never buffered whole.
+             let result = match payload {
+                 // An `aws-chunked` streaming-signature upload — the form a stock SDK sends.
+                 // De-frame + verify each chunk as it streams (fail-closed) and feed the raw
+@@ -384,7 +382,7 @@ where
+                 // post-stream — hence `Unverified` to the writer (issue #364 carry-forward,
+                 // real-SDK streaming interop).
+                 sigv4::PayloadHash::Streaming(ctx) => {
+-                    let decoded = streaming::decode(raw, ctx);
++                    let decoded = streaming::decode(body, ctx);
+                     state
+                         .gateway
+                         .put_object_streaming(
+@@ -403,7 +401,7 @@ where
+                         .gateway
+                         .put_object_streaming(
+                             &object_key,
+-                            raw,
++                            body,
+                             declared_len,
+                             ContentHash::Expected(hex),
+                             content_type,
+@@ -416,7 +414,7 @@ where
+                         .gateway
+                         .put_object_streaming(
+                             &object_key,
+-                            raw,
++                            body,
+                             declared_len,
+                             ContentHash::Unverified,
+                             content_type,
+@@ -427,7 +425,7 @@ where
+             match result {
+                 // Answer with the committed object's ETag (ADR-0047): S3 quotes the value.
+                 Ok(etag) => put_object_response(&etag),
+-                Err(err) => gateway_error_response(request_id, &err),
++                Err(err) => gateway_error_response(request_id, &torn_put(err)),
+             }
+         }
+         // GET honours a `Range` header (206 partial content / 416) and the conditional
+@@ -545,7 +543,7 @@ pub(crate) struct RoutedRequest<'a> {
+     pub(crate) headers: &'a HeaderMap,
+     pub(crate) query: &'a DecodedQuery,
+     pub(crate) payload: sigv4::PayloadHash,
+-    pub(crate) body: Body,
++    pub(crate) body: RequestBody,
+ }
+ 
+ /// `400 InvalidBucketName` for a bucket name that decoded to contain `/`, which no S3 bucket
+@@ -559,6 +557,21 @@ fn invalid_bucket_name(request_id: RequestId) -> Response {
+     )
+ }
+ 
++/// `err` from a PutObject's write, with a torn single-shot body handed on as the transport's own
++/// error, which answers `500 InternalError`. That is the answer such a PUT had before its body
++/// was held to a bound (#1191), and the bound does not change it: what a failed body should
++/// answer is a question of its own (#1218). An `aws-chunked` PUT's decoder names the same failure
++/// itself, and answers `400 IncompleteBody`.
++fn torn_put(err: BoxError) -> BoxError {
++    match err.downcast::<RequestBodyError>() {
++        Ok(body) => match *body {
++            RequestBodyError::Torn(transport) => transport,
++            quiet @ RequestBodyError::Stalled { .. } => Box::new(quiet),
++        },
++        Err(other) => other,
++    }
++}
++
+ /// A single-shot PUT body's declared length (#671): its `Content-Length`. `Ok(None)` when it
+ /// declares none — no `Content-Length`, or a `Transfer-Encoding` body whose length is only
+ /// known once it has all arrived — which the PUT arm answers `411`. `Err` for a value that is
+diff --git a/crates/gateway-s3/src/error.rs b/crates/gateway-s3/src/error.rs
+index 449da87..cc3fd0b 100644
+--- a/crates/gateway-s3/src/error.rs
++++ b/crates/gateway-s3/src/error.rs
+@@ -4,7 +4,7 @@ use axum::response::Response;
+ use wyrd_gateway_core::GatewayError;
+ use wyrd_traits::BoxError;
+ 
+-use crate::multipart_body::PartBodyError;
++use crate::multipart_body::RequestBodyError;
+ use crate::request_id::RequestId;
+ use crate::streaming;
+ 
+@@ -257,20 +257,20 @@ pub(crate) fn classify(err: &BoxError) -> (StatusCode, &'static str, String) {
+             ),
+         };
+     }
+-    // An UploadPart body that failed on its transport (#1194, `multipart_body`): the client's
++    // A request body that failed on its transport (#1194, #1191, `multipart_body`): the client's
+     // fault, never the gateway's. Checked before `IncompleteBody`, which is how the `aws-chunked`
+     // decoder hands such a failure on, so a quiet client is answered `RequestTimeout` in every
+-    // payload mode. Nothing was committed or replaced: staging stopped on the body's error.
+-    if let Some(body) = part_body_error(err) {
++    // payload mode. Nothing was committed or replaced: the route stopped on the body's error.
++    if let Some(body) = request_body_error(err) {
+         return match body {
+-            PartBodyError::Stalled { .. } => (
++            RequestBodyError::Stalled { .. } => (
+                 StatusCode::BAD_REQUEST,
+                 "RequestTimeout",
+                 "your socket connection to the server was not read from or written to within \
+                  the timeout period"
+                     .to_string(),
+             ),
+-            PartBodyError::Torn(_) => (
++            RequestBodyError::Torn(_) => (
+                 StatusCode::BAD_REQUEST,
+                 "IncompleteBody",
+                 "the request body did not arrive whole".to_string(),
+@@ -340,15 +340,15 @@ pub(crate) fn classify(err: &BoxError) -> (StatusCode, &'static str, String) {
+     }
+ }
+ 
+-/// The UploadPart body failure `err` reports, if it reports one: the body's own error
+-/// ([`PartBodyError`]), or that error as the `aws-chunked` decoder hands it on, as the source of
+-/// a [`streaming::IncompleteBody`] (#1192). No deeper cause is read: an error that only carries
+-/// a body failure somewhere further down its chain (a part commit left in doubt, say) is
++/// The request body failure `err` reports, if it reports one: the body's own error
++/// ([`RequestBodyError`]), or that error as the `aws-chunked` decoder hands it on, as the source
++/// of a [`streaming::IncompleteBody`] (#1192). No deeper cause is read: an error that only
++/// carries a body failure somewhere further down its chain (a part commit left in doubt, say) is
+ /// answered as itself.
+-fn part_body_error(err: &BoxError) -> Option<&PartBodyError> {
+-    if let Some(body) = err.downcast_ref::<PartBodyError>() {
++fn request_body_error(err: &BoxError) -> Option<&RequestBodyError> {
++    if let Some(body) = err.downcast_ref::<RequestBodyError>() {
+         return Some(body);
+     }
+     let decoded = err.downcast_ref::<streaming::IncompleteBody>()?;
+-    std::error::Error::source(decoded)?.downcast_ref::<PartBodyError>()
++    std::error::Error::source(decoded)?.downcast_ref::<RequestBodyError>()
+ }
+diff --git a/crates/gateway-s3/src/multipart.rs b/crates/gateway-s3/src/multipart.rs
+index 4be38f1..1a29520 100644
+--- a/crates/gateway-s3/src/multipart.rs
++++ b/crates/gateway-s3/src/multipart.rs
+@@ -13,7 +13,7 @@ use wyrd_traits::BoxError;
+ use crate::bulk_delete::{buffer_capped, BufferError};
+ use crate::dispatch::{RoutedRequest, MAX_KEY_BYTES};
+ use crate::error::{error_response, gateway_error_response, xml_escape};
+-use crate::multipart_body::{PartBody, PART_BODY_IDLE};
++use crate::multipart_body::RequestBody;
+ use crate::multipart_complete::{complete_response, CompleteRequest};
+ use crate::multipart_listing::{
+     list_parts_response, list_uploads_response, ParameterRefusal, PartsQuery, UploadsQuery,
+@@ -330,10 +330,6 @@ where
+         Served::Bodiless(verb) => verb,
+     };
+     // Nothing reaches the seam, which may commit, until the body has arrived whole and as signed.
+-    // This read waits on the client with no deadline, for ListParts and ListMultipartUploads as
+-    // for Create and Abort. A request-body deadline for every route but UploadPart, which has
+-    // its own (`PartBody`), is #1191's.
+-    // deferred: #1191
+     if let Err(refused) = intact_body(request_id, payload, body).await {
+         return refused;
+     }
+@@ -413,9 +409,10 @@ where
+ 
+ /// UploadPart's arm, past the gate: the body streamed to the seam as it arrives, in the payload
+ /// mode SigV4 verified, as the object PUT arm streams a PUT's (`dispatch.rs`). Whatever the mode,
+-/// the raw body is first held to the transport's rules ([`PartBody`]): a client that sends
+-/// nothing for [`PART_BODY_IDLE`] answers `400 RequestTimeout`, and a transport that fails `400
+-/// IncompleteBody`, neither with a part committed or replaced.
++/// the raw body is held to the transport's rules ([`RequestBody`]): a client that sends nothing
++/// for [`REQUEST_BODY_IDLE`](crate::multipart_body::REQUEST_BODY_IDLE) answers `400
++/// RequestTimeout`, and a transport that fails `400 IncompleteBody`, neither with a part
++/// committed or replaced.
+ ///
+ /// * a signed digest goes to the seam as [`ContentHash::Expected`], which holds the body to it
+ ///   before the part commits, so a body that is not the one signed answers `400
+@@ -433,7 +430,7 @@ async fn upload_part_response<G>(
+     request_id: RequestId,
+     part: PartRequest<'_>,
+     payload: sigv4::PayloadHash,
+-    body: Body,
++    body: RequestBody,
+ ) -> Response
+ where
+     G: MultipartGateway,
+@@ -444,19 +441,10 @@ where
+         upload_id,
+         part_number,
+     } = part;
+-    // The raw request-body byte stream (never buffered whole), held to the transport's rules
+-    // before anything de-frames or stages it.
+-    let raw = PartBody::new(
+-        Box::pin(
+-            body.into_data_stream()
+-                .map(|item| item.map_err(|e| Box::new(e) as BoxError)),
+-        ),
+-        PART_BODY_IDLE,
+-    );
+     let gateway = &state.gateway;
+     let answer = match payload {
+         sigv4::PayloadHash::Streaming(ctx) => {
+-            let decoded = streaming::decode(raw, ctx);
++            let decoded = streaming::decode(body, ctx);
+             gateway
+                 .upload_part(
+                     bucket,
+@@ -475,7 +463,7 @@ where
+                     key,
+                     &upload_id,
+                     part_number,
+-                    raw,
++                    body,
+                     ContentHash::Expected(hex),
+                 )
+                 .await
+@@ -487,7 +475,7 @@ where
+                     key,
+                     &upload_id,
+                     part_number,
+-                    raw,
++                    body,
+                     ContentHash::Unverified,
+                 )
+                 .await
+@@ -524,7 +512,7 @@ fn multipart_not_implemented(request_id: RequestId, op: &MultipartOp) -> Respons
+ async fn intact_body(
+     request_id: RequestId,
+     payload: sigv4::PayloadHash,
+-    body: Body,
++    body: RequestBody,
+ ) -> Result<(), Response> {
+     read_intact_body(request_id, payload, body, MAX_SESSION_BODY_BYTES)
+         .await
+@@ -535,9 +523,10 @@ async fn intact_body(
+ /// carries, de-framed. The body is read under `cap` bytes, counted on the wire (`aws-chunked`
+ /// framing included), refused as it is read once it passes the cap, so an oversize body is
+ /// never held whole. A read the transport ends in error is a torn body: fewer bytes than its
+-/// `Content-Length`, or `chunked` framing that is malformed or stops before its last chunk. Then
+-/// the body is checked against its payload mode, in a match with no default arm, so a new mode
+-/// cannot skip the check:
++/// `Content-Length`, or `chunked` framing that is malformed or stops before its last chunk. A
++/// client that stops sending is ended by the body's own bound, `400 RequestTimeout`
++/// ([`RequestBody`]). Then the body is checked against its payload mode, in a match with no
++/// default arm, so a new mode cannot skip the check:
+ ///
+ /// * a signed digest must be the digest of the bytes delivered (`400 XAmzContentSHA256Mismatch`);
+ /// * `UNSIGNED-PAYLOAD` leaves the bytes outside the signature by the client's choice, so its
+@@ -552,7 +541,7 @@ async fn intact_body(
+ pub(crate) async fn read_intact_body(
+     request_id: RequestId,
+     payload: sigv4::PayloadHash,
+-    body: Body,
++    body: RequestBody,
+     cap: usize,
+ ) -> Result<Vec<u8>, Response> {
+     let bytes = match buffer_capped(body, cap).await {
+@@ -565,6 +554,7 @@ pub(crate) async fn read_intact_body(
+                 &format!("the request body is longer than the {cap} bytes this operation accepts"),
+             ))
+         }
++        Err(BufferError::Stalled(quiet)) => return Err(gateway_error_response(request_id, &quiet)),
+         Err(BufferError::Read(_)) => {
+             return Err(error_response(
+                 request_id,
+diff --git a/crates/gateway-s3/src/multipart_body.rs b/crates/gateway-s3/src/multipart_body.rs
+index d44b919..f9f9c2e 100644
+--- a/crates/gateway-s3/src/multipart_body.rs
++++ b/crates/gateway-s3/src/multipart_body.rs
+@@ -1,26 +1,36 @@
+-//! An UploadPart body as it comes off the transport (#1194): the raw request body, held to two
+-//! rules before anything de-frames or stages it, so that what the client did wrong reaches it as
+-//! a client error (`400`), never as a gateway fault (`500`, logged as one).
++//! An S3 request body as it comes off the transport, held to two rules before anything de-frames,
++//! buffers or stages it, so that what the client did wrong reaches it as a client error and never
++//! as the gateway's fault. The rules were UploadPart's first (#1194), which the module is still
++//! named for; they are every route's (#1191).
+ //!
+-//! * **A body that sends nothing for [`PART_BODY_IDLE`] fails** with
+-//!   [`PartBodyError::Stalled`] (`400 RequestTimeout`). The bound is measured on the transport:
+-//!   from the moment a read finds no byte waiting until one arrives. So it bounds how long a part
+-//!   waits on a client that has gone quiet, and never cuts off one that keeps sending, however
+-//!   slowly. Measured anywhere past the transport it would: an `aws-chunked` chunk is de-framed
+-//!   only once all of it has arrived (`streaming`, `Decoder::next_chunk`), so one chunk can take
+-//!   far longer than the bound to arrive while its bytes never stop. Time the part spends not
+-//!   reading (staging a chunk) is not counted, an empty piece does not count as sending, and an
+-//!   answer the waiting read only sees at or past the bound is as late as none, as staging
+-//!   judges its own reads (`wyrd_core::multipart::stage`, *The body*).
+-//! * **A transport that fails is a torn body**, [`PartBodyError::Torn`] (`400 IncompleteBody`):
+-//!   fewer bytes than the `Content-Length`, or `chunked` framing that is malformed or stops
+-//!   before its last chunk. That is the answer the other multipart verbs give the same failure
+-//!   (`multipart::intact_body`).
++//! **Every route reads its body as a [`RequestBody`].** `dispatch` wraps the body once, before it
++//! chooses a route, and hands the route nothing else to read it from. So no route waits on a
++//! silent client past the bound, whichever way it reads, and there is one bound and one timer.
++//!
++//! * **A body that sends nothing for [`REQUEST_BODY_IDLE`] fails** with
++//!   [`RequestBodyError::Stalled`] (`400 RequestTimeout`, on every route). The bound is measured
++//!   on the transport: from the moment a read finds no byte waiting until one arrives. So it
++//!   bounds how long a request waits on a client that has gone quiet, and never cuts off one that
++//!   keeps sending, however slowly. Measured anywhere past the transport it would: an
++//!   `aws-chunked` chunk is de-framed only once all of it has arrived (`streaming`,
++//!   `Decoder::next_chunk`), so one chunk can take far longer than the bound to arrive while its
++//!   bytes never stop. Time the route spends not reading (writing a chunk) is not counted, an
++//!   empty piece does not count as sending, and an answer the waiting read only sees at or past
++//!   the bound is as late as none, as staging judges its own reads
++//!   (`wyrd_core::multipart::stage`, *The body*).
++//! * **A transport that fails is a torn body**, [`RequestBodyError::Torn`]: fewer bytes than the
++//!   `Content-Length`, or `chunked` framing that is malformed or stops before its last chunk.
++//!   Each route answers it as its operation does, most `400 IncompleteBody`.
++//!
++//! The bound covers reads of the request body and nothing else: no commit is ever cut by it. Nor
++//! does it promise that every slow upload succeeds. A PutObject's chunk leases have a rule of
++//! their own (#490), which a body that takes too long to fill its next chunk still fails while its
++//! bytes keep arriving (#1363).
+ //!
+ //! On the `aws-chunked` path the decoder reads this stream, and it hands a failure of its source
+ //! on wrapped as [`streaming::IncompleteBody`](crate::streaming::IncompleteBody), with this
+ //! module's error as the wrapper's direct source. The error classifier looks for a
+-//! [`PartBodyError`] in exactly those two places, the error itself and that wrapper's source
++//! [`RequestBodyError`] in exactly those two places, the error itself and that wrapper's source
+ //! (`error::classify`), so a quiet `aws-chunked` client is answered `RequestTimeout` too, and an
+ //! error that carries one only further down its chain is answered as itself.
+ //!
+@@ -33,21 +43,23 @@ use std::pin::Pin;
+ use std::task::{Context, Poll};
+ use std::time::Duration;
+ 
++use axum::body::Body;
+ use bytes::Bytes;
+-use futures_util::Stream;
++use futures_util::stream::BoxStream;
++use futures_util::{Stream, StreamExt};
+ use wyrd_traits::{BoxError, Result};
+ 
+-/// How long an UploadPart body may send nothing before it fails: 30 s, the ceiling the D server
+-/// puts on one request handler (`crates/server/src/dserver.rs`, `DEFAULT_REQUEST_TIMEOUT`). A
+-/// client that sends nothing holds one of its upload's in-flight slots, and the part's lease
+-/// renewals keep the reaper from judging the upload idle, so this bound is what ends such a
+-/// part.
+-pub(crate) const PART_BODY_IDLE: Duration = Duration::from_secs(30);
++/// How long a request body may send nothing before it fails: 30 s, the ceiling the D server puts
++/// on one request handler (`crates/server/src/dserver.rs`, `DEFAULT_REQUEST_TIMEOUT`). A client
++/// that sends nothing holds a handler, its connection and whatever the route has buffered, and
++/// nothing else at the front door ends that wait. An UploadPart holds one of its upload's
++/// in-flight slots besides, and its lease renewals keep the reaper from judging the upload idle.
++pub(crate) const REQUEST_BODY_IDLE: Duration = Duration::from_secs(30);
+ 
+-/// Why an UploadPart body failed on the transport.
++/// Why a request body failed on the transport.
+ #[derive(Debug)]
+-pub(crate) enum PartBodyError {
+-    /// The client sent nothing for `idle` while the part waited on it.
++pub(crate) enum RequestBodyError {
++    /// The client sent nothing for `idle` while the request waited on it.
+     Stalled {
+         /// The bound it passed.
+         idle: Duration,
+@@ -56,18 +68,29 @@ pub(crate) enum PartBodyError {
+     Torn(BoxError),
+ }
+ 
+-impl fmt::Display for PartBodyError {
++impl RequestBodyError {
++    /// Whether `err` is a body's own report that its client went quiet.
++    pub(crate) fn is_stalled(err: &BoxError) -> bool {
++        matches!(err.downcast_ref::<Self>(), Some(Self::Stalled { .. }))
++    }
++}
++
++impl fmt::Display for RequestBodyError {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         match self {
+             Self::Stalled { idle } => {
+-                write!(f, "the part body sent nothing for {} ms", idle.as_millis())
++                write!(
++                    f,
++                    "the request body sent nothing for {} ms",
++                    idle.as_millis()
++                )
+             }
+-            Self::Torn(_) => write!(f, "the part body did not arrive whole"),
++            Self::Torn(_) => write!(f, "the request body did not arrive whole"),
+         }
+     }
+ }
+ 
+-impl std::error::Error for PartBodyError {
++impl std::error::Error for RequestBodyError {
+     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+         match self {
+             Self::Stalled { .. } => None,
+@@ -76,10 +99,11 @@ impl std::error::Error for PartBodyError {
+     }
+ }
+ 
+-/// The raw body of an UploadPart, held to the module's two rules. Its pieces pass through
+-/// unchanged. After an error, or the end, it yields nothing more and never polls the transport
+-/// again. `Unpin` whenever the transport stream is, as the seam asks of a body.
+-pub(crate) struct PartBody<S> {
++/// The raw body of a request, held to the module's two rules: the one form in which a route is
++/// handed a body ([`RequestBody::of`]). Its pieces pass through unchanged. After an error, or the
++/// end, it yields nothing more and never polls the transport again. `Unpin` whenever the
++/// transport stream is, as the seam asks of a body.
++pub(crate) struct RequestBody<S = BoxStream<'static, Result<Bytes>>> {
+     raw: S,
+     idle: Duration,
+     /// The bound of the read now waiting, armed when that read first found nothing (no piece
+@@ -88,7 +112,18 @@ pub(crate) struct PartBody<S> {
+     ended: bool,
+ }
+ 
+-impl<S> PartBody<S> {
++impl RequestBody {
++    /// The body of an HTTP request, failing once it sends nothing for [`REQUEST_BODY_IDLE`].
++    /// It is streamed, never buffered here.
++    pub(crate) fn of(body: Body) -> Self {
++        let raw = body
++            .into_data_stream()
++            .map(|item| item.map_err(|e| Box::new(e) as BoxError));
++        Self::new(raw.boxed(), REQUEST_BODY_IDLE)
++    }
++}
++
++impl<S> RequestBody<S> {
+     /// `raw`, failing once it sends nothing for `idle` while a read waits on it.
+     pub(crate) fn new(raw: S, idle: Duration) -> Self {
+         Self {
+@@ -120,13 +155,13 @@ impl<S> PartBody<S> {
+     /// End the body: the read now waiting passed its bound.
+     fn stalled(&mut self) -> Poll<Option<Result<Bytes>>> {
+         self.ended = true;
+-        Poll::Ready(Some(Err(Box::new(PartBodyError::Stalled {
++        Poll::Ready(Some(Err(Box::new(RequestBodyError::Stalled {
+             idle: self.idle,
+         }))))
+     }
+ }
+ 
+-impl<S> Stream for PartBody<S>
++impl<S> Stream for RequestBody<S>
+ where
+     S: Stream<Item = Result<Bytes>> + Unpin,
+ {
+@@ -150,7 +185,7 @@ where
+         // body*). The wake that brought it may have come in time, but a task polled late proves
+         // nothing about when the bytes came, so a late answer fails the body as quiet, however
+         // the scheduling fell. A read that found its answer waiting armed no bound, so time the
+-        // part spent not reading is never judged.
++        // route spent not reading is never judged.
+         if read.is_ready() && this.past_bound() {
+             return this.stalled();
+         }
+@@ -162,7 +197,7 @@ where
+             }
+             Poll::Ready(Some(Err(torn))) => {
+                 this.ended = true;
+-                Poll::Ready(Some(Err(Box::new(PartBodyError::Torn(torn)))))
++                Poll::Ready(Some(Err(Box::new(RequestBodyError::Torn(torn)))))
+             }
+             Poll::Ready(None) => {
+                 this.ended = true;
+@@ -182,7 +217,7 @@ mod tests {
+     use std::collections::VecDeque;
+     use std::rc::Rc;
+ 
+-    use futures_util::{FutureExt, StreamExt};
++    use futures_util::FutureExt;
+ 
+     use super::*;
+ 
+@@ -204,8 +239,8 @@ mod tests {
+     }
+ 
+     fn stalled(err: &BoxError) -> Option<Duration> {
+-        match err.downcast_ref::<PartBodyError>() {
+-            Some(PartBodyError::Stalled { idle }) => Some(*idle),
++        match err.downcast_ref::<RequestBodyError>() {
++            Some(RequestBodyError::Stalled { idle }) => Some(*idle),
+             _ => None,
+         }
+     }
+@@ -214,7 +249,7 @@ mod tests {
+     async fn a_body_that_keeps_sending_is_never_cut_off_however_long_it_takes() {
+         // Five pieces 29 s apart: two and a half minutes in all, never 30 s without a byte.
+         let gap = IDLE - Duration::from_secs(1);
+-        let mut body = PartBody::new(trickle(vec![(gap, b"a"); 5]), IDLE);
++        let mut body = RequestBody::new(trickle(vec![(gap, b"a"); 5]), IDLE);
+         for _ in 0..5 {
+             let piece = body.next().await.expect("a piece").expect("not stalled");
+             assert_eq!(&piece[..], b"a");
+@@ -230,7 +265,7 @@ mod tests {
+ 
+     #[tokio::test(start_paused = true)]
+     async fn the_bound_runs_only_while_a_read_waits_and_ignores_empty_pieces() {
+-        let mut body = PartBody::new(
++        let mut body = RequestBody::new(
+             trickle(vec![
+                 (Duration::ZERO, b"a"),
+                 (Duration::from_secs(20), b""),
+@@ -256,7 +291,8 @@ mod tests {
+     async fn empty_pieces_always_ready_do_not_hold_off_the_bound() {
+         // A transport that never waits and never sends a byte: its read finds an empty piece
+         // every time it looks.
+-        let mut body = PartBody::new(futures_util::stream::repeat_with(|| Ok(Bytes::new())), IDLE);
++        let mut body =
++            RequestBody::new(futures_util::stream::repeat_with(|| Ok(Bytes::new())), IDLE);
+         assert_eq!(&body.next().await.unwrap().unwrap()[..], b"");
+         tokio::time::advance(IDLE - Duration::from_millis(1)).await;
+         assert_eq!(
+@@ -279,7 +315,8 @@ mod tests {
+         // The reader never waits, so the runtime's timer driver never turns between its reads:
+         // only the deadline read against the clock can see the bound pass.
+         let idle = Duration::from_millis(20);
+-        let mut body = PartBody::new(futures_util::stream::repeat_with(|| Ok(Bytes::new())), idle);
++        let mut body =
++            RequestBody::new(futures_util::stream::repeat_with(|| Ok(Bytes::new())), idle);
+         assert_eq!(&body.next().await.unwrap().unwrap()[..], b"");
+         std::thread::sleep(idle * 3);
+         let err = body
+@@ -292,7 +329,7 @@ mod tests {
+ 
+     #[tokio::test(start_paused = true)]
+     async fn a_byte_after_empty_pieces_restarts_the_bound() {
+-        let mut body = PartBody::new(
++        let mut body = RequestBody::new(
+             futures_util::stream::iter([
+                 Ok(Bytes::new()),
+                 Ok(Bytes::from_static(b"a")),
+@@ -339,9 +376,9 @@ mod tests {
+     }
+ 
+     /// A body over a [`ByHand`] transport, and the queue that answers it.
+-    fn by_hand() -> (PartBody<ByHand>, Answers) {
++    fn by_hand() -> (RequestBody<ByHand>, Answers) {
+         let answers = Answers::default();
+-        let body = PartBody::new(
++        let body = RequestBody::new(
+             ByHand {
+                 answers: Rc::clone(&answers),
+             },
+@@ -351,7 +388,7 @@ mod tests {
+     }
+ 
+     /// One poll of `body`: `None` while it waits.
+-    fn poll_once(body: &mut PartBody<ByHand>) -> Option<Option<Result<Bytes>>> {
++    fn poll_once(body: &mut RequestBody<ByHand>) -> Option<Option<Result<Bytes>>> {
+         body.next().now_or_never()
+     }
+ 
+@@ -402,7 +439,7 @@ mod tests {
+             .push_back(Some(Ok(Bytes::from_static(b"a"))));
+         assert_eq!(&body.next().await.unwrap().unwrap()[..], b"a");
+         // The read for what follows waits, and nothing polls it until past its bound, when the
+-        // transport's end is there. Taken, it would let the part commit.
++        // transport's end is there. Taken, it would let the request commit.
+         assert!(poll_once(&mut body).is_none(), "nothing waiting yet");
+         tokio::time::advance(IDLE).await;
+         answers.borrow_mut().push_back(None);
+@@ -440,8 +477,8 @@ mod tests {
+             assert_eq!(stalled(&err).is_some(), late, "after {wait:?}: {err}");
+             if !late {
+                 assert!(matches!(
+-                    err.downcast_ref::<PartBodyError>(),
+-                    Some(PartBodyError::Torn(_))
++                    err.downcast_ref::<RequestBodyError>(),
++                    Some(RequestBodyError::Torn(_))
+                 ));
+             }
+         }
+@@ -450,12 +487,12 @@ mod tests {
+     #[test]
+     fn a_body_error_says_what_the_client_did() {
+         assert_eq!(
+-            PartBodyError::Stalled { idle: IDLE }.to_string(),
+-            "the part body sent nothing for 30000 ms"
++            RequestBodyError::Stalled { idle: IDLE }.to_string(),
++            "the request body sent nothing for 30000 ms"
+         );
+         assert_eq!(
+-            PartBodyError::Torn("reset".into()).to_string(),
+-            "the part body did not arrive whole"
++            RequestBodyError::Torn("reset".into()).to_string(),
++            "the request body did not arrive whole"
+         );
+     }
+ 
+@@ -466,12 +503,12 @@ mod tests {
+             Err::<Bytes, BoxError>("connection reset".into()),
+             Ok(Bytes::from_static(b"never read")),
+         ]);
+-        let mut body = PartBody::new(failing, IDLE);
++        let mut body = RequestBody::new(failing, IDLE);
+         assert_eq!(&body.next().await.unwrap().unwrap()[..], b"a");
+         let torn = body.next().await.unwrap().expect_err("torn");
+         assert!(matches!(
+-            torn.downcast_ref::<PartBodyError>(),
+-            Some(PartBodyError::Torn(_))
++            torn.downcast_ref::<RequestBodyError>(),
++            Some(RequestBodyError::Torn(_))
+         ));
+         assert_eq!(
+             std::error::Error::source(torn.as_ref()).map(ToString::to_string),
+diff --git a/crates/gateway-s3/src/multipart_complete.rs b/crates/gateway-s3/src/multipart_complete.rs
+index fb8968d..31378de 100644
+--- a/crates/gateway-s3/src/multipart_complete.rs
++++ b/crates/gateway-s3/src/multipart_complete.rs
+@@ -22,7 +22,8 @@
+ //! The body is read whole under [`MAX_COMPLETE_BODY_BYTES`], counted as it arrives on the wire,
+ //! framing included, and refused as it is read once it passes the cap, so an oversize body is
+ //! never held whole: `400 MalformedXML`, the answer S3 gives a part list it cannot take. A read
+-//! the transport ends in error is a torn body: `400 IncompleteBody`.
++//! the transport ends in error is a torn body: `400 IncompleteBody`. One that waits on a client
++//! that has gone quiet is ended by the body itself: `400 RequestTimeout` (#1191).
+ //!
+ //! # The grammar
+ //!
+@@ -85,6 +86,7 @@ use wyrd_traits::BoxError;
+ use crate::bulk_delete::{buffer_capped, char_data, malformed_xml, BufferError};
+ use crate::error::{error_response, gateway_error_response, xml_escape};
+ use crate::multipart::{refusal_response, xml10_text};
++use crate::multipart_body::RequestBody;
+ use crate::request_id::RequestId;
+ use crate::routing::parse_part_number;
+ use crate::{crypto, sigv4, streaming, AppState};
+@@ -156,7 +158,7 @@ pub(crate) async fn complete_response<G>(
+     request_id: RequestId,
+     request: CompleteRequest<'_>,
+     payload: sigv4::PayloadHash,
+-    body: Body,
++    body: RequestBody,
+ ) -> Response
+ where
+     G: MultipartGateway,
+@@ -197,7 +199,7 @@ where
+ async fn signed_body(
+     request_id: RequestId,
+     payload: sigv4::PayloadHash,
+-    body: Body,
++    body: RequestBody,
+ ) -> Result<Vec<u8>, Response> {
+     match payload {
+         sigv4::PayloadHash::Signed(expected) => {
+@@ -231,14 +233,11 @@ async fn signed_body(
+ 
+ /// The raw body, read whole under [`MAX_COMPLETE_BODY_BYTES`] and refused as it is read once past
+ /// it (module doc).
+-async fn read_capped(request_id: RequestId, body: Body) -> Result<Vec<u8>, Response> {
+-    // This read waits on the client with no deadline, as the bodiless verbs' does
+-    // (`multipart::intact_body`); a request-body deadline for every route but UploadPart is
+-    // #1191's.
+-    // deferred: #1191
++async fn read_capped(request_id: RequestId, body: RequestBody) -> Result<Vec<u8>, Response> {
+     match buffer_capped(body, MAX_COMPLETE_BODY_BYTES).await {
+         Ok(bytes) => Ok(bytes),
+         Err(BufferError::TooLarge) => Err(malformed_xml(request_id)),
++        Err(BufferError::Stalled(quiet)) => Err(gateway_error_response(request_id, &quiet)),
+         Err(BufferError::Read(_)) => Err(error_response(
+             request_id,
+             StatusCode::BAD_REQUEST,
+@@ -540,7 +539,7 @@ mod tests {
+         let decoded = signed_body(
+             request_id,
+             sigv4::PayloadHash::Streaming(ctx),
+-            Body::from(framed),
++            RequestBody::of(Body::from(framed)),
+         )
+         .await
+         .unwrap_or_else(|refused| panic!("refused: {}", refused.status()));
+diff --git a/crates/gateway-s3/src/streaming.rs b/crates/gateway-s3/src/streaming.rs
+index 3a4318b..bef77fe 100644
+--- a/crates/gateway-s3/src/streaming.rs
++++ b/crates/gateway-s3/src/streaming.rs
+@@ -46,10 +46,10 @@
+ //! that panics while it is read unwinds through the consumer's own poll. None of these is
+ //! ever a clean end, so the write path never commits a body its transport did not finish.
+ //!
+-//! The wait for that end has no deadline of its own. A client that declares more than it
+-//! sends and keeps its connection open is waited on for as long as it stays connected, as
+-//! one that stalls mid-chunk already is: the front door runs with no request-body deadline,
+-//! and that deadline belongs to the front door, not to this decoder (deferred: #1191).
++//! The decoder keeps no clock of its own: how long it waits on a quiet client, for that end or
++//! mid-chunk, is its source's to bound. The front door hands it a request body that fails once
++//! the client has sent nothing for 30 s (`multipart_body`, #1191), and that failure is refused as
++//! any failure of the transport is, its cause answering `400 RequestTimeout`.
+ //!
+ //! # Bounded per-chunk allocation (issue #364 carry-forward, iter-6 item 2)
+ //! A chunk must be buffered whole to verify its signature (the signature is computed over
+@@ -473,8 +473,7 @@ where
+                 self.check_decoded_length()?;
+                 // The body ends where its transport ends (#1192): a byte past the
+                 // terminator is refused, and a transport that fails here is a body that did
+-                // not arrive whole, never a clean end. This waits for as long as the client
+-                // stays connected; the deadline is the front door's (deferred: #1191).
++                // not arrive whole, never a clean end.
+                 self.expect_transport_end("bytes present after the terminating aws-chunked chunk")
+                     .await?;
+             }
+@@ -621,8 +620,8 @@ where
+     /// until a byte arrives) and refuse (→ HTTP 400, saying `what`) if the client sent
+     /// anything there, rather than silently dropping it. A transport that fails before its
+     /// end is [`IncompleteBody`] ([`Self::fill_bounded`]). Shared by both framings (#1192;
+-    /// the `-TRAILER` path's refusal, #505). The wait has no deadline of its own (module doc,
+-    /// *Where the body ends*; deferred: #1191).
++    /// the `-TRAILER` path's refusal, #505). The wait is the source's to bound (module doc,
++    /// *Where the body ends*).
+     async fn expect_transport_end(&mut self, what: &str) -> Result<()> {
+         while self.buf.is_empty() {
+             if !self.fill().await? {
+diff --git a/crates/gateway-s3/src/tests.rs b/crates/gateway-s3/src/tests.rs
+index f093c24..30e2a5f 100644
+--- a/crates/gateway-s3/src/tests.rs
++++ b/crates/gateway-s3/src/tests.rs
+@@ -482,23 +482,62 @@ fn the_recognised_error_classes_keep_their_s3_codes() {
+     assert_eq!(classify(&sig).1, "SignatureDoesNotMatch");
+ }
+ 
+-/// An UploadPart body's own failure (#1194) is the client's fault, whether it arrives as the
++/// Buffering a body tells a client that has gone quiet from a torn body and from one past the cap
++/// (#1191): each route answers the last two as its operation does, and the first `400
++/// RequestTimeout`.
++#[tokio::test(start_paused = true)]
++async fn a_buffered_body_tells_a_quiet_client_from_a_torn_or_oversize_body() {
++    use futures_util::stream;
++    use futures_util::StreamExt;
++
++    use crate::bulk_delete::{buffer_capped, BufferError};
++    use crate::multipart_body::RequestBody;
++
++    let body = |then: Vec<wyrd_traits::Result<bytes::Bytes>>, ends: bool| {
++        let sent = stream::iter(
++            [Ok(bytes::Bytes::from_static(b"ab"))]
++                .into_iter()
++                .chain(then),
++        );
++        let raw = if ends {
++            sent.boxed()
++        } else {
++            sent.chain(stream::pending()).boxed()
++        };
++        RequestBody::of(Body::from_stream(raw))
++    };
++    match buffer_capped(body(vec![], false), 2).await {
++        Err(BufferError::Stalled(quiet)) => assert_eq!(classify(&quiet).1, "RequestTimeout"),
++        _ => panic!("a client that sends nothing more has gone quiet"),
++    }
++    assert!(matches!(
++        buffer_capped(body(vec![Err("connection reset".into())], true), 2).await,
++        Err(BufferError::Read(_))
++    ));
++    assert!(matches!(
++        buffer_capped(body(vec![], false), 1).await,
++        Err(BufferError::TooLarge)
++    ));
++    assert!(matches!(buffer_capped(body(vec![], true), 2).await, Ok(whole) if whole == b"ab"));
++}
++
++/// A request body's own failure (#1194, #1191) is the client's fault, whether it arrives as the
+ /// body's error or as the `aws-chunked` decoder hands it on: a body gone quiet answers `400
+ /// RequestTimeout`, a torn one `400 IncompleteBody`. An upload under another clock answers `503`.
+ #[tokio::test]
+ async fn part_body_failures_and_a_foreign_clock_keep_their_s3_codes() {
+     use futures_util::StreamExt;
+ 
+-    use crate::multipart_body::{PartBodyError, PART_BODY_IDLE};
++    use crate::multipart_body::{RequestBodyError, REQUEST_BODY_IDLE};
+ 
+     let quiet = || -> BoxError {
+-        Box::new(PartBodyError::Stalled {
+-            idle: PART_BODY_IDLE,
++        Box::new(RequestBodyError::Stalled {
++            idle: REQUEST_BODY_IDLE,
+         })
+     };
+     let (status, code, _) = classify(&quiet());
+     assert_eq!((status, code), (StatusCode::BAD_REQUEST, "RequestTimeout"));
+-    let torn: BoxError = Box::new(PartBodyError::Torn("connection reset".into()));
++    let torn: BoxError = Box::new(RequestBodyError::Torn("connection reset".into()));
+     let (status, code, _) = classify(&torn);
+     assert_eq!((status, code), (StatusCode::BAD_REQUEST, "IncompleteBody"));
+ 
+diff --git a/crates/server/tests/s3_multipart_parts.rs b/crates/server/tests/s3_multipart_parts.rs
+index 1556a18..318b32c 100644
+--- a/crates/server/tests/s3_multipart_parts.rs
++++ b/crates/server/tests/s3_multipart_parts.rs
+@@ -135,7 +135,7 @@ const MIB: usize = 1024 * 1024;
+ /// How long one request/response exchange may take before the test fails instead of hanging.
+ const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+ /// How long the S3 front door waits on an UploadPart body that sends nothing before it refuses
+-/// it (`wyrd_gateway_s3`, `PART_BODY_IDLE`), which the stalled and slow-body tests wait out.
++/// it (`wyrd_gateway_s3`, `REQUEST_BODY_IDLE`), which the stalled and slow-body tests wait out.
+ const PART_BODY_IDLE: Duration = Duration::from_secs(30);
+ /// How long an exchange that waits out [`PART_BODY_IDLE`] may take.
+ const PACED_TIMEOUT: Duration = Duration::from_secs(90);
+diff --git a/crates/server/tests/s3_request_body_idle.rs b/crates/server/tests/s3_request_body_idle.rs
+new file mode 100644
+index 0000000..c79075f
+--- /dev/null
++++ b/crates/server/tests/s3_request_body_idle.rs
+@@ -0,0 +1,789 @@
++//! No S3 route waits on a silent client past one bound (#1191).
++//!
++//! A client that sends a request head and part of the body it declared, then sends nothing and
++//! keeps its connection open, is answered `400 RequestTimeout` once it has sent nothing for 30 s,
++//! whichever operation it asked for and however that route reads its body, and the request changes
++//! nothing. UploadPart has had that bound since #1194 (`s3_multipart_parts.rs`, (E)); before
++//! #1191 every other route waited for as long as the client stayed connected.
++//!
++//! * [`a_client_that_goes_quiet_is_timed_out_on_every_route_and_changes_nothing`]: the ten
++//!   operations that read a body beside UploadPart, PutObject in each payload form, and an
++//!   `aws-chunked` PutObject whose framing is whole but shorter than its `Content-Length`. Then
++//!   each of those requests is sent whole and succeeds, so nothing but the silence refused it.
++//! * [`a_slow_client_that_keeps_sending_is_never_cut_off`]: the bound is on silence, not on the
++//!   time a body takes.
++//! * [`a_torn_body_keeps_the_answer_of_its_route`]: a connection that ends early is not a quiet
++//!   client, and keeps the answer each route gave it before the bound.
++//!
++//! Every request goes over a loopback socket to the real router, SigV4 verifier, decoder, gateway
++//! and write path, over redb in memory and chunks on a temp dir. The test keeps its own handle on
++//! that metadata store, so "changes nothing" is judged on every record in it. The 30 s is real
++//! time, since a paused clock fires timers early beside real sockets; all the quiet clients wait
++//! it out together. Only API the base has is used, so against the base the first test fails by
++//! assertion, naming every route that never answered.
++
++#![forbid(unsafe_code)]
++
++use std::net::SocketAddr;
++use std::sync::Arc;
++use std::time::{Duration, SystemTime};
++
++use async_trait::async_trait;
++use bytes::Bytes;
++use futures_util::future::join_all;
++use sha2::{Digest as _, Sha256};
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
++use tokio::net::{TcpListener, TcpStream};
++use tokio::time::Instant;
++use wyrd_chunkstore_fs::FsChunkStore;
++use wyrd_coordination_mem::MemCoordination;
++use wyrd_gateway_s3::sigv4::{
++    format_amz_date, sign_with_payload_hash_and_headers, signing_key_for, Credentials,
++    StreamingContext,
++};
++use wyrd_gateway_s3::streaming::sign_chunk;
++use wyrd_gateway_s3::{S3Config, S3Gateway};
++use wyrd_metadata_redb::RedbMetadataStore;
++use wyrd_server::Gateway;
++use wyrd_traits::{CommitOutcome, MetadataStore, Result, ScanPage, WriteBatch};
++
++const ACCESS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
++const SECRET_KEY: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
++const REGION: &str = "us-east-1";
++
++/// The bucket the object and multipart verbs work in, an empty one to delete, and one that does
++/// not exist until it is created.
++const BUCKET: &str = "/wyrd-bucket";
++const EMPTY: &str = "/wyrd-empty";
++const FRESH: &str = "/wyrd-fresh";
++
++/// How long the front door waits on a client that sends nothing.
++const IDLE: Duration = Duration::from_secs(30);
++/// How long a client here waits for its answer once it has gone quiet. A route with no bound
++/// answers nothing, and fails its leg at this cap instead of hanging the test.
++const PATIENCE: Duration = Duration::from_secs(60);
++/// The gap between the two pieces a quiet client sends. A bound on the whole body, started at its
++/// first byte, would answer this much too early.
++const PAUSE: Duration = Duration::from_secs(5);
++/// The gaps between the pieces of a slow body: each well short of [`IDLE`], together past it.
++const SLOW_GAP: Duration = Duration::from_secs(12);
++const SLOW_PIECES: usize = 4;
++/// How long a request sent without a pause may take.
++const PROMPT: Duration = Duration::from_secs(30);
++
++// ---- the served gateway -----------------------------------------------------------------------
++
++/// The gateway's metadata store, which the test reads too: every call goes to the one redb store.
++#[derive(Clone)]
++struct Shared(Arc<RedbMetadataStore>);
++
++#[async_trait]
++impl MetadataStore for Shared {
++    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
++        self.0.get(key).await
++    }
++
++    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
++        self.0.get_many(keys).await
++    }
++
++    async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
++        self.0.scan(prefix).await
++    }
++
++    async fn scan_page(
++        &self,
++        prefix: &[u8],
++        after: Option<&[u8]>,
++        limit: usize,
++    ) -> Result<ScanPage> {
++        self.0.scan_page(prefix, after, limit).await
++    }
++
++    async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
++        self.0.commit(batch).await
++    }
++}
++
++struct Served {
++    addr: SocketAddr,
++    store: Shared,
++    /// The chunk store's directory, which must outlive the gateway.
++    _dir: tempfile::TempDir,
++}
++
++fn credentials() -> Credentials {
++    Credentials {
++        access_key_id: ACCESS_KEY.to_string(),
++        secret_access_key: SECRET_KEY.to_string(),
++    }
++}
++
++/// A gateway on loopback with the production chunk size (1 MiB), the multipart reaper declared
++/// (without it the multipart verbs answer `503` before their body is read), and [`BUCKET`] and
++/// [`EMPTY`] created over S3.
++async fn start() -> Served {
++    let dir = tempfile::tempdir().expect("temp dir");
++    let store = Shared(Arc::new(RedbMetadataStore::in_memory().expect("redb")));
++    let gateway = Arc::new(Gateway::new(
++        store.clone(),
++        FsChunkStore::open(dir.path()).expect("fs store"),
++        MemCoordination::new(),
++    ));
++    let mut config = S3Config::new(vec![credentials()]);
++    config.multipart_reaper_deployed = true;
++    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
++    let addr = listener.local_addr().expect("addr");
++    tokio::spawn(async move {
++        S3Gateway::new(gateway, config)
++            .serve(listener)
++            .await
++            .expect("serve");
++    });
++    let served = Served {
++        addr,
++        store,
++        _dir: dir,
++    };
++    for bucket in [BUCKET, EMPTY] {
++        served.done("PUT", bucket, "", b"").await;
++    }
++    served
++}
++
++impl Served {
++    /// Every record in the metadata store.
++    async fn records(&self) -> Vec<(Vec<u8>, Bytes)> {
++        self.store.scan(b"").await.expect("read every record")
++    }
++
++    /// Send a signed `method` on `path` with `body`, which must answer `200`.
++    async fn done(&self, method: &str, path: &str, query: &str, body: &[u8]) -> Reply {
++        let request = Request::new(self.addr, method, path, query, Form::Signed, &[], body);
++        let reply = send_whole(self.addr, &request).await;
++        assert_eq!(reply.status, 200, "{method} {path}?{query}: {}", reply.text);
++        reply
++    }
++
++    /// GET `path`, whatever it answers.
++    async fn get(&self, path: &str) -> Reply {
++        let request = Request::new(self.addr, "GET", path, "", Form::Signed, &[], b"");
++        send_whole(self.addr, &request).await
++    }
++
++    /// CreateMultipartUpload of `path`: its upload id.
++    async fn create_upload(&self, path: &str) -> String {
++        let reply = self.done("POST", path, "uploads", b"").await;
++        reply.element("UploadId").expect("an upload id")
++    }
++}
++
++// ---- requests ---------------------------------------------------------------------------------
++
++/// How a request's body is sent and signed.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Form {
++    /// Under its own digest.
++    Signed,
++    /// `UNSIGNED-PAYLOAD`.
++    Unsigned,
++    /// Signed `aws-chunked`: one chunk holding all of it, then the terminating chunk.
++    AwsChunked,
++}
++
++/// A signed request, valid when sent whole.
++struct Request {
++    method: String,
++    /// The request target: the path, and the query if there is one.
++    target: String,
++    headers: Vec<(String, String)>,
++    /// The body as it goes on the wire, `aws-chunked` framing included.
++    body: Vec<u8>,
++}
++
++impl Request {
++    fn new(
++        addr: SocketAddr,
++        method: &str,
++        path: &str,
++        query: &str,
++        form: Form,
++        extra: &[(&str, &str)],
++        content: &[u8],
++    ) -> Self {
++        // wall-clock exempt (test crate): a SigV4 request date must be the real clock the gateway
++        // checks a signature's freshness against; no lifecycle under test reads it (#619).
++        #[allow(clippy::disallowed_methods)]
++        let amz_date = format_amz_date(SystemTime::now());
++        let decoded_len = content.len().to_string();
++        let mut signed_extra = extra.to_vec();
++        let payload = match form {
++            Form::Signed => sha256_hex(content),
++            Form::Unsigned => "UNSIGNED-PAYLOAD".to_string(),
++            Form::AwsChunked => {
++                signed_extra.push(("content-encoding", "aws-chunked"));
++                signed_extra.push(("x-amz-decoded-content-length", &decoded_len));
++                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD".to_string()
++            }
++        };
++        let signed = sign_with_payload_hash_and_headers(
++            method,
++            path,
++            query,
++            &addr.to_string(),
++            &amz_date,
++            &payload,
++            &signed_extra,
++            &credentials(),
++            REGION,
++            "s3",
++        );
++        let body = if form == Form::AwsChunked {
++            framed(&signed.authorization, &amz_date, content)
++        } else {
++            content.to_vec()
++        };
++        let mut headers = vec![
++            ("host".to_string(), addr.to_string()),
++            ("authorization".to_string(), signed.authorization),
++            ("x-amz-date".to_string(), signed.amz_date),
++            ("x-amz-content-sha256".to_string(), signed.content_sha256),
++            ("connection".to_string(), "close".to_string()),
++        ];
++        for (name, value) in signed_extra {
++            headers.push((name.to_string(), value.to_string()));
++        }
++        Self {
++            method: method.to_string(),
++            target: if query.is_empty() {
++                path.to_string()
++            } else {
++                format!("{path}?{query}")
++            },
++            headers,
++            body,
++        }
++    }
++
++    /// The request head, declaring a body of `declared` bytes.
++    fn head(&self, declared: usize) -> Vec<u8> {
++        let mut head = format!("{} {} HTTP/1.1\r\n", self.method, self.target);
++        for (name, value) in &self.headers {
++            head.push_str(&format!("{name}: {value}\r\n"));
++        }
++        head.push_str(&format!("content-length: {declared}\r\n\r\n"));
++        head.into_bytes()
++    }
++}
++
++/// `content` framed as signed `aws-chunked`: one chunk of all of it (none if it is empty), then
++/// the terminating chunk, each signature chained off the request's.
++fn framed(authorization: &str, amz_date: &str, content: &[u8]) -> Vec<u8> {
++    let (_, seed) = authorization
++        .rsplit_once("Signature=")
++        .expect("the Authorization header ends in its signature");
++    let date = &amz_date[..8];
++    let ctx = StreamingContext {
++        seed_signature: seed.to_string(),
++        signing_key: signing_key_for(SECRET_KEY, date, REGION, "s3"),
++        date_time: amz_date.to_string(),
++        scope: format!("{date}/{REGION}/s3/aws4_request"),
++        signed: true,
++        trailer: None,
++        decoded_content_length: Some(content.len() as u64),
++    };
++    let mut framed = Vec::new();
++    let mut previous = ctx.seed_signature.clone();
++    let chunks = [content, b""];
++    for data in &chunks[usize::from(content.is_empty())..] {
++        previous = sign_chunk(&ctx, &previous, data);
++        framed.extend_from_slice(
++            format!("{:x};chunk-signature={previous}\r\n", data.len()).as_bytes(),
++        );
++        framed.extend_from_slice(data);
++        framed.extend_from_slice(b"\r\n");
++    }
++    framed
++}
++
++fn sha256_hex(bytes: &[u8]) -> String {
++    Sha256::digest(bytes)
++        .iter()
++        .map(|byte| format!("{byte:02x}"))
++        .collect()
++}
++
++/// `len` bytes that differ from one `seed` to the next.
++fn object(seed: usize, len: usize) -> Vec<u8> {
++    (0..len).map(|i| ((i * 7 + seed) % 251) as u8).collect()
++}
++
++// ---- answers ----------------------------------------------------------------------------------
++
++/// An answer: its status, its head as text, and its body.
++struct Reply {
++    status: u16,
++    head: String,
++    text: String,
++    body: Vec<u8>,
++}
++
++impl Reply {
++    /// The text of the body's first `<name>` element, if any.
++    fn element(&self, name: &str) -> Option<String> {
++        let (_, rest) = self.text.split_once(&format!("<{name}>"))?;
++        let (value, _) = rest.split_once(&format!("</{name}>"))?;
++        Some(value.to_string())
++    }
++
++    /// The value of the header `name`, if it is sent.
++    fn header(&self, name: &str) -> Option<&str> {
++        self.head
++            .lines()
++            .filter_map(|line| line.split_once(':'))
++            .find(|(found, _)| found.eq_ignore_ascii_case(name))
++            .map(|(_, value)| value.trim())
++    }
++
++    /// The status and the S3 error code.
++    fn answer(&self) -> (u16, Option<String>) {
++        (self.status, self.element("Code"))
++    }
++}
++
++/// Read `stream` until the server closes it, for `patience` at most: the answer, or `None` if
++/// none came.
++async fn read_reply(stream: &mut TcpStream, patience: Duration) -> Option<Reply> {
++    let mut raw = Vec::new();
++    // A server that answers before it has read the whole body may reset the connection rather
++    // than close it: what arrived before the reset is the answer.
++    let read = tokio::time::timeout(patience, stream.read_to_end(&mut raw)).await;
++    if read.is_err() && raw.is_empty() {
++        return None;
++    }
++    let split = raw
++        .windows(4)
++        .position(|window| window == b"\r\n\r\n")
++        .unwrap_or_else(|| panic!("no whole head in {:?}", String::from_utf8_lossy(&raw)));
++    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
++    let mut reply = Reply {
++        status: head
++            .split(' ')
++            .nth(1)
++            .and_then(|code| code.parse().ok())
++            .unwrap_or_else(|| panic!("no status in {head:?}")),
++        head,
++        text: String::new(),
++        body: Vec::new(),
++    };
++    // The framing must prove the body whole: its declared length, or a chunked body's last chunk.
++    let rest = &raw[split + 4..];
++    reply.body = match reply.header("content-length") {
++        Some(length) => {
++            assert_eq!(length, rest.len().to_string(), "{}", reply.head);
++            rest.to_vec()
++        }
++        None if reply.header("transfer-encoding") == Some("chunked") => dechunked(rest),
++        None => {
++            assert!(rest.is_empty() && reply.status == 204, "{}", reply.head);
++            Vec::new()
++        }
++    };
++    reply.text = String::from_utf8_lossy(&reply.body).into_owned();
++    Some(reply)
++}
++
++/// The content of the chunked response body `raw`, which must end with its last chunk.
++fn dechunked(mut raw: &[u8]) -> Vec<u8> {
++    let mut content = Vec::new();
++    loop {
++        let line = raw
++            .windows(2)
++            .position(|window| window == b"\r\n")
++            .expect("a chunk size line");
++        let size = std::str::from_utf8(&raw[..line]).expect("a chunk size in ASCII");
++        let size = usize::from_str_radix(size, 16).expect("a chunk size in hex");
++        raw = &raw[line + 2..];
++        assert_eq!(&raw[size..size + 2], b"\r\n", "a chunk ends in CRLF");
++        content.extend_from_slice(&raw[..size]);
++        raw = &raw[size + 2..];
++        if size == 0 {
++            assert!(raw.is_empty(), "nothing after the last chunk");
++            return content;
++        }
++    }
++}
++
++/// Send `request` whole and read its answer.
++async fn send_whole(addr: SocketAddr, request: &Request) -> Reply {
++    send_paced(addr, request, 1, Duration::ZERO).await
++}
++
++/// Send `request` whole, its body in `pieces` even pieces `gap` apart, and read its answer.
++async fn send_paced(addr: SocketAddr, request: &Request, pieces: usize, gap: Duration) -> Reply {
++    let mut stream = TcpStream::connect(addr).await.expect("connect");
++    let head = request.head(request.body.len());
++    stream.write_all(&head).await.expect("write head");
++    let piece = request.body.len().div_ceil(pieces).max(1);
++    for (at, piece) in request.body.chunks(piece).enumerate() {
++        if at > 0 {
++            tokio::time::sleep(gap).await;
++        }
++        // A server that answered early may have closed: what it sent is the answer.
++        if stream.write_all(piece).await.is_err() {
++            break;
++        }
++    }
++    read_reply(&mut stream, PROMPT)
++        .await
++        .unwrap_or_else(|| panic!("{} {}: no answer", request.method, request.target))
++}
++
++// ---- one request per route --------------------------------------------------------------------
++
++/// A request on one of the routes, and how its client falls silent partway.
++struct Leg {
++    /// The operation, and the payload form where it has more than one leg.
++    what: &'static str,
++    request: Request,
++    /// How many body bytes the head declares, and how many the client sends.
++    declared: usize,
++    sent: usize,
++    /// The status of the request sent whole.
++    whole: u16,
++    /// The answer when the connection ends where the client falls silent.
++    torn: (u16, &'static str),
++}
++
++impl Leg {
++    /// `request`, declared at its own length, of which the client sends half.
++    fn half(what: &'static str, request: Request, whole: u16, torn: (u16, &'static str)) -> Self {
++        let declared = request.body.len();
++        assert!(declared >= 2, "{what}: a body to send half of");
++        Self {
++            what,
++            request,
++            declared,
++            sent: declared / 2,
++            whole,
++            torn,
++        }
++    }
++
++    /// Connect, and send the head and the bytes this client sends, in two pieces `gap` apart. The
++    /// connection stays open; the instant is the one just before the last byte was sent.
++    async fn send_part(&self, addr: SocketAddr, gap: Duration) -> (TcpStream, Instant) {
++        let mut stream = TcpStream::connect(addr).await.expect("connect");
++        let head = self.request.head(self.declared);
++        stream.write_all(&head).await.expect("write head");
++        let (first, last) = self.request.body[..self.sent].split_at(self.sent / 2);
++        stream
++            .write_all(first)
++            .await
++            .expect("write the first piece");
++        tokio::time::sleep(gap).await;
++        let quiet_from = Instant::now();
++        stream.write_all(last).await.expect("write the last piece");
++        (stream, quiet_from)
++    }
++}
++
++/// One request on each route that reads a body beside UploadPart, with what each needs already in
++/// `served`. Each succeeds when it is sent whole, in this order.
++async fn one_per_route(served: &Served) -> Vec<Leg> {
++    let addr = served.addr;
++    let at = |key: &str| format!("{BUCKET}/{key}");
++    for key in ["held", "held-too", "doomed", "source"] {
++        served.done("PUT", &at(key), "", &object(1, 300)).await;
++    }
++    let aborted = served.create_upload(&at("aborted")).await;
++    let completed = served.create_upload(&at("completed")).await;
++    let part = served
++        .done(
++            "PUT",
++            &at("completed"),
++            &format!("partNumber=1&uploadId={completed}"),
++            &object(2, 300),
++        )
++        .await;
++    let etag = part.header("etag").expect("the part's ETag").to_string();
++
++    let new = |method: &str, path: &str, query: &str, form, extra: &[(&str, &str)], body: &[u8]| {
++        Request::new(addr, method, path, query, form, extra, body)
++    };
++    let signed = |method: &str, path: &str, query: &str, body: &[u8]| {
++        new(method, path, query, Form::Signed, &[], body)
++    };
++    // The verbs that take no body, sent one all the same: it must arrive whole and as signed.
++    let unused = object(3, 100);
++    let torn = (400, "IncompleteBody");
++    // A single-shot PutObject that breaks off is answered as a fault of the gateway's own. Whether
++    // it should be is not this bound's question (#1218).
++    let torn_put = (500, "InternalError");
++
++    let short = new(
++        "PUT",
++        &at("held-too"),
++        "",
++        Form::AwsChunked,
++        &[],
++        &object(4, 1000),
++    );
++    let mut legs =
++        vec![
++        Leg::half(
++            "PutObject, signed",
++            signed("PUT", &at("held"), "", &object(5, 1000)),
++            200,
++            torn_put,
++        ),
++        Leg::half(
++            "PutObject, aws-chunked",
++            new("PUT", &at("new-framed"), "", Form::AwsChunked, &[], &object(6, 1000)),
++            200,
++            torn,
++        ),
++        Leg::half(
++            "PutObject, unsigned",
++            new("PUT", &at("new-unsigned"), "", Form::Unsigned, &[], &object(7, 1000)),
++            200,
++            torn_put,
++        ),
++        // Every byte of its framing is sent, the terminating chunk among them, and ten more are
++        // declared.
++        Leg {
++            what: "PutObject, aws-chunked, framing shorter than its Content-Length",
++            declared: short.body.len() + 10,
++            sent: short.body.len(),
++            request: short,
++            whole: 200,
++            torn,
++        },
++        Leg::half(
++            "DeleteObjects",
++            signed(
++                "POST",
++                BUCKET,
++                "delete",
++                b"<Delete><Object><Key>doomed</Key></Object></Delete>",
++            ),
++            200,
++            (400, "MalformedXML"),
++        ),
++        // A copy's body must be empty, and an `aws-chunked` client still frames that nothing.
++        Leg::half(
++            "CopyObject",
++            new(
++                "PUT",
++                &at("copied"),
++                "",
++                Form::AwsChunked,
++                &[("x-amz-copy-source", &at("source"))],
++                b"",
++            ),
++            200,
++            torn,
++        ),
++        Leg::half(
++            "CreateBucket",
++            signed(
++                "PUT",
++                FRESH,
++                "",
++                b"<CreateBucketConfiguration><LocationConstraint>us-east-1</LocationConstraint>\
++                  </CreateBucketConfiguration>",
++            ),
++            200,
++            torn,
++        ),
++        Leg::half("DeleteBucket", signed("DELETE", EMPTY, "", &unused), 204, torn),
++        Leg::half(
++            "CreateMultipartUpload",
++            signed("POST", &at("created"), "uploads", &unused),
++            200,
++            torn,
++        ),
++        Leg::half(
++            "AbortMultipartUpload",
++            signed(
++                "DELETE",
++                &at("aborted"),
++                &format!("uploadId={aborted}"),
++                &unused,
++            ),
++            204,
++            torn,
++        ),
++        Leg::half(
++            "ListParts",
++            signed(
++                "GET",
++                &at("completed"),
++                &format!("uploadId={completed}"),
++                &unused,
++            ),
++            200,
++            torn,
++        ),
++        Leg::half(
++            "ListMultipartUploads",
++            signed("GET", BUCKET, "uploads", &unused),
++            200,
++            torn,
++        ),
++    ];
++    legs.push(Leg::half(
++        "CompleteMultipartUpload",
++        signed(
++            "POST",
++            &at("completed"),
++            &format!("uploadId={completed}"),
++            format!(
++                "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag>\
++                 </Part></CompleteMultipartUpload>"
++            )
++            .as_bytes(),
++        ),
++        200,
++        torn,
++    ));
++    legs
++}
++
++// ---- the tests --------------------------------------------------------------------------------
++
++/// Every route that reads a body answers a client that has gone quiet `400 RequestTimeout`, 30 s
++/// after the last byte it sent and not before, with its connection still open, and no record in
++/// the store changes. The same requests then succeed when they are sent whole.
++#[tokio::test]
++async fn a_client_that_goes_quiet_is_timed_out_on_every_route_and_changes_nothing() {
++    let served = start().await;
++    let legs = one_per_route(&served).await;
++    let before = served.records().await;
++
++    let answers = join_all(legs.iter().map(|leg| async {
++        let (mut stream, quiet_from) = leg.send_part(served.addr, PAUSE).await;
++        let reply = read_reply(&mut stream, PATIENCE).await;
++        (reply, quiet_from.elapsed())
++    }))
++    .await;
++
++    let mut wrong = Vec::new();
++    for (leg, (reply, waited)) in legs.iter().zip(answers) {
++        let what = leg.what;
++        match reply {
++            None => wrong.push(format!(
++                "{what}: no answer {PATIENCE:?} after its last byte"
++            )),
++            Some(reply) => {
++                if reply.answer() != (400, Some("RequestTimeout".to_string())) {
++                    wrong.push(format!("{what}: {} {}", reply.status, reply.text));
++                }
++                if waited < IDLE {
++                    wrong.push(format!("{what}: answered {waited:?} after its last byte"));
++                }
++            }
++        }
++    }
++    assert!(
++        wrong.is_empty(),
++        "each quiet client is answered 400 RequestTimeout once it has sent nothing for {IDLE:?}:\
++         \n{}",
++        wrong.join("\n")
++    );
++    assert!(
++        served.records().await == before,
++        "no quiet request may change a record of the store"
++    );
++
++    for leg in &legs {
++        let reply = send_whole(served.addr, &leg.request).await;
++        assert_eq!(
++            reply.status, leg.whole,
++            "{}, sent whole: {}",
++            leg.what, reply.text
++        );
++    }
++    assert!(
++        served.records().await != before,
++        "sent whole, the same requests do change the store"
++    );
++}
++
++/// A client that keeps sending, with 12 s between pieces and 36 s in all, is served: PutObject
++/// single-shot, PutObject as one `aws-chunked` chunk that is de-framed only once its last byte is
++/// there, and DeleteObjects, whose body is buffered. Both objects are far smaller than one 1 MiB
++/// storage chunk, so their first lease is taken only once the body has ended.
++#[tokio::test]
++async fn a_slow_client_that_keeps_sending_is_never_cut_off() {
++    let served = start().await;
++    let addr = served.addr;
++    let (plain, chunked, doomed) = (
++        format!("{BUCKET}/plain"),
++        format!("{BUCKET}/chunked"),
++        format!("{BUCKET}/doomed"),
++    );
++    served.done("PUT", &doomed, "", &object(8, 300)).await;
++    let body = object(9, 20_000);
++    let delete: &[u8] = b"<Delete><Object><Key>doomed</Key></Object></Delete>";
++    let requests = [
++        Request::new(addr, "PUT", &plain, "", Form::Signed, &[], &body),
++        Request::new(addr, "PUT", &chunked, "", Form::AwsChunked, &[], &body),
++        Request::new(addr, "POST", BUCKET, "delete", Form::Signed, &[], delete),
++    ];
++
++    let started = Instant::now();
++    let replies = join_all(
++        requests
++            .iter()
++            .map(|request| send_paced(addr, request, SLOW_PIECES, SLOW_GAP)),
++    )
++    .await;
++    assert!(started.elapsed() > IDLE, "{:?}", started.elapsed());
++    for (request, reply) in requests.iter().zip(&replies) {
++        assert_eq!(
++            reply.status, 200,
++            "a slow {} {}: {}",
++            request.method, request.target, reply.text
++        );
++    }
++    for path in [&plain, &chunked] {
++        let stored = served.get(path).await;
++        assert_eq!(stored.status, 200, "GET {path}: {}", stored.text);
++        assert!(stored.body == body, "GET {path}: the bytes that were sent");
++    }
++    assert_eq!(
++        served.get(&doomed).await.answer(),
++        (404, Some("NoSuchKey".to_string())),
++        "the slow DeleteObjects deleted its key"
++    );
++}
++
++/// A connection the client closes for sending partway through its body is a torn body, not a quiet
++/// client: it is answered at once, as each route answered it before the bound, and changes
++/// nothing.
++#[tokio::test]
++async fn a_torn_body_keeps_the_answer_of_its_route() {
++    let served = start().await;
++    let legs = one_per_route(&served).await;
++    let before = served.records().await;
++    for leg in &legs {
++        let (mut stream, _) = leg.send_part(served.addr, Duration::ZERO).await;
++        stream.shutdown().await.expect("close the sending half");
++        let reply = read_reply(&mut stream, PROMPT)
++            .await
++            .unwrap_or_else(|| panic!("{}, torn: no answer", leg.what));
++        let (status, code) = leg.torn;
++        assert_eq!(
++            reply.answer(),
++            (status, Some(code.to_string())),
++            "{}, torn: {}",
++            leg.what,
++            reply.text
++        );
++    }
++    assert!(
++        served.records().await == before,
++        "no torn request may change a record of the store"
++    );
++}
+diff --git a/docs/design/architecture/06-runtime-view.md b/docs/design/architecture/06-runtime-view.md
+index 53fe45f..a206c04 100644
+--- a/docs/design/architecture/06-runtime-view.md
++++ b/docs/design/architecture/06-runtime-view.md
+@@ -23,7 +23,7 @@ The headline scenario; see `diagrams/write-path-sequence.mermaid`. Detailed step
+ 
+ **Two linearization points, not one.** Introducing or moving a *name* (create, rename) is linearized globally by L2, so it is visible in every zone and never lost or resurrected (section 8.1); a file's *content version* is linearized at its home zone by the commit point. For a new object the global name is published only once its first content version has committed, so no reader anywhere sees a name without content. The exact interleaving is owned by the commit-protocol spec.
+ 
+-**Before the commit: the body arrives whole (L1).** A body the client did not finish sending must never reach the commit point. An S3 `aws-chunked` body is decoded in `gateway-s3` before it crosses the gateway seam, and the decoded stream ends cleanly only once the transport has ended right after the framing (#1192). A byte after the terminating chunk is refused `400 InvalidRequest`. A transport that ends or fails short of its `Content-Length` (RFC 9112 §6.3) is refused `400 IncompleteBody`, with the transport's error kept in the logged cause chain. None of these reaches the commit point. The decode runs inside the write path's own reads and spawns no task, so the request body is dropped as soon as the write path stops reading it. The wait for the transport's end has no deadline of its own: a client that declares more than it sends and keeps its connection open is waited on, as one that stalls mid-chunk already is. The front door's request-body deadline is tracked in #1191.
++**Before the commit: the body arrives whole (L1).** A body the client did not finish sending must never reach the commit point. An S3 `aws-chunked` body is decoded in `gateway-s3` before it crosses the gateway seam, and the decoded stream ends cleanly only once the transport has ended right after the framing (#1192). A byte after the terminating chunk is refused `400 InvalidRequest`. A transport that ends or fails short of its `Content-Length` (RFC 9112 §6.3) is refused `400 IncompleteBody`, with the transport's error kept in the logged cause chain. None of these reaches the commit point. The decode runs inside the write path's own reads and spawns no task, so the request body is dropped as soon as the write path stops reading it. The wait on the client is bounded too, by one rule for every S3 route that reads a request body, however it reads it (#1191; `gateway-s3`, `multipart_body`). A client that sends nothing for 30 seconds while the request waits on it, mid-body or short of the `Content-Length` it declared, is refused `400 RequestTimeout`, and the request publishes, replaces and removes nothing. The bound is measured on the transport, from the moment a read finds no byte waiting until one arrives, so it never cuts off a client that keeps sending; and it covers reads of the request body and nothing else, so never a commit already sent. It is not a promise that a slow upload succeeds: the streaming PUT renews its leases only as each next chunk fills (above), so a PUT that takes a lease TTL (30 seconds) or more to fill its next chunk loses them and fails, even while its bytes keep arriving (#1363). The wait for a request's head, and an idle keep-alive connection, have no such bound.
+ 
+ ## 6.2 Read path
+ 
+@@ -103,7 +103,7 @@ Delete is a commit-point operation too, and its cost is paid lazily, off the cri
+ 
+    A maintenance pass meets a stored value **past the value ceiling** — which the store refuses to return, naming the row and returning the read's others — as it meets one that does not decode, by the rules above, and handles every other row as if it had not been there: an object or a staged part it cannot read is named and stops reclamation and certification until a human repairs it; a staging entry keeps its whole chunk; a grace record is kept as it is; an obligation, a session or a reservation still counts as present; and a position a walk keeps for itself is named and replaced from the start. No walk ends on such a row, and none passes one by unnamed where an undecodable value would be named. The restore-fence record is the one both stop at: a post-restore pass that cannot read the current generation opens none and writes nothing.
+ 
+-   A bucket is created and looked up through the S3 front door (#1221, ADR-0046 decisions 1, 2 and 4). **CreateBucket** (`PUT /{bucket}`) writes the bucket's record, `bucket:{name}` holding its name and creation time and nothing else, in one commit gated on that record being absent, and the record never changes after. The same commit writes the creation's identity under a key of its own, `bucket-creation:{name}`: a random token, fresh to each creation and removed with the record (#1224, ADR-0046 decision 2), so the record itself stays name and creation time. Of any number of concurrent creates of one name exactly one answers `200`, with the bucket's `Location`, and every other `409 BucketAlreadyOwnedByYou`, the answer a create of an existing bucket gets too (Alpha has one owner). A commit whose outcome the store cannot report (`CommitUnknownResult`) is `500 InternalError`, whether or not the record landed: never `200`, which it may not have, and never `409`, since no other create won; a HeadBucket then answers what the record says. Every refusal comes before that commit, so a refused create writes nothing: a query key other than the `x-id` an SDK may add names some other bucket operation, never a create, and is `501 NotImplemented` (the subresources the bucket route already refuses, such as `?acl`, are `501` there, and one it does not list, such as `?metadataJournalTable`, is `501` here); a namespace other than the global one every bucket here is in (`x-amz-bucket-namespace: account-regional`) is `501 NotImplemented`, and a value S3 does not define `400 InvalidArgument`; a name S3's bucket-naming rules forbid is `400 InvalidBucketName`, including one that ends in a suffix S3 reserves for buckets that are not general-purpose ones (such as `-an`, an account-regional namespace's); Object Lock asked for (`x-amz-bucket-object-lock-enabled: true`) is `501 NotImplemented`; and the body, read whole up to 4,096 bytes and held to its signature as the multipart session verbs hold theirs, must be empty (XML whitespace only: space, tab, CR and LF) or a `CreateBucketConfiguration`, and the region the create asks for must be the gateway's configured region. That region is the `LocationConstraint`'s (S3's legacy `EU` naming `eu-west-1`, and an empty one `us-east-1`), or `us-east-1` where the create names none, as S3 reads an empty body or a configuration with no constraint, so a gateway configured for another region never creates a bucket the client did not place there. A constraint naming the configured region creates, `us-east-1` included: S3 refuses an explicit `us-east-1` constraint (`400 InvalidLocationConstraint`), and this gateway deliberately serves it, since the client gets exactly the region it named. Another region is `400 IllegalLocationConstraintException`, a directory-bucket option or `<Tags>` `501 NotImplemented`, and anything else `400 MalformedXML`, a body of whitespace that is Unicode's but not XML's (such as U+00A0) included. Like the multipart session verbs' body, this read has no deadline of its own; a request-body deadline is #1191's. ACL, grant and object-ownership headers (`x-amz-acl`, `x-amz-grant-*`, `x-amz-object-ownership`) are not read, as no S3 verb here reads them: ACLs are outside the 0.1 Alpha S3 surface (#513), and since a bucket is open to the gateway's signed callers and no one else, ignoring one never opens it wider. **HeadBucket** (`HEAD /{bucket}`) reads the record: `200` with `x-amz-bucket-region` naming the configured region when it exists, `404` when it does not, each declaring `Content-Length: 0`; like every verb here it does not read `x-amz-expected-bucket-owner`, since Alpha has one owner and no account id to compare it with (#513). The naming rules apply only where a bucket is created, so a record written before them answers HeadBucket and listing as it is. The record is the one ListObjectsV2 and CreateMultipartUpload read, so a bucket created over S3 lists as empty and takes uploads. Where a verb asks only whether a record is there, one whose value the store refuses as past the value ceiling is there (#1280): the bucket exists for HeadBucket, GetBucketLocation, the listings of one bucket and the object reads, a create of it is `409`, and an object entry so refused keeps its bucket from being deleted. A write must carry the exact bytes of the record and of the creation identity in its commit, so it answers the store's error instead where a read that takes them for that commit meets either so refused; the read CompleteMultipartUpload makes behind its own fence takes them. Once a commit that carries them has lost, or could only lose, or a DELETE of an object has found no such key, the write reads them again only to learn what became of the bucket, and a refused one then answers as one that does not decode (#1312): a PUT `409 OperationAborted`, and a DELETE of an object, CreateMultipartUpload and CompleteMultipartUpload `404 NoSuchBucket`. The object verbs read it too (#1223, ADR-0046 decision 4): a PUT, a GET (whole or ranged), a HEAD or a DELETE of an object, and a bulk DeleteObjects, in a bucket with no record answers `404 NoSuchBucket` (a HEAD `404` with no body), never `NoSuchKey` or a success, and writes nothing; a PUT is refused before its body is read. A bucket segment that decodes to contain `/` (`/b%2Fa/k`) names no bucket: every object verb and bulk DeleteObjects refuse it `400 InvalidBucketName` before anything is read, as the multipart routes do, so no verb reads or deletes in bucket `b` through it. A PUT and a DELETE also commit under a precondition on the record's exact bytes, the creation identity they read with it, and the absence of a deletion fence (#1224, below), so a bucket whose record is gone by the commit, or that a delete holds, has nothing published into it or removed from it, and the request answers `NoSuchBucket`; a PUT whose bucket was created again under it answers `409 OperationAborted`, even when the new record's bytes are the old one's, and a retry writes into the new bucket. A DELETE reads the bucket once and every retry of it requires that creation, so it never removes an object of a bucket created again under the same name: it answers `NoSuchBucket`. An object written under a bucket's name before that bucket had a record is not served until the bucket is created (ADR-0046: development clusters backfill or reset).
++   A bucket is created and looked up through the S3 front door (#1221, ADR-0046 decisions 1, 2 and 4). **CreateBucket** (`PUT /{bucket}`) writes the bucket's record, `bucket:{name}` holding its name and creation time and nothing else, in one commit gated on that record being absent, and the record never changes after. The same commit writes the creation's identity under a key of its own, `bucket-creation:{name}`: a random token, fresh to each creation and removed with the record (#1224, ADR-0046 decision 2), so the record itself stays name and creation time. Of any number of concurrent creates of one name exactly one answers `200`, with the bucket's `Location`, and every other `409 BucketAlreadyOwnedByYou`, the answer a create of an existing bucket gets too (Alpha has one owner). A commit whose outcome the store cannot report (`CommitUnknownResult`) is `500 InternalError`, whether or not the record landed: never `200`, which it may not have, and never `409`, since no other create won; a HeadBucket then answers what the record says. Every refusal comes before that commit, so a refused create writes nothing: a query key other than the `x-id` an SDK may add names some other bucket operation, never a create, and is `501 NotImplemented` (the subresources the bucket route already refuses, such as `?acl`, are `501` there, and one it does not list, such as `?metadataJournalTable`, is `501` here); a namespace other than the global one every bucket here is in (`x-amz-bucket-namespace: account-regional`) is `501 NotImplemented`, and a value S3 does not define `400 InvalidArgument`; a name S3's bucket-naming rules forbid is `400 InvalidBucketName`, including one that ends in a suffix S3 reserves for buckets that are not general-purpose ones (such as `-an`, an account-regional namespace's); Object Lock asked for (`x-amz-bucket-object-lock-enabled: true`) is `501 NotImplemented`; and the body, read whole up to 4,096 bytes and held to its signature as the multipart session verbs hold theirs, must be empty (XML whitespace only: space, tab, CR and LF) or a `CreateBucketConfiguration`, and the region the create asks for must be the gateway's configured region. That region is the `LocationConstraint`'s (S3's legacy `EU` naming `eu-west-1`, and an empty one `us-east-1`), or `us-east-1` where the create names none, as S3 reads an empty body or a configuration with no constraint, so a gateway configured for another region never creates a bucket the client did not place there. A constraint naming the configured region creates, `us-east-1` included: S3 refuses an explicit `us-east-1` constraint (`400 InvalidLocationConstraint`), and this gateway deliberately serves it, since the client gets exactly the region it named. Another region is `400 IllegalLocationConstraintException`, a directory-bucket option or `<Tags>` `501 NotImplemented`, and anything else `400 MalformedXML`, a body of whitespace that is Unicode's but not XML's (such as U+00A0) included. Like every S3 request body, it is held to the front door's bound on a client that has stopped sending (section 6.1): `400 RequestTimeout`, and no bucket. ACL, grant and object-ownership headers (`x-amz-acl`, `x-amz-grant-*`, `x-amz-object-ownership`) are not read, as no S3 verb here reads them: ACLs are outside the 0.1 Alpha S3 surface (#513), and since a bucket is open to the gateway's signed callers and no one else, ignoring one never opens it wider. **HeadBucket** (`HEAD /{bucket}`) reads the record: `200` with `x-amz-bucket-region` naming the configured region when it exists, `404` when it does not, each declaring `Content-Length: 0`; like every verb here it does not read `x-amz-expected-bucket-owner`, since Alpha has one owner and no account id to compare it with (#513). The naming rules apply only where a bucket is created, so a record written before them answers HeadBucket and listing as it is. The record is the one ListObjectsV2 and CreateMultipartUpload read, so a bucket created over S3 lists as empty and takes uploads. Where a verb asks only whether a record is there, one whose value the store refuses as past the value ceiling is there (#1280): the bucket exists for HeadBucket, GetBucketLocation, the listings of one bucket and the object reads, a create of it is `409`, and an object entry so refused keeps its bucket from being deleted. A write must carry the exact bytes of the record and of the creation identity in its commit, so it answers the store's error instead where a read that takes them for that commit meets either so refused; the read CompleteMultipartUpload makes behind its own fence takes them. Once a commit that carries them has lost, or could only lose, or a DELETE of an object has found no such key, the write reads them again only to learn what became of the bucket, and a refused one then answers as one that does not decode (#1312): a PUT `409 OperationAborted`, and a DELETE of an object, CreateMultipartUpload and CompleteMultipartUpload `404 NoSuchBucket`. The object verbs read it too (#1223, ADR-0046 decision 4): a PUT, a GET (whole or ranged), a HEAD or a DELETE of an object, and a bulk DeleteObjects, in a bucket with no record answers `404 NoSuchBucket` (a HEAD `404` with no body), never `NoSuchKey` or a success, and writes nothing; a PUT is refused before its body is read. A bucket segment that decodes to contain `/` (`/b%2Fa/k`) names no bucket: every object verb and bulk DeleteObjects refuse it `400 InvalidBucketName` before anything is read, as the multipart routes do, so no verb reads or deletes in bucket `b` through it. A PUT and a DELETE also commit under a precondition on the record's exact bytes, the creation identity they read with it, and the absence of a deletion fence (#1224, below), so a bucket whose record is gone by the commit, or that a delete holds, has nothing published into it or removed from it, and the request answers `NoSuchBucket`; a PUT whose bucket was created again under it answers `409 OperationAborted`, even when the new record's bytes are the old one's, and a retry writes into the new bucket. A DELETE reads the bucket once and every retry of it requires that creation, so it never removes an object of a bucket created again under the same name: it answers `NoSuchBucket`. An object written under a bucket's name before that bucket had a record is not served until the bucket is created (ADR-0046: development clusters backfill or reset).
+ 
+    **DeleteBucket** (`DELETE /{bucket}`, #1224, ADR-0046 decisions 2, 4 and 5) removes an empty bucket behind a **deletion fence**, `bucket-deleting:{name}`, a key of its own beside the record (decision 5). It takes no query key but the `x-id` an SDK may add: a DELETE carrying another names some other bucket operation and keeps the bucket route's refusal (`501 NotImplemented` for a subresource the route lists, such as `?policy`, and `400 InvalidRequest` otherwise), so no key this gateway does not know ever deletes a bucket. Its body is read whole, up to 4,096 bytes, and held to its signature before anything changes, as CreateBucket's is; a body torn, past that size, failing its signed digest or, as `aws-chunked`, its framing or chunk signatures is refused and nothing is written. A name with no record is `404 NoSuchBucket`, with no naming rule applied, as for HeadBucket. Otherwise the delete runs three commits, each a compare-and-set: it **takes the fence** (a token fresh to this delete and the instant it was taken, put under a precondition on the record, the creation identity and the bucket's **fence epoch** `bucket-fence-epoch:{name}` as read, and on no fence standing); it reads whether the bucket is **empty**, meaning no object under the bucket's `{name}/` keys and no `Open` or `Completing` upload naming it (an `Aborting` or `Completed` upload does not keep it: it outlives the record and the reaper ends it as before, its Abort or Complete replay answering `404 NoSuchBucket`); and then either **removes** the record, the creation identity, the fence and any fence epoch in one commit, `204`, or **releases** the fence alone, `409 BucketNotEmpty`, the bucket as it was. Both require the fence's exact bytes, so only the delete that holds the fence can remove the bucket or release it. Every write that pins a bucket — an object PUT or DELETE, bulk DeleteObjects, CreateMultipartUpload's admission, CompleteMultipartUpload's publishing commit, the buffered PUT and `wyrd put` in both its compositions — requires in its own commit the record as read, the creation identity it read and no fence, never only a read before the commit, so once a fence has landed nothing is published in the bucket or removed from it until the fence is gone, and such a write answers `404 NoSuchBucket` (bulk DeleteObjects as a per-key `NoSuchBucket` row; a Complete that loses its publication to the fence releases its own fence and leaves the upload `Open`). A bucket record with no creation identity, written before #1224, keeps working with no backfill: its writers require the identity's absence. The buffered PUT and `wyrd put` still write a key as named when its bucket has no record, but such a write lands only while the name still has no bucket and no fence. Reads (GET, HEAD, the listings) are not refused by a fence, since the delete may yet find the bucket not empty. **One delete at a time**: a DELETE that finds a fence younger than the take-over window (five minutes, many times what a few commits and one bounded scan take), or stamped ahead of the clock, answers `409 OperationAborted` and changes nothing; one older than the window is taken over by a commit on its exact bytes, and the delete goes on as above. The fence's age is judged on the gateway's wall clock, the clock that stamped it (ADR-0009). This is **expiring ownership**, this gateway's reading of decision 5's fence "orphaned by a crash": the store cannot tell a crashed holder from a stalled one. Safety does not rest on that reading: every later step of a delete requires its own fence's exact bytes, so a delete that outlives the window and has its fence taken over completes none of its remaining steps and answers `409 OperationAborted`, never `204`, whatever made it slow; that costs the delete its answer, never a stranded object. A fence whose bytes do not decode is `500 InternalError` and is left as it is (ADR-0045); a session record the emptiness read cannot decode is `500 InternalError` too, the fence released. The delete runs on a task of its own that a dropped request detaches and never cancels; a store error, or a commit whose outcome the store cannot report, after the fence may have landed answers `500 InternalError`, and the delete does not answer while a fence of it can still appear. A take whose outcome is unknown may be applied by the store after it answered (`CommitUnknownResult` with `may_still_commit`, as TiKV and FoundationDB's 1031 report), so a release sent first could find nothing and the take land after it with no owner: the delete first **voids** the take, writing a fresh random value as the fence epoch under a precondition on the record and the creation identity as read, which the take can never match again, and only then releases its fence by its exact bytes, reading the fence again after a release in doubt. The epoch is absent until a delete first voids a take, refuses no write, and is removed with the record. Each of those commits is sent at most three times; only a store that fails all of them leaves a fence or a take that may still land, which the delete logs (a fence a crash or such a store leaves is taken over by a later DELETE once it has expired; clearing one with no client DELETE is #1235). A Complete or Abort replayed into a bucket created again under the same name is #1234, and seeded Tier-0 DST of the fence is #1226.
+ 
