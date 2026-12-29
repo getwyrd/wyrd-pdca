@@ -1,0 +1,7 @@
+Assets and boundaries: metadata/orphan-ledger integrity and fragment durability (§14.1); custodian GC authority and the metadata boundary (§14.2), exercised only through test coverage.
+
+- No security findings; no production security effect. The changed code is test-only (`crates/custodian/src/orphan_identity.rs:2161`). The shared helper preserves existing placement (`crates/custodian/src/orphan_identity/tests.rs:84`); K3 still obtains marks from production delete and overwrite operations, checks six new keys ahead of the persisted cursor before every pass (`crates/custodian/src/orphan_identity/tests.rs:671`), and requires five passes at both namespace sizes (`crates/custodian/src/orphan_identity/tests.rs:707`). This strengthens coverage of orphan-ledger progress without weakening §14.5 Premature GC or its ADR-0011 mitigation.
+- Existing protection assertions remain intact: `crates/custodian/src/orphan_identity/tests.rs:415` still refuses reclamation before the certification grace expires and for stale or malformed fence/marker records (§14.6–§14.7 Premature GC). No missing abuse-case test or threat-model update is introduced by this diff.
+
+Read-only review against the target threat model, SECURITY.md, ADR-0011 and ADR-0015. Frozen `gate-logs/C4-ci.log` records K3 and existing GC regressions passing. C4-verify provides green-only evidence; diff coverage was not measured. No builds or tests were run for this review.
+<!-- pdca:leaf-complete -->
