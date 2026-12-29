@@ -1,0 +1,38 @@
+Review #974: reject zero `max_part_chunks` before staging effects and correct the documented behavior when an intent lands before Abort.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The acceptance criteria distinguish invalid-request rejection from preserving the two existing Abort outcomes, with explicit effect and durability requirements (`brief.md:16`, `brief.md:45`). |
+| C2 Reproduction (red pre-fix) | PASS | With production stashed and tests retained, both zero-bound calls incorrectly succeed; the positive bound-one test passes, establishing a behavioral reproduction (`reviewer-red.log:192`, `reviewer-red.log:198`, `reviewer-red.log:205`). |
+| C3 Change | PASS | The three reviewed files match the patch exactly and stay within the agreed request-validation, documentation, and regression-test scope (`reviewer-integrity.log:1`, `target/crates/core/src/multipart/stage.rs:329`, `target/crates/core/src/multipart/stage.rs:1495`). |
+| C4 Verification (red→green) | PASS | Restoring production gives 3/3 boundary tests and 91/91 staging tests; frozen full CI is green, while the independent full replay has the snapshot caveat detailed below (`reviewer-green.log:13`, `reviewer-green.log:110`, `gate-logs/C4-ci.log:6725`). |
+| C5 Causal adequacy | PASS | Rejecting zero capacity at the existing request boundary prevents the unwanted reservation itself; this is input validation, not a capability probe masking a load-time cause (`target/crates/core/src/multipart/stage.rs:329`, `target/crates/core/tests/multipart_stage_zero_chunk_bound.rs:287`). |
+| T1 Structure | PASS | Both public entry points share the same validation before their first store access, keeping rejection consistent across callers (`target/crates/core/src/multipart/stage.rs:1278`, `target/crates/core/src/multipart/stage.rs:1528`). |
+| T2 Shape | PASS | The tests distinguish the requested interleavings using the existing rig and establish that the intent actually landed, so the refusal case is distinct from the existing never-landed case (`target/crates/core/tests/multipart_upload_part_stage.rs:4156`, `target/crates/core/tests/multipart_upload_part_stage.rs:4171`). |
+| T3 Runtime | PASS | The smallest valid bound still stages and reserves; both Abort outcomes preserve their required fragment accounting and pass independently on base and patched production (`target/crates/core/tests/multipart_stage_zero_chunk_bound.rs:312`, `reviewer-abort-base.log:14`, `reviewer-green.log:65`). |
+| T4 Contribution | N/A | Contribution artifacts are intentionally drafted after Check; the substantive artifact audit must rerun at publish, so this deferred result requires no human clearance (`gate-logs/T4-contribution.log:10`). |
+| T5 Judgment | NEEDS-HUMAN | Confirm the affected-path search of merged history and closed/rejected work — the brief asserts it, but the supplied target has one synthetic commit, no remote, and no search records, so superseded or previously rejected work cannot be independently excluded (`brief.md:61`, `reviewer-prior-art.log:1`, `reviewer-prior-art.log:6`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Accept the demonstrated caller contract as fulfilling #974 — zero capacity fails before effects, while an unobserved Abort may still yield `Staged` with durable reclamation evidence; passing tests cannot decide suitability (`target/crates/core/tests/multipart_stage_zero_chunk_bound.rs:282`, `target/crates/core/src/multipart/stage.rs:1495`). |
+
+No builder-fixable defect was found. Independent reproduction, effect checks, and both Abort schedules support the specified fix. Prior-art confirmation and final fitness-to-purpose remain human decisions.
+
+Source citations under `target/` refer to the supplied `$PDCA_TARGET`; the other citations refer to this review directory. All three patched blobs match `patch.diff`, reverse-application checks succeed, and the production stash was restored (`reviewer-integrity.log:1`).
+
+Independent verification establishes the requested behavior:
+
+- **Red→green:** stashed only `crates/core/src/multipart/stage.rs`, retaining the regression tests. `cargo test --locked --offline -p wyrd-core --test multipart_stage_zero_chunk_bound` produced two expected assertion failures and one passing positive control. After `git stash pop`, running that target together with `--test multipart_upload_part_stage` passed all 94 tests (`reviewer-red.log:205`, `reviewer-green.log:13`, `reviewer-green.log:110`).
+- **Abort causality:** both new tests also passed against base production (`reviewer-abort-base.log:14`, `reviewer-abort-base.log:16`). The hook applies the held batch before calling the real Abort, verifies its fence, and checks the exact durable entry; the adoption test additionally checks each stored fragment against its owned placement (`target/crates/core/tests/multipart_upload_part_stage.rs:708`, `target/crates/core/tests/multipart_upload_part_stage.rs:787`, `target/crates/core/tests/multipart_upload_part_stage.rs:4171`, `target/crates/core/tests/multipart_upload_part_stage.rs:4193`). The existing renewal comment remains correctly conditional on an observed move (`target/crates/core/src/multipart/stage.rs:1775`).
+- **Coverage and feature compilation:** an independent `cargo llvm-cov test` run covered all four changed executable lines; their LLVM region has execution count four. The other 28 added production lines are comments/documentation (`reviewer-coverage.log:194`). Both TiKV feature-check commands passed with the real compiler (`reviewer-tikv.log:227`, `reviewer-tikv.log:414`).
+
+The full local CI replay is **not green because the disposable snapshot lacks the advisory-db gitlink**. Its index-pin test fails on the empty `git ls-files -s -- .github/advisory-db` result, and the same missing pin prevents the advisory audit; `cargo xtask ci` exits 1 with those two failed checks (`reviewer-ci.log:5319`, `reviewer-ci.log:6065`, `reviewer-integrity.log:6`). Formatting, workspace clippy/build, documentation checks, repository guards, conformance, statics, and the seeded simulation run completed successfully. The default workspace test command stopped at the unrelated pin test, so this replay does not establish a complete workspace-test pass. This is a target-state caveat, not a defect introduced by the patch. The frozen original-worktree evidence shows the pin resolved, all dependency audits passing, and the full gate completing successfully (`gate-logs/C4-ci.log:5948`, `gate-logs/C4-ci.log:5972`, `gate-logs/C4-ci.log:5991`, `gate-logs/C4-ci.log:6725`).
+
+The remaining frozen gate records have explicit limits:
+
+- `C4-verify` and `C4-diff-cov`: PASS, corroborated by the independent runs above (`gate-logs/C4-verify.log:42`, `gate-logs/C4-diff-cov.log:134`).
+- `T4-batch-review`: the captured gate records three clean passes and zero blocking findings; no additional batch review was claimed (`gate-logs/T4-batch-review.log:10`).
+- `T4-contribution`: N/A for this round; publish owes the substantive audit (`gate-logs/T4-contribution.log:10`).
+- `C5-mutants`: pending for the settled round, with no mutation result asserted in this review (`check-gates.json:70`).
+
+The prior-art investigation of all three affected paths returned only the synthetic base commit; it supplies no merged-history or closed/rejected-work evidence beyond the brief's assertion (`reviewer-prior-art.log:6`). No `INTEGRATION.md` was present in the supplied target, so no additional project-specific human-only checklist could be derived from it (`reviewer-prior-art.log:9`).
+
+<!-- pdca:leaf-complete -->

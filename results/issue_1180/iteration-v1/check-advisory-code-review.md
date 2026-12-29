@@ -1,0 +1,5 @@
+- NEEDS-HUMAN [impl] — `crates/core/src/multipart/complete.rs:1961`: Deduplicate the overflow chunks' orphan keys before adding them to the flip. Flat maps permit repeated chunk references, and `owed_generation` removes entries independently. A canonical 100,000-byte committed inode at version 1 and inode ID `u64::MAX`, with two identical one-byte `EcScheme::None` references followed by RS(6,3) references, can have a 100,009-byte whole obligation; both identical references spill, leaving a 99,913-byte obligation. `inline_marks` then emits the same orphan key twice, so `check_contribution` rejects Complete with `DuplicateMutation` (`crates/core/src/staged_publication.rs:896`), preventing publication over this sound object. Deduplicate these marks and add a Complete regression with repeated spill references; the new fixture explicitly requires distinct chunk IDs (`crates/custodian/tests/over_ceiling_flat_retirement.rs:220`). The sizes were checked against the source's JSON representation; this agrees with the duplicate-mutation finding in the frozen T4 review log.
+
+No additional reuse, simplification, or efficiency findings.
+
+<!-- pdca:leaf-complete -->

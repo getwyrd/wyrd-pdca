@@ -1,0 +1,2656 @@
+diff --git a/crates/core/src/metadata.rs b/crates/core/src/metadata.rs
+index 82be5d3..a2948d3 100644
+--- a/crates/core/src/metadata.rs
++++ b/crates/core/src/metadata.rs
+@@ -49,7 +49,7 @@ pub use stored_value::{
+     StoredValue,
+ };
+ 
+-pub(crate) use retirement::prove_retirable;
++pub(crate) use retirement::{owed_generation, prove_retirable, OwedGeneration};
+ pub(crate) use stored_value::refusal_of;
+ 
+ /// An inode identifier.
+@@ -705,6 +705,9 @@ mod overwrite_modified_rule;
+ 
+ /// The write side of the value ceiling (#1282): every commit of a whole inode record refuses one no
+ /// store could read back, as the typed [`InodeOverCeiling`] and with nothing written, and one of
+-/// exactly the ceiling is published, read and deleted.
++/// exactly the ceiling is published, read and deleted. That delete meets no orphan-identity marker,
++/// so it marks inline; under a valid one, where the chunk list is too long for one retirement
++/// obligation, `crates/custodian/tests/over_ceiling_flat_retirement.rs` drives every removal of
++/// such a record to its last fragment (#1180).
+ #[cfg(test)]
+ mod inode_ceiling;
+diff --git a/crates/core/src/metadata/inode.rs b/crates/core/src/metadata/inode.rs
+index 814f5f8..d3ccd5e 100644
+--- a/crates/core/src/metadata/inode.rs
++++ b/crates/core/src/metadata/inode.rs
+@@ -224,6 +224,12 @@ impl InodeRecord {
+     /// `Committed` for an object that no GET, overwrite or DELETE could reach again. Every commit
+     /// that puts a whole inode record encodes it here or weighs it by
+     /// [`flat_value_ceiling_crossed`] itself ([`repoint_chunk`], `crate::staged_publication`).
++    ///
++    /// What this admits a later write can remove, a record of exactly the ceiling included. The
++    /// retirement obligation naming a flat map is held to a lower ceiling
++    /// ([`RETIRE_VALUE_CEILING`](crate::multipart::RETIRE_VALUE_CEILING)), and a chunk list too
++    /// long for it is written out as `seg:` records in the batch that removes the map (the module
++    /// `retirement`), so nothing has to be refused here for its obligation's length.
+     pub fn encoded_for_commit(&self, id: InodeId) -> std::result::Result<Bytes, InodeOverCeiling> {
+         let encoded = encode(self);
+         match flat_value_ceiling_crossed(&encoded) {
+diff --git a/crates/core/src/metadata/ops.rs b/crates/core/src/metadata/ops.rs
+index d0a053c..b6a02ef 100644
+--- a/crates/core/src/metadata/ops.rs
++++ b/crates/core/src/metadata/ops.rs
+@@ -135,8 +135,11 @@ pub struct Unlinked {
+ /// * **One retirement obligation**, past that budget and for every segmented map, while the
+ ///   orphan-identity cleanup's [`Marker`] is valid: `retire:bytes:g:<inode>:<version>` naming
+ ///   the removed map, under `require_absent` and pins on the marker and the restore-fence
+-///   record as read. The custodian's drain orphan-marks its fragments in bounded batches, and
+-///   grace starts at that drain — later than an inline mark, never earlier (`0016:1098-1104`).
++///   record as read. A flat map whose chunk list is too long for one obligation is written out in
++///   the same batch as `seg:` records, which the obligation then names, so no length the store
++///   holds keeps a flat map from being removed (#1180). The custodian's drain orphan-marks its
++///   fragments in bounded batches, and grace starts at that drain — later than an inline mark,
++///   never earlier (`0016:1098-1104`).
+ ///   Before anything is sent the removal proves the obligation names every `seg:` row the
+ ///   root's table expects and only placements the drain accepts, or refuses with
+ ///   [`UnretirableGeneration`] and writes nothing.
+@@ -497,9 +500,10 @@ pub fn ordered_modified(prior: Option<u64>, published: Option<u64>) -> Option<u6
+ /// shapes the prior's evidence takes. The guards count toward the batch budget that chooses
+ /// between them: one `require` per new chunk can tip a prior whose marks alone would fit. They
+ /// count toward the routed batch's budget too: the obligation adds four entries (the marker and
+-/// fence pins, its `require_absent` and its put), and a plan whose guards leave less room than
+-/// that is refused with [`UnretirableGeneration`] ([`Unretirable::OverBudget`]) and nothing is
+-/// written — never sent as a batch past `MAX_BATCH_OPS`.
++/// fence pins, its `require_absent` and its put), and two for each `seg:` record of a prior's
++/// chunk list too long for it. A plan whose guards leave less room than that is refused with
++/// [`UnretirableGeneration`] ([`Unretirable::OverBudget`]) and nothing is written — never sent as
++/// a batch past `MAX_BATCH_OPS`.
+ ///
+ /// **Shape first, lease second.** A segmented `prior` is judged *before* the leases are
+ /// read — refused with [`ChunkMapError::SegmentedMapUnsupported`] when no valid marker is
+diff --git a/crates/core/src/metadata/retirement.rs b/crates/core/src/metadata/retirement.rs
+index 5331cdf..999eae3 100644
+--- a/crates/core/src/metadata/retirement.rs
++++ b/crates/core/src/metadata/retirement.rs
+@@ -1,9 +1,9 @@
+ use super::*;
+ use crate::multipart::{
+-    decode_fence_generation, RecordError, RetireObligation, RetiredMap, MAX_BATCH_BYTES,
+-    MAX_BATCH_OPS, MPUFENCE_KEY, RETIRE_VALUE_CEILING,
++    decode_fence_generation, hex_lower, DigestHasher, RecordError, RetireObligation, RetiredMap,
++    MAX_BATCH_BYTES, MAX_BATCH_OPS, MPUFENCE_KEY, RETIRE_VALUE_CEILING,
+ };
+-use crate::staged_publication::{batch_bytes, batch_ops};
++use crate::staged_publication::{batch_bytes, batch_ops, segment_rows, PublicationError, Row};
+ 
+ // ---------------------------------------------------------------------------
+ // Retiring a removed map: inline marks, or one generation obligation
+@@ -18,6 +18,17 @@ use crate::staged_publication::{batch_bytes, batch_ops};
+ // Grace then starts at the drain, never earlier than an inline mark would have started it
+ // (`0016:1098-1104`).
+ //
++// A generation's obligation is one value, installed within [`RETIRE_VALUE_CEILING`] so the drain
++// can always write its position back into it. A flat generation's repeats the chunk list its root
++// carried, and that root may be as long as [`MAX_VALUE_BYTES`], so the two do not always fit
++// together. Where the list is too long the same batch writes it out as `seg:` records under a
++// group of that object's own ([`retired_group`]), and the obligation names that group
++// ([`owed_generation`]): the state a removed segmented object leaves, which the drain already
++// marks record by record. It costs two operations a record, at most twenty records for any root
++// the store holds whatever its scheme or age, a small part of the batch budget, and no mark rides
++// in the batch. A multipart Complete superseding such a prior installs the same thing
++// (`crate::multipart`, `complete`).
++//
+ // Two rules decide which, and they are the whole of this module:
+ //
+ // * **The gate.** The obligation path is taken only while the orphan-identity cleanup's marker
+@@ -45,10 +56,13 @@ use crate::staged_publication::{batch_bytes, batch_ops};
+ // guards leave no room for the obligation's four entries — is refused ([`Unretirable::OverBudget`])
+ // rather than sent.
+ //
+-// deferred: #660 — seeded Tier-0 DST of the routed removal and its gate pin. #1085's brief keeps
+-// seeded DST out of scope; the race is driven deterministically at the commit boundary in
++// deferred: #660 — seeded Tier-0 DST of the routed removal and its gate pin, the removal that
++// writes a chunk list out as segment records included. #1085's brief keeps seeded DST out of
++// scope; the race is driven deterministically at the commit boundary in
+ // `crates/custodian/tests/retirement_routing.rs` (a restore's fence generation landing between
+-// the gate read and the routed commit).
++// the gate read and the routed commit), and the long lists end to end in
++// `crates/custodian/tests/over_ceiling_flat_retirement.rs`, with a drain of one object's
++// obligation landing late, after its inode id was handed out again and the next object removed.
+ 
+ /// Why a removed map cannot be retired through one `retire:bytes:g:` obligation: the obligation
+ /// would not name everything the map named, or would name something the custodian's drain cannot
+@@ -79,14 +93,11 @@ pub enum Unretirable {
+     /// The obligation itself is no record the drain can read: a chunk scheme the coder does not
+     /// support ([`RetireObligation`]'s own rule).
+     Obligation(RecordError),
+-    /// The obligation's value is past [`RETIRE_VALUE_CEILING`]: the drain could never write its
+-    /// cursor back into it.
+-    ValueOverCeiling {
+-        /// The value's length.
+-        bytes: usize,
+-        /// [`RETIRE_VALUE_CEILING`].
+-        limit: usize,
+-    },
++    /// A flat map's chunk list too long for one obligation, which cannot be written out as
++    /// `seg:` records either ([`owed_generation`]): a run of its chunks holds no byte, or their
++    /// lengths add up past `u64`. No writer makes such a list, and length alone never causes this:
++    /// a list the store holds whose chunks hold bytes is always written out.
++    ChunkList(PublicationError),
+     /// The routed batch — the operation's own entries with the gate's pins and the obligation
+     /// added — is past [`MAX_BATCH_OPS`] operations or [`MAX_BATCH_BYTES`] bytes, so it cannot
+     /// be one commit. The generation itself is sound: the operation's other entries (a leased
+@@ -151,10 +162,10 @@ impl fmt::Display for UnretirableGeneration {
+                 f,
+                 "its retirement obligation is not a record the drain can read: {fault}"
+             )?,
+-            Unretirable::ValueOverCeiling { bytes, limit } => write!(
++            Unretirable::ChunkList(fault) => write!(
+                 f,
+-                "its retirement obligation would be {bytes} bytes, past the {limit}-byte ceiling \
+-                 its drain can write a cursor back within"
++                "its chunk list is too long for one retirement obligation and cannot be written \
++                 out as segment records: {fault}"
+             )?,
+             Unretirable::OverBudget { ops, bytes } => {
+                 return write!(
+@@ -177,9 +188,8 @@ impl std::error::Error for UnretirableGeneration {
+         match &self.reason {
+             Unretirable::Segments(fault) => Some(fault),
+             Unretirable::Obligation(fault) => Some(fault),
+-            Unretirable::Placement { .. }
+-            | Unretirable::ValueOverCeiling { .. }
+-            | Unretirable::OverBudget { .. } => None,
++            Unretirable::ChunkList(fault) => Some(fault),
++            Unretirable::Placement { .. } | Unretirable::OverBudget { .. } => None,
+         }
+     }
+ }
+@@ -246,7 +256,7 @@ pub(super) enum Retirement<'a> {
+     Obligation {
+         gate: RoutingGate,
+         // Boxed: the record and its payload dwarf the other variants.
+-        obligation: Box<RetireObligation>,
++        owed: Box<OwedGeneration>,
+     },
+     /// The root no longer names the generation the caller read: its own CAS on that generation
+     /// would lose, so it answers [`CommitOutcome::Conflict`] without sending it.
+@@ -263,31 +273,25 @@ pub(super) async fn judge<'a>(
+     id: InodeId,
+     prior: &'a InodeRecord,
+ ) -> Result<Retirement<'a>> {
+-    let map = match &prior.chunk_map {
+-        ChunkMap::Flat(chunks) => return Ok(Retirement::Flat(chunks)),
+-        ChunkMap::Segmented(map) => map,
+-    };
++    if let ChunkMap::Flat(chunks) = &prior.chunk_map {
++        return Ok(Retirement::Flat(chunks));
++    }
+     let Some(gate) = RoutingGate::read(store).await? else {
+         return Err(ChunkMapError::SegmentedMapUnsupported { operation }.into());
+     };
+     if !prove_retirable(store, operation, id, prior).await? {
+         return Ok(Retirement::Moved);
+     }
+-    let obligation = generation_obligation(
+-        operation,
+-        id,
+-        prior,
+-        RetiredMap::Segmented(map.group().clone()),
+-    )?;
+     Ok(Retirement::Obligation {
+         gate,
+-        obligation: Box::new(obligation),
++        owed: Box::new(owed_generation(operation, id, prior)?),
+     })
+ }
+ 
+ /// Add `retirement` of `prior` (inode `id`) to `batch`, the operation's own preconditions and
+ /// mutations: inline `orphan:` marks stamped `orphaned_at_millis`, or the gate's pins and the
+-/// generation obligation under `require_absent`. `None` when the root moved off the generation
++/// generation obligation under `require_absent`, with the `seg:` records it names when the chunk
++/// list is too long for it ([`owed_generation`]). `None` when the root moved off the generation
+ /// ([`Retirement::Moved`]).
+ ///
+ /// A flat map stays inline when the whole inline batch fits [`MAX_BATCH_OPS`] and
+@@ -310,15 +314,8 @@ pub(super) async fn retire(
+ ) -> Result<Option<WriteBatch>> {
+     let chunks = match retirement {
+         Retirement::Moved => return Ok(None),
+-        Retirement::Obligation { gate, obligation } => {
+-            return Ok(Some(install(
+-                operation,
+-                id,
+-                prior,
+-                batch,
+-                &gate,
+-                &obligation,
+-            )?))
++        Retirement::Obligation { gate, owed } => {
++            return Ok(Some(install(operation, id, prior, batch, &gate, &owed)?))
+         }
+         Retirement::Flat(chunks) => chunks,
+     };
+@@ -329,16 +326,8 @@ pub(super) async fn retire(
+         return Ok(Some(inline_marks(batch, chunks, orphaned_at_millis)));
+     };
+     proven_placements(operation, id, prior, None, chunks)?;
+-    let obligation =
+-        generation_obligation(operation, id, prior, RetiredMap::Flat(chunks.to_vec()))?;
+-    Ok(Some(install(
+-        operation,
+-        id,
+-        prior,
+-        batch,
+-        &gate,
+-        &obligation,
+-    )?))
++    let owed = owed_generation(operation, id, prior)?;
++    Ok(Some(install(operation, id, prior, batch, &gate, &owed)?))
+ }
+ 
+ /// **The proof** (module comment): that a `{generation}` obligation retiring `prior` (inode `id`)
+@@ -407,25 +396,107 @@ fn proven_placements(
+     Ok(())
+ }
+ 
+-/// The `retire:bytes:g:<id>:<version>` obligation naming `map`, refused when the drain could not
+-/// read it or not write its cursor back into it.
+-fn generation_obligation(
++/// What a removal installs to retire one generation: its `retire:bytes:g:<inode>:<version>`
++/// obligation, and the `seg:` records that obligation names when the generation was a flat map too
++/// long for it. No record for any other.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) struct OwedGeneration {
++    obligation: RetireObligation,
++    rows: Vec<Row>,
++}
++
++impl OwedGeneration {
++    /// `batch` with the obligation and every record it names, each under `require_absent`, so the
++    /// obligation and its records land together or not at all: two operations each.
++    pub(crate) fn installed(&self, batch: WriteBatch) -> WriteBatch {
++        let install = |batch: WriteBatch, key: Vec<u8>, value| {
++            batch.require_absent(key.clone()).put(key, value)
++        };
++        let batch = install(batch, self.obligation.key(), self.obligation.value());
++        self.rows.iter().fold(batch, |batch, row| {
++            install(batch, row.key.clone(), row.value.clone())
++        })
++    }
++}
++
++/// What retiring `prior` (inode `id`) installs, for every operation that removes a generation: the
++/// routed [`unlink`] and superseding commits, and a multipart Complete superseding a prior.
++///
++/// The obligation names the map as the root did: a segmented one by its group, a flat one by its
++/// chunk list. A flat one whose obligation would be past [`RETIRE_VALUE_CEILING`] is still sound:
++/// its root fits the store, and only the room reserved for the drain's position is missing. Its
++/// list is written out as `seg:` records under [`retired_group`] and the obligation names that
++/// group, a few fixed fields however long the list. The drain walks those records as any
++/// segmented generation's: it marks each one's positions, then deletes it, and deletes the
++/// obligation last.
++///
++/// The records hold every chunk as the obligation would have, so a record written before placement
++/// was recorded, which grows by an empty `placement` a chunk when it is encoded again, costs more
++/// records and never a refusal.
++pub(crate) fn owed_generation(
+     operation: &'static str,
+     id: InodeId,
+     prior: &InodeRecord,
+-    map: RetiredMap,
+-) -> std::result::Result<RetireObligation, UnretirableGeneration> {
+-    let obligation = RetireObligation::superseded_generation(id, prior.version, map)
+-        .map_err(|fault| refusal(operation, id, prior, Unretirable::Obligation(fault)))?;
+-    let bytes = obligation.value().len();
+-    if bytes > RETIRE_VALUE_CEILING {
+-        let reason = Unretirable::ValueOverCeiling {
+-            bytes,
+-            limit: RETIRE_VALUE_CEILING,
+-        };
+-        return Err(refusal(operation, id, prior, reason));
++) -> std::result::Result<OwedGeneration, UnretirableGeneration> {
++    let obligation = |map| {
++        RetireObligation::superseded_generation(id, prior.version, map)
++            .map_err(|fault| refusal(operation, id, prior, Unretirable::Obligation(fault)))
++    };
++    let chunks = match &prior.chunk_map {
++        ChunkMap::Flat(chunks) => chunks,
++        ChunkMap::Segmented(map) => {
++            return Ok(OwedGeneration {
++                obligation: obligation(RetiredMap::Segmented(map.group().clone()))?,
++                rows: Vec::new(),
++            })
++        }
++    };
++    // Built first whatever its length: it is what refuses a scheme the coder does not support.
++    let whole = obligation(RetiredMap::Flat(chunks.clone()))?;
++    let value = whole.value();
++    if value.len() <= RETIRE_VALUE_CEILING {
++        return Ok(OwedGeneration {
++            obligation: whole,
++            rows: Vec::new(),
++        });
+     }
+-    Ok(obligation)
++    let group = retired_group(&value);
++    let (_, rows) = segment_rows(&group, chunks)
++        .map_err(|fault| refusal(operation, id, prior, Unretirable::ChunkList(fault)))?;
++    Ok(OwedGeneration {
++        obligation: obligation(RetiredMap::Segmented(group))?,
++        rows,
++    })
++}
++
++/// The segment group a removal writes a flat generation's chunk list under: the first 128 bits of
++/// the SHA-256 of `whole`, the value of the obligation that would have named the list itself (its
++/// inode, its version and every chunk with its placement), at epoch 0.
++///
++/// The name needs no nonce from the caller and no `seggrp:` reservation (`0016:499-527`, whose
++/// reason is a group that outlives the session that minted it):
++///
++/// * **It is one object's, not one inode id's.** An id is handed out again once its object is gone
++///   and no obligation of it is outstanding (`crate::inode_alloc`, *Resets*), so a later object can
++///   be retired under the same inode and version, and so under the same obligation key. A drain
++///   that read the first object's obligation can still be in flight then, and all that stops it
++///   from deleting the second's is that the two values differ
++///   (`wyrd_custodian::retirement`, *One step*). The pair (inode, version) alone would make them
++///   equal. Chunk ids are never minted twice (a random epoch for each minter, ADR-0019, #1245), so
++///   the lists differ, and with the digest the short obligation differs wherever the whole one
++///   would.
++/// * **No two removals share it.** Two of one generation meet on the obligation's own key, and two
++///   of different ones have different names. Every record is installed under `require_absent` too,
++///   so a removal that did meet another's records would lose its commit, never write over them.
++/// * **No upload's segments are under it.** A session opens at epoch 0 and writes segments only
++///   behind a fence, which moves it to epoch 1 or later, so no `seg:<nonce>:0:` range is ever a
++///   session's, whatever its nonce.
++fn retired_group(whole: &[u8]) -> SegmentGroup {
++    let mut hasher = DigestHasher::new();
++    hasher.update(whole);
++    let digest = hasher.finish();
++    let nonce = hex_lower(&digest.as_bytes()[..16]);
++    SegmentGroup::new(nonce, 0).expect("sixteen bytes in lowercase hex are a group nonce")
+ }
+ 
+ fn refusal(
+@@ -505,23 +576,20 @@ fn marks_bytes(chunks: &[ChunkRef], orphaned_at_millis: u64) -> u64 {
+         .sum()
+ }
+ 
+-/// `batch` with the gate's pins, the obligation's `require_absent` and its put — four entries —
+-/// measured whole as the committer measures every batch ([`batch_ops`], [`batch_bytes`]) and
+-/// refused ([`Unretirable::OverBudget`]) past [`MAX_BATCH_OPS`] or [`MAX_BATCH_BYTES`]: the
+-/// operation's own entries (a leased overwrite's lease guards) may leave no room for the four.
++/// `batch` with the gate's pins and what the generation owes ([`OwedGeneration::installed`]) — four
++/// entries, and two more for each `seg:` record of a list too long for its obligation — measured
++/// whole as the committer measures every batch ([`batch_ops`], [`batch_bytes`]) and refused
++/// ([`Unretirable::OverBudget`]) past [`MAX_BATCH_OPS`] or [`MAX_BATCH_BYTES`]: the operation's
++/// own entries (a leased overwrite's lease guards) may leave no room for them.
+ fn install(
+     operation: &'static str,
+     id: InodeId,
+     prior: &InodeRecord,
+     batch: WriteBatch,
+     gate: &RoutingGate,
+-    obligation: &RetireObligation,
++    owed: &OwedGeneration,
+ ) -> std::result::Result<WriteBatch, UnretirableGeneration> {
+-    let key = obligation.key();
+-    let batch = gate
+-        .pin(batch)
+-        .require_absent(key.clone())
+-        .put(key, obligation.value());
++    let batch = owed.installed(gate.pin(batch));
+     let (ops, bytes) = (batch_ops(&batch), batch_bytes(&batch));
+     if ops > u64::from(MAX_BATCH_OPS) || bytes > MAX_BATCH_BYTES {
+         return Err(refusal(
+@@ -534,7 +602,8 @@ fn install(
+     Ok(batch)
+ }
+ 
+-/// The budget counts and edges, the ceiling, and the refusals' fields, on this module's own
+-/// helpers; then the routing through [`unlink`] and both superseding commits over a real store.
++/// The budget counts and edges, the ceiling and what a longer list becomes, and the refusals'
++/// fields, on this module's own helpers; then the routing through [`unlink`] and both superseding
++/// commits over a real store.
+ #[cfg(test)]
+ mod tests;
+diff --git a/crates/core/src/metadata/retirement/tests.rs b/crates/core/src/metadata/retirement/tests.rs
+index 37bb3ce..db53f9f 100644
+--- a/crates/core/src/metadata/retirement/tests.rs
++++ b/crates/core/src/metadata/retirement/tests.rs
+@@ -2,7 +2,8 @@
+ //!
+ //! First this module's own helpers: the budget is counted as the batch is built, at its exact
+ //! edges, for the inline batch and the routed one; the obligation's value ceiling at its exact
+-//! edge; and each refusal's fields, text and source.
++//! edge, and the segment records a longer chunk list becomes, for the longest roots the store
++//! holds; and each refusal's fields, text and source.
+ //!
+ //! Then the routing through the public operations — [`unlink`] and both superseding commits —
+ //! over a real (in-memory redb) store that records every batch sent: which states of the
+@@ -44,40 +45,60 @@ fn flat(count: u64) -> InodeRecord {
+     }
+ }
+ 
+-/// An obligation whose value would leave no room under the value ceiling for the drain's
+-/// cursor is refused, never installed: the drain could not write its progress back into it.
+-#[test]
+-fn an_obligation_past_the_cursor_ceiling_is_refused() {
+-    let prior = flat(2_000);
+-    let ChunkMap::Flat(chunks) = &prior.chunk_map else {
+-        unreachable!("a flat map");
++/// `count` references to chunk 1, one byte each: the shortest reference there is, and as a record
++/// written before placement was recorded spells it, the one that grows most when encoded again.
++fn shortest(count: usize) -> Vec<ChunkRef> {
++    let chunk = ChunkRef {
++        id: 1,
++        scheme: EcScheme::None,
++        len: 1,
++        placement: Vec::new(),
+     };
+-    let refused = generation_obligation("unlink", 3, &prior, RetiredMap::Flat(chunks.clone()))
+-        .expect_err("past the ceiling");
+-    match refused.reason {
+-        Unretirable::ValueOverCeiling { bytes, limit } => {
+-            assert_eq!(limit, RETIRE_VALUE_CEILING);
+-            assert!(bytes > limit, "{bytes}");
+-        }
+-        other => panic!("expected ValueOverCeiling, got {other:?}"),
++    vec![chunk; count]
++}
++
++/// `chunks` as the committed root of version `version`, `modified` set as every writer sets it.
++fn root_of(chunks: Vec<ChunkRef>, version: u64) -> InodeRecord {
++    InodeRecord {
++        size: checked_chunk_bytes(&chunks).unwrap(),
++        version,
++        ..committed(ChunkMap::Flat(chunks), 0)
+     }
+-    assert_eq!((refused.inode, refused.version), (3, 7));
+-    assert!(refused.to_string().contains("ceiling"), "{refused}");
++}
+ 
+-    let fits = flat(2);
+-    let ChunkMap::Flat(chunks) = &fits.chunk_map else {
+-        unreachable!("a flat map");
++/// The segment group the obligation of `owed` names.
++fn group_of(owed: &OwedGeneration) -> SegmentGroup {
++    match named(owed) {
++        RetiredMap::Segmented(group) => group,
++        RetiredMap::Flat(chunks) => panic!("a list of {} chunks, not a group", chunks.len()),
++    }
++}
++
++/// The chunks the records of `owed` name, in order, each record checked on the way: its key is the
++/// next of the group its obligation names, and its value decodes, and is one the drain can read.
++fn spilled(owed: &OwedGeneration) -> Vec<ChunkRef> {
++    let group = group_of(owed);
++    let whole = |(index, row): (usize, &Row)| {
++        assert_eq!(row.key, seg_key(&group, index as u32).unwrap());
++        assert!(row.value.len() <= MAX_VALUE_BYTES);
++        decode::<SegmentRecord>(&row.value).unwrap().into_chunks()
+     };
+-    let obligation =
+-        generation_obligation("unlink", 3, &fits, RetiredMap::Flat(chunks.clone())).unwrap();
+-    assert!(obligation.value().len() <= RETIRE_VALUE_CEILING);
++    owed.rows.iter().enumerate().flat_map(whole).collect()
+ }
+ 
+-/// The ceiling is exact: an obligation whose value is [`RETIRE_VALUE_CEILING`] bytes is
+-/// built, and one byte more is refused, naming both sizes.
++/// The map the obligation of `owed` names, read back through the decoder the drain uses.
++fn named(owed: &OwedGeneration) -> RetiredMap {
++    let value = owed.obligation.value();
++    assert!(value.len() <= RETIRE_VALUE_CEILING, "{} bytes", value.len());
++    let (_, _, payload) = decode_retire_obligation(&owed.obligation.key(), &value).unwrap();
++    payload.generation().expect("a generation").map().clone()
++}
++
++/// The ceiling is exact: a chunk list whose obligation is [`RETIRE_VALUE_CEILING`] bytes is named by
++/// the obligation itself, and one byte longer it is written out as `seg:` records, every chunk once
++/// and in order, under a group of its own, which the obligation names instead.
+ #[test]
+ fn the_cursor_ceiling_edge_is_exact() {
+-    let prior = flat(1);
+     let chunk = |id: ChunkId| ChunkRef {
+         id,
+         scheme: EcScheme::ReedSolomon { k: 6, m: 3 },
+@@ -104,32 +125,152 @@ fn the_cursor_ceiling_edge_is_exact() {
+     }
+     assert_eq!(bytes(&chunks), RETIRE_VALUE_CEILING);
+ 
+-    let at = generation_obligation("unlink", 3, &prior, RetiredMap::Flat(chunks.clone()))
+-        .expect("exactly at the ceiling");
+-    assert_eq!(at.value().len(), RETIRE_VALUE_CEILING);
++    let at = owed_generation("unlink", 3, &root_of(chunks.clone(), 7)).unwrap();
++    assert_eq!(at.obligation.value().len(), RETIRE_VALUE_CEILING);
++    assert_eq!(named(&at), RetiredMap::Flat(chunks.clone()));
++    assert!(at.rows.is_empty(), "named by the obligation alone");
+ 
+     let last = chunks.last_mut().unwrap();
+     assert_eq!(last.id, 1, "an id with a digit to spare");
+     last.id = 10;
+-    let refused = generation_obligation("unlink", 3, &prior, RetiredMap::Flat(chunks))
+-        .expect_err("one byte past the ceiling");
+-    assert_eq!(
+-        refused.reason,
+-        Unretirable::ValueOverCeiling {
+-            bytes: RETIRE_VALUE_CEILING + 1,
+-            limit: RETIRE_VALUE_CEILING,
++    let past = owed_generation("unlink", 3, &root_of(chunks.clone(), 7)).unwrap();
++    assert!(!past.rows.is_empty());
++    assert_eq!(spilled(&past), chunks, "every chunk, in order");
++}
++
++/// The group a removal writes a chunk list under is one object's alone. Two objects retired under
++/// one inode and version, as an inode id handed out again allows, have the same obligation key, so
++/// it is the obligation's value that must tell them apart: a drain still in flight for the first
++/// deletes the obligation only if the value is the one it read. One chunk id, or one placement, is
++/// enough to tell. The same removal tried again names the same group, and no upload's segments
++/// carry its epoch.
++#[test]
++fn a_retired_groups_name_is_one_objects_alone() {
++    let owed = |inode, version, chunks: &[ChunkRef]| {
++        owed_generation("unlink", inode, &root_of(chunks.to_vec(), version)).unwrap()
++    };
++    let list = flat(1_100).chunk_map.as_flat().unwrap().to_vec();
++    let first = owed(3, 7, &list);
++    assert_eq!(group_of(&first).epoch(), 0);
++    assert_eq!(owed(3, 7, &list), first, "the same removal again");
++
++    let (mut other, mut moved) = (list.clone(), list.clone());
++    other[1_099].id = 2_000;
++    moved[1_099].placement.swap(0, 1);
++    for (case, chunks) in [("another chunk", other), ("another placement", moved)] {
++        let next = owed(3, 7, &chunks);
++        assert_eq!(next.obligation.key(), first.obligation.key(), "{case}");
++        assert_ne!(next.obligation.value(), first.obligation.value(), "{case}");
++        assert_ne!(group_of(&next), group_of(&first), "{case}");
++    }
++    // One list retired under other generations: no record of the one is a record of the other.
++    for (inode, version) in [(3, 8), (4, 7), (37, 7)] {
++        let next = group_of(&owed(inode, version, &list));
++        assert_ne!(next, group_of(&first), "inode {inode} version {version}");
++    }
++}
++
++/// The cost of the longest chunk lists the store can hold stays a small part of the batch budget,
++/// whatever their scheme and age: at most twenty records, two operations each. The most records
++/// come of the most references, which is the shortest one stored as a record written before
++/// placement was recorded spells it; encoded again, that list alone is half as long again as the
++/// store's ceiling. Measured as stored, not as encoded again.
++#[test]
++fn the_longest_storable_roots_cost_at_most_twenty_records() {
++    // Stored without the field, as `#[serde(default)]` reads it.
++    let legacy = |chunks: Vec<ChunkRef>| {
++        let text = String::from_utf8(encode(&root_of(chunks, 1)).to_vec()).unwrap();
++        text.replace(",\"placement\":[]", "")
++    };
++    let as_stored = |chunks: Vec<ChunkRef>| {
++        let encoded = encode(&root_of(chunks, 1)).to_vec();
++        String::from_utf8(encoded).unwrap()
++    };
++    let of = |scheme: EcScheme, placed: bool, count: usize| -> Vec<ChunkRef> {
++        let mut chunk = shortest(1).remove(0);
++        chunk.scheme = scheme;
++        if placed {
++            chunk.placement = (0..u64::from(chunk.fragment_count())).collect();
++        }
++        vec![chunk; count]
++    };
++    let wide = EcScheme::ReedSolomon { k: 255, m: 255 };
++    type Spelling<'a> = &'a dyn Fn(Vec<ChunkRef>) -> String;
++    let cases: [(&str, EcScheme, bool, Spelling<'_>, usize); 4] = [
++        ("legacy, one fragment", EcScheme::None, false, &legacy, 20),
++        ("legacy, RS(6,3)", RS63, false, &legacy, 12),
++        ("placed, RS(6,3)", RS63, true, &as_stored, 8),
++        ("placed, RS(255,255)", wide, true, &as_stored, 3),
++    ];
++    for (case, scheme, placed, spell, records) in cases {
++        let (one, two) = (
++            spell(of(scheme, placed, 1)).len(),
++            spell(of(scheme, placed, 2)).len(),
++        );
++        let count = 1 + (MAX_VALUE_BYTES - one) / (two - one);
++        // No reference more fits; the bytes left over are spent on longer ids, a digit each.
++        let mut chunks = of(scheme, placed, count);
++        let mut spare = MAX_VALUE_BYTES - spell(chunks.clone()).len();
++        for chunk in &mut chunks {
++            let digits = spare.min(38);
++            chunk.id = 10_u128.pow(digits as u32);
++            spare -= digits;
+         }
++        let stored = spell(chunks);
++        assert_eq!(stored.len(), MAX_VALUE_BYTES, "{case}: as long as can be");
++
++        // The longest names of a generation, so its obligation is at its longest too.
++        let mut prior: InodeRecord = decode(stored.as_bytes()).unwrap();
++        prior.version = u64::MAX;
++        let owed = owed_generation("unlink", u64::MAX, &prior).unwrap();
++        let chunks = prior.chunk_map.as_flat().unwrap();
++        assert_eq!(spilled(&owed), chunks, "{case}");
++        assert_eq!(owed.rows.len(), records, "{case}: {count} chunks");
++
++        let batch = owed.installed(WriteBatch::new());
++        assert_eq!(batch_ops(&batch), 2 + 2 * records as u64, "{case}");
++        assert!(batch_bytes(&batch) < 200_000, "{case}");
++        let mutated: BTreeSet<_> = batch.puts.iter().map(|(key, _)| key.clone()).collect();
++        let pinned: BTreeSet<_> = batch.preconditions.iter().map(|p| p.key.clone()).collect();
++        assert_eq!(mutated.len(), batch.puts.len(), "{case}: no key put twice");
++        assert_eq!(mutated, pinned, "{case}");
++        assert!(batch.preconditions.iter().all(|p| p.expected.is_none()));
++    }
++}
++
++/// A list too long for its obligation that no segment record can hold — a run of chunks of no
++/// bytes, which no writer makes — is refused as damage, the fault kept as the refusal's source.
++#[test]
++fn a_long_list_of_chunks_of_no_bytes_is_refused_as_damage() {
++    let mut chunks = shortest(3_000);
++    for chunk in &mut chunks {
++        chunk.len = 0;
++    }
++    let refused = owed_generation("unlink", 3, &root_of(chunks.clone(), 7))
++        .expect_err("a record that would hold no byte");
++    let Unretirable::ChunkList(fault) = &refused.reason else {
++        panic!("expected ChunkList, got {:?}", refused.reason);
++    };
++    assert_eq!(
++        std::error::Error::source(&refused).and_then(|s| s.downcast_ref::<PublicationError>()),
++        Some(fault)
++    );
++    let text = refused.to_string();
++    assert!(
++        text.contains("too long for one retirement obligation"),
++        "{text}"
+     );
+-    assert!(std::error::Error::source(&refused).is_none());
++    // A short list of them needs no record, and is retired as it always was.
++    chunks.truncate(100);
++    assert!(owed_generation("unlink", 3, &root_of(chunks, 7)).is_ok());
+ }
+ 
+ /// An obligation its own codec refuses to build is refused as [`Unretirable::Obligation`],
+ /// the codec's fault kept as the refusal's source.
+ #[test]
+ fn an_obligation_its_codec_refuses_keeps_the_fault_as_its_source() {
+-    let prior = flat(1);
+-    let refused = generation_obligation("unlink", 3, &prior, RetiredMap::Flat(Vec::new()))
+-        .expect_err("an obligation that owes nothing");
++    let refused =
++        owed_generation("unlink", 3, &flat(0)).expect_err("an obligation that owes nothing");
+     let fault = RecordError::RetireObligationOwesNothing {
+         component: "generation.chunks",
+     };
+@@ -218,11 +359,7 @@ fn the_inline_budget_edge_is_exact() {
+ #[test]
+ fn a_routed_batch_is_refused_past_either_budget() {
+     let prior = flat(1);
+-    let ChunkMap::Flat(chunks) = &prior.chunk_map else {
+-        unreachable!("a flat map");
+-    };
+-    let obligation =
+-        generation_obligation("unlink", 3, &prior, RetiredMap::Flat(chunks.clone())).unwrap();
++    let owed = owed_generation("unlink", 3, &prior).unwrap();
+     let gate = RoutingGate {
+         marker: Bytes::from_static(b"marker"),
+         fence: None,
+@@ -235,7 +372,7 @@ fn a_routed_batch_is_refused_past_either_budget() {
+             )
+         })
+     };
+-    let routed = |batch| install("op", 3, &prior, batch, &gate, &obligation);
++    let routed = |batch| install("op", 3, &prior, batch, &gate, &owed);
+ 
+     let room = u64::from(MAX_BATCH_OPS) - 4;
+     let sent = routed(guards(room)).expect("exactly at the operation budget");
+diff --git a/crates/core/src/metadata/segmented.rs b/crates/core/src/metadata/segmented.rs
+index da3bb67..83546db 100644
+--- a/crates/core/src/metadata/segmented.rs
++++ b/crates/core/src/metadata/segmented.rs
+@@ -114,6 +114,11 @@ impl fmt::Display for SegmentNonce {
+ /// The identity of one **segment group**: an independent 128-bit nonce minted with the
+ /// publishing session, paired with the `Completing` fence **epoch** of the attempt that
+ /// wrote the segments (`0016:2352-2380`).
++///
++/// One group is no session's and is never published: the one a removal writes a flat generation's
++/// chunk list under when the list is too long for its retirement obligation. Its nonce is a digest
++/// of that generation and its chunk list, at epoch 0, which no session's segments carry (the module
++/// `retirement`, `retired_group`).
+ #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+ pub struct SegmentGroup {
+     nonce: SegmentNonce,
+diff --git a/crates/core/src/multipart/complete.rs b/crates/core/src/multipart/complete.rs
+index ed9685c..13a5646 100644
+--- a/crates/core/src/multipart/complete.rs
++++ b/crates/core/src/multipart/complete.rs
+@@ -162,6 +162,7 @@
+ //! | `require_absent(retire:records:s:<id>:<E+1>)` | `{parts}` naming the **published** parts only (`0016:910-925`) |
+ //! | `require_absent(retire:bytes:s:<id>:<E+1>)`, when a frozen part is unnamed | `{parts}` naming the unnamed parts: their bytes, then their records |
+ //! | `require_absent(retire:bytes:g:<inode>:<version>)`, when the flip supersedes a prior that names a chunk | `{generation}` naming that prior by its chunk list, or by its segment group |
++//! | `require_absent(seg:<group>:0:<index>)` for each, when that prior is a flat one whose chunk list is too long for the obligation | the list as `seg:` records, under a group of that generation's own, which the obligation then names (`metadata::owed_generation`) |
+ //!
+ //! A zero-byte prior names no chunk, so superseding it installs no obligation: one naming an
+ //! empty list would not decode. The root's `etag` is the multipart ETag, its content type the
+@@ -324,8 +325,8 @@ use super::{
+     complete_answer, complete_fingerprint, decode_part_record, decode_part_summary,
+     decode_session_record, mpu_key, multipart_etag, parse_psum_key, part_key, psum_range,
+     CompleteAnswer, CompleteOutcome, Completion, Digest, InvalidPart, MultipartEtag, PartNumber,
+-    PartNumberSet, PartSummary, Publication, RecordError, Refusal, RetireObligation, RetiredMap,
+-    SessionRecord, SessionState, UploadId, MAX_COMPLETE_ATTEMPTS, RETIRE_VALUE_CEILING, R_PUBLISH,
++    PartNumberSet, PartSummary, Publication, RecordError, Refusal, RetireObligation, SessionRecord,
++    SessionState, UploadId, MAX_COMPLETE_ATTEMPTS, RETIRE_VALUE_CEILING, R_PUBLISH,
+ };
+ use crate::metadata::{
+     self, ChunkMap, ChunkRef, DirentRecord, InodeId, InodeRecord, ObjectMeta, SegmentGroup,
+@@ -715,9 +716,10 @@ pub enum Stop {
+     /// is not a record that decodes.
+     Target(BoxError),
+     /// The publish target's prior cannot be retired: a `seg:` record its table names is missing
+-    /// or damaged, or a chunk's placement is one the retirement drain cannot mark from, so the
+-    /// `{generation}` obligation the flip would install would not name everything the prior
+-    /// named. A damaged record, never a request to answer.
++    /// or damaged, a chunk's placement is one the retirement drain cannot mark from, or a chunk
++    /// list too long for one obligation holds a run of chunks of no bytes, so the `{generation}`
++    /// obligation the flip would install would not name everything the prior named. A damaged
++    /// record, never a request to answer.
+     Unretirable(metadata::UnretirableGeneration),
+     /// The staged-publication committer refused the publication (a value over the ceiling, a
+     /// batch over its envelope, a version with no successor, more segments than one root may
+@@ -858,9 +860,11 @@ impl std::error::Error for CompleteError {
+ // at the fence's and the release's commit points, an overwrite, a bucket delete, a refused flip
+ // and applied, held and unread unknown flip outcomes at the flip's, lost flips, a bucket delete,
+ // a refused flip and an unknown segment-batch outcome behind landed segment batches, and two
+-// Completes racing byte-identical fences, through a store wrapper; and
++// Completes racing byte-identical fences, through a store wrapper;
+ // `crates/core/tests/multipart_complete_value_ceiling.rs` lands a part between the check before
+-// the fence and the fence, over a store that refuses a value past the ceiling.
++// the fence and the fence, over a store that refuses a value past the ceiling; and
++// `crates/custodian/tests/over_ceiling_flat_retirement.rs` drives a flip that writes a long prior's
++// chunk list out as segment records through the drain and GC.
+ 
+ /// **`CompleteMultipartUpload`'s fence phase**: fence the session `upload_id` names
+ /// (`0016:661`), validate `request` against the part set the fence froze, and either hand the
+@@ -1906,7 +1910,7 @@ impl FlipPlan {
+                 let version = prior.version.checked_add(1).ok_or(Stop::Publication(
+                     PublicationError::VersionOverflow { inode: *id },
+                 ))?;
+-                let superseded = superseded(*id, prior).map_err(Stop::Record)?;
++                let superseded = superseded(*id, prior)?;
+                 (
+                     RootTarget::Supersede { id: *id, prior },
+                     *id,
+@@ -1929,8 +1933,7 @@ impl FlipPlan {
+             .completed(completion)
+             .ok_or(Stop::EpochExhausted)?;
+         let session_key = mpu_key(&fence.upload_id);
+-        let obligations: Vec<&RetireObligation> =
+-            fence.retired.obligations().chain(&superseded).collect();
++        let obligations: Vec<&RetireObligation> = fence.retired.obligations().collect();
+         let mut contribution = WriteBatch::new().require(session_key.clone(), self.ready.clone());
+         // ADR-0046 §4 and §5: the bucket is the one validated behind the fence, byte for byte and
+         // creation for creation, with no delete holding it, pinned through the one bucket
+@@ -1944,6 +1947,9 @@ impl FlipPlan {
+         for obligation in &obligations {
+             contribution = contribution.put(obligation.key(), obligation.value());
+         }
++        if let Some(owed) = &superseded {
++            contribution = owed.installed(contribution);
++        }
+         Ok(Flip {
+             root,
+             contribution,
+@@ -1999,15 +2005,21 @@ async fn read_target(
+     Ok(Target::Bound { id, prior })
+ }
+ 
+-/// The `{generation}` obligation superseding `prior` (inode `id`) owes: none for a prior that names
+-/// no chunk, since an obligation naming an empty list would not decode (`0016:663`, `:910-925`).
+-fn superseded(id: InodeId, prior: &InodeRecord) -> Result<Option<RetireObligation>, RecordError> {
+-    let map = match &prior.chunk_map {
+-        ChunkMap::Flat(chunks) if chunks.is_empty() => return Ok(None),
+-        ChunkMap::Flat(chunks) => RetiredMap::Flat(chunks.clone()),
+-        ChunkMap::Segmented(map) => RetiredMap::Segmented(map.group().clone()),
+-    };
+-    RetireObligation::superseded_generation(id, prior.version, map).map(Some)
++/// What superseding `prior` (inode `id`) owes: its `{generation}` obligation, with the `seg:`
++/// records that obligation names when `prior` is a flat map too long for it, as a delete or an
++/// overwrite installs them ([`metadata::owed_generation`]). None for a prior that names no chunk,
++/// since an obligation naming an empty list would not decode (`0016:663`, `:910-925`).
++fn superseded(id: InodeId, prior: &InodeRecord) -> Result<Option<metadata::OwedGeneration>, Stop> {
++    if matches!(&prior.chunk_map, ChunkMap::Flat(chunks) if chunks.is_empty()) {
++        return Ok(None);
++    }
++    match metadata::owed_generation("complete", id, prior) {
++        Ok(owed) => Ok(Some(owed)),
++        Err(refused) => Err(match refused.reason {
++            metadata::Unretirable::Obligation(fault) => Stop::Record(fault),
++            _ => Stop::Unretirable(refused),
++        }),
++    }
+ }
+ 
+ /// One commit of this Complete whose outcome the store could not report.
+diff --git a/crates/core/src/multipart/retire.rs b/crates/core/src/multipart/retire.rs
+index b84e479..090b558 100644
+--- a/crates/core/src/multipart/retire.rs
++++ b/crates/core/src/multipart/retire.rs
+@@ -274,12 +274,13 @@ struct RetireGenerationWire {
+     segments: Option<SegmentGroup>,
+ }
+ 
+-/// Which of the two reclamation sources a retired generation's bytes are named by — the
+-/// **committed map this obligation mirrors**, and therefore a two-arm choice rather than a pair:
+-/// [`crate::metadata::ChunkMap`] is `Flat(Vec<ChunkRef>) | Segmented(SegmentedMap)`
+-/// (`metadata.rs:1002-1021`), and a [`crate::metadata::SegmentedMap`] carries **no** inline
+-/// chunks — its chunks live in the `seg:` records its group names. A generation was published
+-/// under one of those two shapes, so exactly one of them names its bytes.
++/// Which of the two reclamation sources a retired generation's bytes are named by: its chunks,
++/// here in the obligation, or a segment group whose `seg:` records hold them. The arms are those of
++/// the committed map ([`crate::metadata::ChunkMap`] is `Flat(Vec<ChunkRef>)` or
++/// `Segmented(SegmentedMap)`), and a generation is normally owed by the arm it was published
++/// under. The one exception is a flat generation whose chunk list is too long for one obligation:
++/// it is owed by a segment group its root never named (#1180). Whichever arm it is, that one names
++/// every chunk of the generation, so there is never a second.
+ ///
+ /// Making that a type rather than a rule over two optional fields is ADR-0045's
+ /// parse-don't-validate over this child's category: a generation owing both, or neither, is
+@@ -302,6 +303,10 @@ pub enum RetiredMap {
+     /// bounded range and orphan-marks each record's *current* `ChunkRef.placement`, so a fragment
+     /// a reconstruction or rebalance repoint moved before the supersede won its inode CAS is
+     /// marked at the position it actually occupies (`0016:2417-2425`).
++    ///
++    /// Also a **flat** generation whose chunk list is too long for the arm above: the batch that
++    /// removes its root writes the list out as `seg:` records under a group of the generation's
++    /// own, which this names (`crate::metadata`'s `owed_generation`, #1180).
+     Segmented(SegmentGroup),
+ }
+ 
+@@ -591,10 +596,11 @@ impl RetireComponent {
+ /// # Its room is reserved
+ ///
+ /// The widest cursor decode accepts encodes to [`RETIRE_CURSOR_MAX_BYTES`], and every obligation
+-/// is installed within [`RETIRE_VALUE_CEILING`], [`MAX_VALUE_BYTES`] less that room, so the drain
+-/// can always write the cursor back without crossing the store's value ceiling. An obligation
+-/// installed without the reservation (by a build before #1061, or planted) is held by the drain
+-/// rather than sent to a store that would refuse it for good.
++/// is installed within [`RETIRE_VALUE_CEILING`], [`MAX_VALUE_BYTES`] less that room, but for the
++/// one that constant's doc excepts, so the drain can write the cursor back without crossing the
++/// store's value ceiling. An obligation installed without the reservation (that one, one of an
++/// earlier build, or one planted) is held by the drain when its cursor does not fit, rather than
++/// sent to a store that would refuse it for good.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+ pub struct RetireCursor {
+     component: RetireComponent,
+@@ -670,12 +676,25 @@ const _: () = assert!(MAX_PART_NUMBER <= 999_999);
+ const _: () = assert!(metadata::MAX_SEGMENT_INDEX <= 999_999);
+ const _: () = assert!(MAX_VALUE_BYTES <= 999_999);
+ 
+-/// The value ceiling every retirement obligation is **installed** within: [`MAX_VALUE_BYTES`]
++/// The value ceiling a retirement obligation is **installed** within: [`MAX_VALUE_BYTES`]
+ /// less [`RETIRE_CURSOR_MAX_BYTES`], 99,931 bytes. An obligation installed within it can carry
+ /// any cursor decode accepts and still fit the store's ceiling, so its drain can always write
+-/// its progress back. A Complete measures the part sets its flip installs against this
+-/// ([`complete`], #1011, #1061); the other installers' values are a chunk list one value already
+-/// carried, at most half of [`MAX_VALUE_BYTES`] (`metadata.rs:329-352`), or a few fixed fields.
++/// its progress back. Three installers' values can be long. The first two are held to it, the
++/// third is not:
++///
++/// * a Complete measures the part sets its flip installs against this ([`complete`], #1011,
++///   #1061);
++/// * a flat `{generation}` repeats the chunk list of a root that may be [`MAX_VALUE_BYTES`] long
++///   itself, so it can be past this. The operation that removes the root then writes the list out
++///   as `seg:` records and installs an obligation naming their group instead (`crate::metadata`'s
++///   `owed_generation`, #1180);
++/// * a `{chunks}` list names one part's chunks, at most [`MAX_PART_CHUNKS`], and is **not
++///   measured**. It is about half of [`MAX_VALUE_BYTES`] at most for references within
++///   [`MAX_CHUNKREF_BYTES`], the RS(6,3) width that cap is derived from. Under a scheme with many
++///   more fragments a chunk it can be past this, and the drain then holds it if its cursor does
++///   not fit.
++///
++/// The others are a few fixed fields.
+ pub const RETIRE_VALUE_CEILING: usize = MAX_VALUE_BYTES - RETIRE_CURSOR_MAX_BYTES;
+ 
+ /// The wire shape of [`RetirePayload`] — **closed** (`deny_unknown_fields`) and reading every
+@@ -723,7 +742,7 @@ struct RetirePayloadWire {
+ /// | `retire:bytes:s:<id>:<E>` | `{parts: <set>}` | the root flip's **unnamed** staged parts (`0016:662`, `:919-921`) |
+ /// | `retire:bytes:s:<id>:<E>:<n>:<a>` | `{chunks: […]}` | a losing writer / re-upload compensation (`0016:659`, `:672`, `:1620`) |
+ /// | `retire:bytes:g:<inode>:<version>` | `{generation: {…, chunks}}` | supersede or unlink of a **flat** generation, by the chunk list its root carried (`0016:355`, `:668`) |
+-/// | `retire:bytes:g:<inode>:<version>` | `{generation: {…, segments}}` | supersede or unlink of a **segmented** one, by the `seg:` range its group names (`0016:2417`) — **exactly one of the two**, never both ([`RetiredMap`]) |
++/// | `retire:bytes:g:<inode>:<version>` | `{generation: {…, segments}}` | supersede or unlink of a **segmented** one, by the `seg:` range its group names (`0016:2417`), or of a flat one whose chunk list is too long for the row above, by the `seg:` records the same batch writes it out to (#1180) — **exactly one of the two**, never both ([`RetiredMap`]) |
+ /// | `retire:records:s:<id>:<E>` | `{parts: <set>}` | the root flip's **published** parts (`0016:662`, `:919-921`) |
+ /// | `retire:records:s:<id>:<E>` | `{seg: {…}}` | a `Completing` rollback's dangling segments (`0016:663`, `:665`): Complete's own release once a segment landed, the reaper's `W_completing` rollback ([`SessionRecord::completing_rollback`], #1098), and every `Completing`→`Aborting` fence ([`SessionRecord::completing_teardown`]) |
+ /// | `retire:records:s:<id>:<E>` | `{parts: <set>, seg: {…}}` | both, in one payload (`0016:356`, "and/or") |
+diff --git a/crates/core/src/staged_publication.rs b/crates/core/src/staged_publication.rs
+index 99def0c..b4e67ee 100644
+--- a/crates/core/src/staged_publication.rs
++++ b/crates/core/src/staged_publication.rs
+@@ -568,9 +568,10 @@ async fn segment_phase(
+ }
+ 
+ /// One planned segment record.
+-struct Row {
+-    key: Vec<u8>,
+-    value: Bytes,
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) struct Row {
++    pub(crate) key: Vec<u8>,
++    pub(crate) value: Bytes,
+ }
+ 
+ /// One planned segment-write batch: rows `start..end` plus the caller's contribution.
+@@ -681,6 +682,25 @@ fn plan(
+             ))?;
+         return Ok((ChunkMap::Flat(chunks.to_vec()), size, Vec::new()));
+     }
++    let (refs, rows) = segment_rows(group, chunks)?;
++    let map = SegmentedMap::new(group.clone(), refs).map_err(PublicationError::Shape)?;
++    // The size is the table's own span, so the root meets its decode invariant by
++    // construction.
++    let size = map.span();
++    Ok((ChunkMap::Segmented(map), size, rows))
++}
++
++/// `chunks`, in order, as the `seg:` records of `group`, each with the entry a root's segment
++/// table has for it.
++///
++/// The one place a chunk list becomes segment records: a publication's plan ([`plan`]), and the
++/// rows a removal writes for a flat generation whose own obligation would be too long
++/// (`crate::metadata`'s `retirement`), so the retirement drain meets one shape of record whichever
++/// wrote it.
++pub(crate) fn segment_rows(
++    group: &SegmentGroup,
++    chunks: &[ChunkRef],
++) -> std::result::Result<(Vec<SegmentRef>, Vec<Row>), PublicationError> {
+     let spans = split_segments(chunks)?;
+     let mut refs = Vec::with_capacity(spans.len());
+     let mut rows = Vec::with_capacity(spans.len());
+@@ -704,11 +724,7 @@ fn plan(
+                 ChunkMapError::SegmentSpanOverflow { index },
+             ))?;
+     }
+-    let map = SegmentedMap::new(group.clone(), refs).map_err(PublicationError::Shape)?;
+-    // The size is the table's own span, so the root meets its decode invariant by
+-    // construction.
+-    let size = map.span();
+-    Ok((ChunkMap::Segmented(map), size, rows))
++    Ok((refs, rows))
+ }
+ 
+ /// Split the chunk list into segments by **encoded bytes** against [`SEGMENT_VALUE_BUDGET`]
+diff --git a/crates/custodian/src/retirement.rs b/crates/custodian/src/retirement.rs
+index ea5e8a3..3f036a8 100644
+--- a/crates/custodian/src/retirement.rs
++++ b/crates/custodian/src/retirement.rs
+@@ -148,9 +148,16 @@
+ //! under the group's range that is not one of its segments; and a step whose commit failed. A
+ //! store fault reading the ledger, or a segment page, still fails the pass, as in every leg.
+ //!
+-//! An obligation installed by this build fits: every installer is held to
++//! An obligation installed by this build is within
+ //! [`wyrd_core::multipart::RETIRE_VALUE_CEILING`], which leaves the cursor's room under
+-//! [`MAX_VALUE_BYTES`]. The ceiling hold is the backstop for one installed without that room.
++//! [`MAX_VALUE_BYTES`], with one exception below. A removed flat generation whose chunk list is too
++//! long for that is owed by a segment group instead, its list written out as the group's `seg:`
++//! records in the batch that removed it (#1180), and drained as any segmented generation is.
++//!
++//! The exception is a multipart part's `{chunks}` list, whose length its installer does not
++//! measure. The cap on a part's chunks is sized for RS(6,3), so the list fits under that scheme and
++//! can be too long under one with many more fragments a chunk. The ceiling hold is the backstop for
++//! such a list, and for an obligation an earlier build installed without the room.
+ //!
+ //! A marking step adds its own holds ([`marks`]): a session whose owned `sidx:` range is not empty
+ //! and that the owned walk does not drain ([`Hold::OwnedResidue`]), a record whose placement it
+diff --git a/crates/custodian/src/retirement/marks.rs b/crates/custodian/src/retirement/marks.rs
+index 8ce1e67..3da9448 100644
+--- a/crates/custodian/src/retirement/marks.rs
++++ b/crates/custodian/src/retirement/marks.rs
+@@ -16,6 +16,10 @@
+ //! | flat `{generation}` | a chunk of the list | its fragments | — |
+ //! | segmented `{generation}` | a segment index | its `seg:` record's chunks, at the placement read **now** (`0016:2432-2440`) | the `seg:` record |
+ //!
++//! A segmented `{generation}` also stands for a **flat** one whose chunk list was too long for one
++//! obligation: the batch that removed it wrote the list out as the `seg:` records of a group of its
++//! own (#1180). The walk is the same: nothing but the obligation names those records either.
++//!
+ //! A `session` component (`{session}`, `{session, all}`, `{session, parts}`) owes the session's
+ //! owned `sidx:` residue. Walking that range is the session leg's ([`super::sessions`]); this mode
+ //! reads one row of it, and while the range is not empty the obligation never goes. For a session
+@@ -1102,10 +1106,10 @@ async fn segments(
+     }
+     Ok(match (next, last) {
+         (None, _) => Tail::Ended,
+-        // Unreachable from a segment Complete writes: a step reads at most `MARKS_PER_STEP` marks,
+-        // and a page of sixteen such segments names thousands of positions, so a step ends inside
+-        // the page, its cursor on the first segment it did not finish. Reached only by a group of
+-        // segments small enough to finish sixteen in one step.
++        // Unreachable from the segments a Complete, or a removal of a long flat map, writes: a step
++        // reads at most `MARKS_PER_STEP` marks, and a page of sixteen such segments names thousands
++        // of positions, so a step ends inside the page, its cursor on the first segment it did not
++        // finish. Reached only by a group of segments small enough to finish sixteen in one step.
+         (Some(_), Some(index)) if index < MAX_SEGMENT_INDEX => Tail::At(index + 1),
+         (Some(_), Some(_)) => Tail::Ended,
+         (Some(_), None) => Tail::At(start),
+diff --git a/crates/custodian/tests/over_ceiling_flat_retirement.rs b/crates/custodian/tests/over_ceiling_flat_retirement.rs
+new file mode 100644
+index 0000000..3e64c52
+--- /dev/null
++++ b/crates/custodian/tests/over_ceiling_flat_retirement.rs
+@@ -0,0 +1,1573 @@
++//! Issue #1180 — a sound flat object is always removable: one whose `retire:bytes:g:` obligation
++//! would be past the 99,931 bytes an obligation is installed within, while its own record is one
++//! the store holds (at most 100,000 bytes), can be deleted, overwritten and replaced by a multipart
++//! Complete, and its fragments are then reclaimed.
++//!
++//! Driven through the production writers (`write::write_new_object`, `metadata::unlink`,
++//! `metadata::commit_chunk_map_superseding`, `write::commit_overwrite`, multipart Complete) and
++//! only through `reconcile_step` with the contexts the deployed loop passes, over the in-memory
++//! redb store behind a wrapper that records every batch sent. The orphan-identity marker is made
++//! valid by running the production cleanup, never planted.
++//!
++//! * **(a)** A flat RS(6,3) object whose record fits 100,000 bytes and whose obligation would be
++//!   99,967: the unlink, the unleased and the leased overwrite each commit, in one batch within 500
++//!   operations and 5,000,000 bytes. One millisecond before the grace ends every old fragment is
++//!   still there; past it every one is gone and no `retire:`, `orphan:` or `seg:` record is left.
++//! * **(b)** A Complete over such an object publishes and the old fragments go the same way. No
++//!   pass ever holds an obligation: at 99,967 bytes the drain's first position alone takes the
++//!   whole obligation past 100,000, so one installed that long is held for good.
++//! * **(c)** A record of exactly 100,000 bytes behaves as in (a) and (b). One whose obligation is
++//!   exactly 99,931 bytes is retired by that obligation alone, which names its chunks itself.
++//! * **(d)** Damaged objects are refused still: a wrong-length placement or a scheme the coder does
++//!   not support in an object of that size, and a segmented object missing a segment. The unlink and
++//!   the overwrites write nothing; a Complete publishes nothing, adds no obligation, and releases its
++//!   fence (epoch plus two).
++//! * **(e)** Every other publication past the operation budget is refused `BatchOverOps`, and every
++//!   one past the byte budget `BatchOverBytes`, over a prior of that size too.
++//! * **(f)** The same holds, within the same budgets, for the objects that would cost the most to
++//!   retire any other way: chunks of 500 fragments, each as many marks as a batch has operations; a
++//!   chunk the map names twice; and, for the unlink alone, a record written before placement was
++//!   recorded, whose chunk list is a quarter longer encoded again than stored. The one long list
++//!   that is refused is damage: a run of chunks of no bytes, which no writer makes.
++//! * **(g)** An inode id handed out again gives two such objects one obligation key. A drain of the
++//!   first still in flight when the second is deleted never takes the second's obligation for its
++//!   own, and both objects' fragments are reclaimed.
++//!
++//! Every bound is a literal here, and nothing names a symbol the change adds.
++
++#![forbid(unsafe_code)]
++
++use std::collections::{BTreeMap, BTreeSet, HashMap};
++use std::fmt::Debug;
++use std::future::Future;
++use std::sync::{Arc, Mutex};
++
++use async_trait::async_trait;
++use bytes::Bytes;
++use tokio::sync::oneshot;
++use tracing::field::{Field, Visit};
++use tracing::instrument::WithSubscriber;
++use tracing::Dispatch;
++use tracing_subscriber::layer::Context;
++use tracing_subscriber::prelude::*;
++use wyrd_coordination_mem::MemCoordination;
++use wyrd_core::inode_alloc::{allocate, AllocRuntime, NEXT_INODE_KEY};
++use wyrd_core::metadata::{
++    self as md, orphan_key, ChunkMap, ChunkRef, DirentRecord, EcScheme, InodeId, InodeRecord,
++    ObjectMeta, SegmentGroup, SegmentNonce, SegmentRecord,
++};
++use wyrd_core::multipart::complete::{
++    complete_upload, CompleteError, CompleteRequest, FenceState, NamedParts, PublishRequest, Stop,
++};
++use wyrd_core::multipart::create::{create_session, CreateRequest, CreateRuntime};
++use wyrd_core::multipart::{
++    self as mp, decode_retire_obligation, mpu_key, part_key, psum_key, retire_key, Budget,
++    CompleteOutcome, CreateOutcome, Digest, PartNumber, PartSummary, RecordError, RetireMode,
++    RetireToken, RetiredMap, SessionState, UploadId, WALL_CLOCK_SOURCE,
++};
++use wyrd_core::placement::Topology;
++use wyrd_core::staged_publication::{publish, Phase, Publication, PublicationError, RootTarget};
++use wyrd_core::write::{
++    commit_overwrite, intent, plan_write, release, write_new_object, WritePlan,
++};
++use wyrd_custodian::gc::W_WRITE_MILLIS;
++use wyrd_custodian::orphan_identity::MARKER_KEY;
++use wyrd_custodian::{
++    reconcile_step, Custodian, ExpiredPendingPolicy, FencedZone, GcContext, ReaperContext,
++    ReaperPolicy, Reconciled, ReconstructionContext,
++};
++use wyrd_metadata_redb::RedbMetadataStore;
++use wyrd_testkit::{Clock, ManualClock};
++use wyrd_traits::{
++    BoxError, ChunkId, ChunkStore, CommitOutcome, DServerId, FragmentId, Health, MetadataStore,
++    PlacementChunkStore, Result as StoreResult, WriteBatch,
++};
++
++// ─────────────────────────────── the bounds, as literals ───────────────────────────────
++
++/// The longest value the store holds.
++const VALUE_CEILING: usize = 100_000;
++/// The longest value an obligation is installed at: the ceiling less the drain's widest position.
++const OBLIGATION_CEILING: usize = 99_931;
++/// The shortest position the drain can write into a `{generation}` obligation.
++const SHORTEST_POSITION: usize = 46;
++/// The obligation of the issue's reproduction: past the ceiling, and past it by enough that the
++/// drain's first step cannot write its position back.
++const STUCK_OBLIGATION: usize = 99_967;
++const MAX_OPS: usize = 500;
++const MAX_BYTES: usize = 5_000_000;
++
++const T0: u64 = 10_000_000;
++const GRACE: u64 = 60_000;
++const LEASE: u64 = 30_000;
++const BUCKET: &str = "photos";
++const ROOT: InodeId = 0;
++const BUCKET_MARKER: &[u8] = br#"{"name":"photos","created_at_millis":1}"#;
++const RS21: EcScheme = EcScheme::ReedSolomon { k: 2, m: 1 };
++const RS63: EcScheme = EcScheme::ReedSolomon { k: 6, m: 3 };
++/// Five hundred fragments a chunk: one chunk's marks are as many as one batch has operations.
++const WIDE: EcScheme = EcScheme::ReedSolomon { k: 250, m: 250 };
++/// The inode every object under test has, and the chunk ids the test writes over it.
++const INODE: InodeId = 7;
++const NEXT: ChunkId = 1;
++
++type Position = (DServerId, FragmentId);
++type Rows = BTreeMap<Vec<u8>, Bytes>;
++
++fn object(name: &str) -> String {
++    format!("{BUCKET}/{name}")
++}
++
++fn name(key: &[u8]) -> String {
++    String::from_utf8_lossy(key).into_owned()
++}
++
++fn fragments_of(scheme: EcScheme) -> u64 {
++    match scheme {
++        EcScheme::None => 1,
++        EcScheme::ReedSolomon { k, m } => u64::from(k) + u64::from(m),
++    }
++}
++
++/// Bytes per chunk the write path cuts an object of `scheme` into: one a data fragment.
++fn chunk_bytes(scheme: EcScheme) -> usize {
++    match scheme {
++        EcScheme::None => 1,
++        EcScheme::ReedSolomon { k, .. } => usize::from(k),
++    }
++}
++
++/// Every fragment position `chunks` names.
++fn positions(chunks: &[ChunkRef]) -> Vec<Position> {
++    let of = |c: &ChunkRef| {
++        c.fragments()
++            .map(|(index, dserver)| (dserver, FragmentId { chunk: c.id, index }))
++            .collect::<Vec<_>>()
++    };
++    chunks.iter().flat_map(of).collect()
++}
++
++fn generation_key(inode: InodeId, version: u64) -> Vec<u8> {
++    retire_key(
++        RetireMode::Bytes,
++        &RetireToken::Generation { inode, version },
++    )
++}
++
++/// The length of the obligation that names all of `chunks` for [`INODE`] at version 1, spelled out
++/// and read back through the record's own decoder.
++fn obligation_len(chunks: &[ChunkRef]) -> usize {
++    let list = String::from_utf8(md::encode(&chunks).to_vec()).unwrap();
++    let value = format!("{{\"generation\":{{\"inode\":{INODE},\"version\":1,\"chunks\":{list}}}}}");
++    decode_retire_obligation(&generation_key(INODE, 1), value.as_bytes())
++        .expect("the spelling the decoder accepts");
++    value.len()
++}
++
++/// The length of the record the production writer commits for `chunks` as a new object.
++fn record_len(chunks: &[ChunkRef]) -> usize {
++    let record = InodeRecord {
++        size: chunks.iter().map(|c| c.len).sum(),
++        chunk_map: chunks.to_vec().into(),
++        state: md::InodeState::Committed,
++        version: 1,
++        ..InodeRecord::default()
++    };
++    md::encode(&record).len()
++}
++
++/// How long the object under test is: which of its two records has which length.
++#[derive(Clone, Copy, Debug)]
++enum Sized {
++    Record(usize),
++    Obligation(usize),
++}
++
++impl Sized {
++    fn of(self, chunks: &[ChunkRef]) -> usize {
++        match self {
++            Self::Record(_) => record_len(chunks),
++            Self::Obligation(_) => obligation_len(chunks),
++        }
++    }
++
++    /// Distinct chunk ids for an object of `scheme` that has exactly this length: as few chunks as
++    /// reach it, their ids widened a digit at a time.
++    fn ids(self, scheme: EcScheme) -> Vec<ChunkId> {
++        let (Self::Record(want) | Self::Obligation(want)) = self;
++        // `count` ids sharing `digits` digits, the wider ones first; equal widths differ by index.
++        let ids = |count: usize, digits: usize| -> Vec<ChunkId> {
++            (0..count)
++                .map(|i| {
++                    let width = digits / count + usize::from(i < digits % count);
++                    10_u128.pow(width as u32 - 1) + i as u128
++                })
++                .collect()
++        };
++        let len = |ids: &[ChunkId]| {
++            let placement: Vec<DServerId> = (0..fragments_of(scheme)).collect();
++            let chunks: Vec<ChunkRef> = ids
++                .iter()
++                .map(|&id| ChunkRef {
++                    id,
++                    scheme,
++                    len: chunk_bytes(scheme) as u64,
++                    placement: placement.clone(),
++                })
++                .collect();
++            self.of(&chunks)
++        };
++        // Every chunk after the first adds the same length at one id width: 38 digits here, so the
++        // fewest chunks that reach it.
++        let (one, two) = (len(&ids(1, 38)), len(&ids(2, 2 * 38)));
++        let count = 1 + (want - one).div_ceil(two - one);
++        let narrow = len(&ids(count, 4 * count));
++        let ids = ids(count, 4 * count + want - narrow);
++        assert_eq!(len(&ids), want);
++        assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), count);
++        ids
++    }
++}
++
++// ─────────────────────────── batches, as the budget counts them ───────────────────────────
++
++fn ops(batch: &WriteBatch) -> usize {
++    batch.preconditions.len() + batch.puts.len() + batch.deletes.len()
++}
++
++fn bytes(batch: &WriteBatch) -> usize {
++    let preconditions = batch
++        .preconditions
++        .iter()
++        .map(|p| p.key.len() + p.expected.as_ref().map_or(0, Bytes::len));
++    let puts = batch.puts.iter().map(|(k, v)| k.len() + v.len());
++    let deletes = batch.deletes.iter().map(Vec::len);
++    preconditions.chain(puts).chain(deletes).sum()
++}
++
++/// The keys under `prefix` that `batch` puts.
++fn put_under(batch: &WriteBatch, prefix: &[u8]) -> BTreeSet<Vec<u8>> {
++    let keys = batch.puts.iter().map(|(key, _)| key);
++    keys.filter(|key| key.starts_with(prefix))
++        .cloned()
++        .collect()
++}
++
++fn mark_keys(positions: &[Position]) -> BTreeSet<Vec<u8>> {
++    let keys = positions.iter().map(|&(d, frag)| orphan_key(d, frag));
++    keys.collect()
++}
++
++// ─────────────────────────────── the recording store ───────────────────────────────
++
++/// `RedbMetadataStore` behind a wrapper that records every batch sent, in order, and can hold one
++/// call up ([`Store::hold_up`]).
++struct Store {
++    inner: RedbMetadataStore,
++    sent: Mutex<Vec<WriteBatch>>,
++    held_up: Mutex<Option<HeldUp>>,
++}
++
++/// A call the store can hold up on its way to the backend.
++#[derive(PartialEq, Eq)]
++enum Call {
++    /// The read of a page under this prefix.
++    Scan(Vec<u8>),
++    /// The commit of a batch that deletes this key.
++    Delete(Vec<u8>),
++}
++
++/// The next `call` made waits for `go`, having said it was `reached`.
++struct HeldUp {
++    call: Call,
++    reached: oneshot::Sender<()>,
++    go: oneshot::Receiver<()>,
++}
++
++impl Store {
++    /// Hold up the next `call`: answers what says it was reached, and what lets it go on. The
++    /// first fails if [`Store::held_up`] is cleared before the call was made.
++    fn hold_up(&self, call: Call) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
++        let ((reached, is_reached), (lets_go, go)) = (oneshot::channel(), oneshot::channel());
++        *self.held_up.lock().unwrap() = Some(HeldUp { call, reached, go });
++        (is_reached, lets_go)
++    }
++
++    async fn pass(&self, is: impl Fn(&Call) -> bool) {
++        let held = {
++            let mut held = self.held_up.lock().unwrap();
++            held.take_if(|held| is(&held.call))
++        };
++        if let Some(held) = held {
++            held.reached.send(()).unwrap();
++            held.go.await.unwrap();
++        }
++    }
++
++    fn take_sent(&self) -> Vec<WriteBatch> {
++        std::mem::take(&mut *self.sent.lock().unwrap())
++    }
++
++    /// A fixture write or delete, straight to the inner store.
++    async fn plant(&self, batch: WriteBatch) {
++        let landed = self.inner.commit(batch).await.unwrap();
++        assert_eq!(landed, CommitOutcome::Committed);
++    }
++
++    async fn value(&self, key: &[u8]) -> Option<Bytes> {
++        self.inner.get(key).await.unwrap()
++    }
++
++    async fn under(&self, prefix: &[u8]) -> Rows {
++        let mut rows = Rows::new();
++        let mut after: Option<Vec<u8>> = None;
++        loop {
++            let page = self.inner.scan_page(prefix, after.as_deref(), 10_000);
++            let (page, next) = page.await.unwrap();
++            rows.extend(page);
++            match next {
++                None => return rows,
++                Some(next) => after = Some(next),
++            }
++        }
++    }
++}
++
++#[async_trait]
++impl MetadataStore for Store {
++    async fn get(&self, key: &[u8]) -> StoreResult<Option<Bytes>> {
++        self.inner.get(key).await
++    }
++
++    async fn get_many(&self, keys: &[&[u8]]) -> StoreResult<Vec<Option<Bytes>>> {
++        wyrd_testkit::test_double_get_many(self, keys).await
++    }
++
++    async fn scan(&self, prefix: &[u8]) -> StoreResult<Vec<(Vec<u8>, Bytes)>> {
++        self.inner.scan(prefix).await
++    }
++
++    async fn scan_page(
++        &self,
++        prefix: &[u8],
++        after: Option<&[u8]>,
++        limit: usize,
++    ) -> StoreResult<wyrd_traits::ScanPage> {
++        self.pass(|call| matches!(call, Call::Scan(of) if of == prefix))
++            .await;
++        self.inner.scan_page(prefix, after, limit).await
++    }
++
++    async fn commit(&self, batch: WriteBatch) -> StoreResult<CommitOutcome> {
++        self.pass(|call| matches!(call, Call::Delete(key) if batch.deletes.contains(key)))
++            .await;
++        self.sent.lock().unwrap().push(batch.clone());
++        self.inner.commit(batch).await
++    }
++}
++
++// ─────────────────────────────── the D servers ───────────────────────────────
++
++/// In-process D servers addressed by id: the write path puts each fragment at the server its
++/// placement names, and a pass lists and deletes through each server's own view ([`Server`]).
++#[derive(Clone)]
++struct Fleet(Arc<Mutex<BTreeMap<DServerId, HashMap<FragmentId, Bytes>>>>);
++
++impl Fleet {
++    fn put(&self, dserver: DServerId, frag: FragmentId, bytes: Bytes) {
++        let mut servers = self.0.lock().unwrap();
++        let held = servers.get_mut(&dserver).expect("a server");
++        held.insert(frag, bytes);
++    }
++
++    /// How many of `positions` still hold their fragment.
++    fn held(&self, positions: &[Position]) -> usize {
++        let servers = self.0.lock().unwrap();
++        let holds = |&&(d, frag): &&Position| servers[&d].contains_key(&frag);
++        positions.iter().filter(holds).count()
++    }
++}
++
++#[async_trait]
++impl ChunkStore for Fleet {
++    async fn put_fragment(&self, _: FragmentId, _: Bytes, _: Option<u64>) -> StoreResult<()> {
++        Err("Fleet: a write must address a D server".into())
++    }
++
++    async fn get_fragment(&self, id: FragmentId) -> StoreResult<Option<Bytes>> {
++        let servers = self.0.lock().unwrap();
++        Ok(servers.values().find_map(|held| held.get(&id).cloned()))
++    }
++
++    async fn list_fragments(&self) -> StoreResult<Vec<FragmentId>> {
++        Err("Fleet: a pass lists one D server".into())
++    }
++
++    async fn delete_fragment(&self, _: FragmentId) -> StoreResult<()> {
++        Err("Fleet: a pass deletes from one D server".into())
++    }
++
++    async fn health(&self) -> StoreResult<Health> {
++        Ok(Health::Healthy)
++    }
++}
++
++#[async_trait]
++impl PlacementChunkStore for Fleet {
++    async fn get_fragment_at(
++        &self,
++        dserver: DServerId,
++        id: FragmentId,
++    ) -> StoreResult<Option<Bytes>> {
++        let servers = self.0.lock().unwrap();
++        Ok(servers
++            .get(&dserver)
++            .and_then(|held| held.get(&id).cloned()))
++    }
++
++    async fn put_fragment_at(
++        &self,
++        dserver: DServerId,
++        id: FragmentId,
++        fragment: Bytes,
++        _deadline_millis: Option<u64>,
++    ) -> StoreResult<()> {
++        self.put(dserver, id, fragment);
++        Ok(())
++    }
++}
++
++/// One D server of a [`Fleet`], as a pass's fleet lists it.
++struct Server {
++    id: DServerId,
++    fleet: Fleet,
++}
++
++#[async_trait]
++impl ChunkStore for Server {
++    async fn put_fragment(&self, id: FragmentId, bytes: Bytes, _: Option<u64>) -> StoreResult<()> {
++        self.fleet.put(self.id, id, bytes);
++        Ok(())
++    }
++
++    async fn get_fragment(&self, id: FragmentId) -> StoreResult<Option<Bytes>> {
++        self.fleet.get_fragment_at(self.id, id).await
++    }
++
++    async fn list_fragments(&self) -> StoreResult<Vec<FragmentId>> {
++        let servers = self.fleet.0.lock().unwrap();
++        Ok(servers[&self.id].keys().copied().collect())
++    }
++
++    async fn delete_fragment(&self, id: FragmentId) -> StoreResult<()> {
++        let mut servers = self.fleet.0.lock().unwrap();
++        servers.get_mut(&self.id).expect("a server").remove(&id);
++        Ok(())
++    }
++
++    async fn health(&self) -> StoreResult<Health> {
++        Ok(Health::Healthy)
++    }
++}
++
++// ─────────────────────────────── the audit seam ───────────────────────────────
++
++/// Every obligation the retirement leg held, as its audit event names it: the reason and detail.
++#[derive(Clone, Default)]
++struct Holds(Arc<Mutex<Vec<String>>>);
++
++#[derive(Default)]
++struct Fields(HashMap<&'static str, String>);
++
++impl Visit for Fields {
++    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
++        self.0.insert(field.name(), format!("{value:?}"));
++    }
++
++    fn record_str(&mut self, field: &Field, value: &str) {
++        self.0.insert(field.name(), value.to_owned());
++    }
++}
++
++impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Holds {
++    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
++        if event.metadata().target() != "wyrd.custodian.retirement.audit" {
++            return;
++        }
++        let mut fields = Fields::default();
++        event.record(&mut fields);
++        if let (Some(hold), Some(detail)) = (fields.0.get("hold"), fields.0.get("detail")) {
++            self.0.lock().unwrap().push(format!("{hold}: {detail}"));
++        }
++    }
++}
++
++// ─────────────────────────────── the rig ───────────────────────────────
++
++/// Create's runtime: one fixed identity, no jitter, no wait.
++struct Fixed(Option<(UploadId, SegmentNonce)>);
++
++impl CreateRuntime for Fixed {
++    fn mint(&mut self) -> (UploadId, SegmentNonce) {
++        self.0.take().expect("one identity per create")
++    }
++
++    fn jitter(&mut self) -> u64 {
++        0
++    }
++
++    fn wait(&mut self, _millis: u64) -> impl Future<Output = ()> + Send {
++        std::future::ready(())
++    }
++}
++
++impl AllocRuntime for Fixed {
++    fn now_millis(&mut self) -> u64 {
++        0
++    }
++
++    async fn wait(&mut self, _millis: u64) {}
++}
++
++/// The budget profile every Create installs and the reaper is sized for.
++fn profile() -> Budget {
++    let json = "{\"w_ref\":16,\"max_part_chunks\":1,\"max_parts_per_session\":1,\
++                \"max_inflight_parts\":1,\"max_staged_chunks\":1}";
++    md::decode(json.as_bytes()).expect("a legal profile")
++}
++
++/// Which removal a leg runs.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Removal {
++    Unlink,
++    Unleased,
++    Leased,
++    Complete,
++}
++
++const REMOVALS: [Removal; 4] = [
++    Removal::Unlink,
++    Removal::Unleased,
++    Removal::Leased,
++    Removal::Complete,
++];
++
++/// What a removal publishes in the old object's place, prepared before the marker is certified.
++struct Next {
++    /// The upload whose one part a Complete publishes.
++    upload: UploadId,
++    /// The plan an overwrite publishes, its leases live from when it was made.
++    plan: WritePlan,
++}
++
++/// One store, one fleet, one clock: the deployed loop's one time source.
++struct Rig {
++    store: Store,
++    fleet: Fleet,
++    clock: ManualClock,
++    holds: Holds,
++}
++
++impl Rig {
++    async fn new(servers: u64) -> Self {
++        let servers = (0..servers).map(|id| (id, HashMap::new())).collect();
++        let rig = Self {
++            store: Store {
++                inner: RedbMetadataStore::in_memory().unwrap(),
++                sent: Mutex::default(),
++                held_up: Mutex::default(),
++            },
++            fleet: Fleet(Arc::new(Mutex::new(servers))),
++            clock: ManualClock::new(T0),
++            holds: Holds::default(),
++        };
++        let bucket = Bytes::from_static(BUCKET_MARKER);
++        rig.store
++            .plant(WriteBatch::new().put(md::bucket_key(BUCKET), bucket))
++            .await;
++        rig
++    }
++
++    fn now(&self) -> u64 {
++        self.clock.now_millis()
++    }
++
++    /// One fenced pass as the deployed loop runs it, every clock the one clock: GC over the whole
++    /// fleet when `gc`, else reconstruction with the reaper, which carries the retirement drain.
++    async fn step(&self, gc: bool) -> Reconciled {
++        let coord = MemCoordination::new();
++        let custodian = Custodian::elect(&coord, "zone-over-ceiling").await.unwrap();
++        let mut zone = FencedZone::new();
++        zone.install(custodian.leadership());
++        let ids: Vec<DServerId> = self.fleet.0.lock().unwrap().keys().copied().collect();
++        let servers: Vec<Server> = ids
++            .into_iter()
++            .map(|id| Server {
++                id,
++                fleet: self.fleet.clone(),
++            })
++            .collect();
++        let fleet: Vec<(DServerId, &dyn ChunkStore)> = servers
++            .iter()
++            .map(|s| (s.id, s as &dyn ChunkStore))
++            .collect();
++        let topology = Topology::default();
++        let mut policy = ReaperPolicy::default();
++        policy.profile = profile();
++        let collect = GcContext {
++            meta: &self.store,
++            fleet: &fleet,
++            grace_window_millis: GRACE,
++            expired_pending: ExpiredPendingPolicy::Defer,
++        };
++        let drain = ReconstructionContext {
++            meta: &self.store,
++            fleet: &fleet,
++            topology: &topology,
++            unreachable: &[],
++            clock: &self.clock,
++            staged_write_window_millis: W_WRITE_MILLIS,
++            operator_fleet_size: fleet.len(),
++            tombstone: policy.tombstone(),
++        };
++        let reaper = ReaperContext {
++            meta: &self.store,
++            clock: &self.clock,
++            clock_source: WALL_CLOCK_SOURCE,
++            policy: &policy,
++        };
++        reconcile_step(
++            &zone,
++            &custodian,
++            gc.then_some(&collect),
++            None,
++            (!gc).then_some(&drain),
++            None,
++            (!gc).then_some(&reaper),
++            self.now(),
++        )
++        .with_subscriber(Dispatch::new(
++            tracing_subscriber::registry().with(self.holds.clone()),
++        ))
++        .await
++        .expect("the pass never fails")
++    }
++
++    /// Passes until the production orphan-identity cleanup has written its marker, and then past
++    /// the one grace window GC waits after that before it judges a mark by its event.
++    async fn certify(&self) {
++        for _ in 0..4 {
++            self.step(false).await;
++            if self.store.value(MARKER_KEY).await.is_some() {
++                self.clock.advance(GRACE + 1);
++                return;
++            }
++        }
++        panic!("the cleanup certifies within four passes");
++    }
++
++    /// A plan of `chunks` RS(2,1) chunks from id `first`, a live lease on each and its fragments
++    /// stored, as the write path's intent and data phases leave them.
++    async fn plan(&self, first: ChunkId, chunks: usize) -> WritePlan {
++        let mut next = first..;
++        let data = vec![0x17; 2 * chunks];
++        let mut plan = plan_write(&data, 2, RS21, || next.next().unwrap()).unwrap();
++        plan.object_meta.modified = Some(self.now());
++        intent(&self.store.inner, &plan, self.now() + LEASE)
++            .await
++            .unwrap();
++        wyrd_core::write::write_fragments(&self.fleet, &plan)
++            .await
++            .unwrap();
++        plan
++    }
++
++    /// The object under test, written by the production writer under [`INODE`]: a flat map of
++    /// `scheme` chunks, exactly as long as `sized` says.
++    async fn write(&self, name: &str, sized: Sized, scheme: EcScheme) -> Vec<ChunkRef> {
++        self.write_ids(name, sized, scheme, sized.ids(scheme)).await
++    }
++
++    /// [`Self::write`] of chunks `ids`, which are as long.
++    async fn write_ids(
++        &self,
++        name: &str,
++        sized: Sized,
++        scheme: EcScheme,
++        ids: Vec<ChunkId>,
++    ) -> Vec<ChunkRef> {
++        let size = chunk_bytes(scheme);
++        let data = vec![0x5a; ids.len() * size];
++        let mut next = ids.into_iter();
++        let landed = write_new_object(
++            &self.store.inner,
++            &self.fleet,
++            ROOT,
++            name,
++            INODE,
++            &data,
++            size,
++            scheme,
++            || self.now(),
++            LEASE,
++            || next.next().unwrap(),
++        )
++        .await
++        .unwrap();
++        assert_eq!(landed, CommitOutcome::Committed, "the store takes it");
++        let stored = self.store.value(&md::inode_key(INODE)).await.unwrap();
++        assert!(stored.len() <= VALUE_CEILING, "{} bytes", stored.len());
++        let chunks = flat(&self.inode(INODE).await);
++        assert_eq!(stored.len(), record_len(&chunks));
++        let (Sized::Record(want) | Sized::Obligation(want)) = sized;
++        assert_eq!(sized.of(&chunks), want);
++        assert_eq!(
++            self.fleet.held(&positions(&chunks)),
++            positions(&chunks).len()
++        );
++        chunks
++    }
++
++    /// The object under test as no writer here makes it: `record` planted as its stored bytes under
++    /// [`INODE`], bound to `name`, and every fragment its chunks place. Answers those chunks.
++    async fn plant_object(&self, name: &str, record: Bytes) -> Vec<ChunkRef> {
++        assert!(record.len() <= VALUE_CEILING, "{} bytes", record.len());
++        let chunks = flat(&md::decode(&record).expect("a record every reader takes"));
++        let dirent = md::encode(&DirentRecord { inode: INODE });
++        let batch = WriteBatch::new()
++            .put(md::dirent_key(ROOT, name), dirent)
++            .put(md::inode_key(INODE), record);
++        self.store.plant(batch).await;
++        for (dserver, frag) in positions(&chunks) {
++            self.fleet
++                .put(dserver, frag, Bytes::from_static(b"planted"));
++        }
++        chunks
++    }
++
++    async fn inode(&self, id: InodeId) -> InodeRecord {
++        let stored = self
++            .store
++            .value(&md::inode_key(id))
++            .await
++            .expect("an inode");
++        md::decode(&stored).unwrap()
++    }
++
++    /// A session made by Create, numbered `n`, targeting `name`, with `parts` planted: their
++    /// `part:` records and `psum:` summaries, and every fragment.
++    async fn session(&self, n: u128, name: &str, parts: &[Vec<ChunkRef>]) -> UploadId {
++        let id = UploadId::new(format!("{n:032x}")).unwrap();
++        let request = CreateRequest {
++            bucket: BUCKET,
++            parent: ROOT,
++            object: name,
++            content_type: None,
++            created_at_millis: self.now(),
++            clock_source: WALL_CLOCK_SOURCE,
++        };
++        let nonce = SegmentNonce::new(format!("{:032x}", 0x5e60_0000 + n)).unwrap();
++        let mut runtime = Fixed(Some((id.clone(), nonce)));
++        let created = create_session(&self.store.inner, &profile(), &request, &mut runtime).await;
++        assert!(matches!(created, Ok(CreateOutcome::Created { .. })));
++        for (i, chunks) in parts.iter().enumerate() {
++            let (n, digest) = (part(i), digest(i));
++            let len: u64 = chunks.iter().map(|c| c.len).sum();
++            let list = String::from_utf8(md::encode(chunks).to_vec()).unwrap();
++            let record = format!(
++                "{{\"chunks\":{list},\"len\":{len},\"digest\":\"{digest}\",\
++                 \"committed_at_millis\":{T0},\"session_epoch\":0}}"
++            );
++            let summary = PartSummary {
++                chunks: chunks.len() as u32,
++                len,
++                digest,
++                committed_at_millis: T0,
++            };
++            let batch = WriteBatch::new()
++                .put(part_key(&id, n), Bytes::from(record))
++                .put(psum_key(&id, n), md::encode(&summary));
++            self.store.plant(batch).await;
++            for (dserver, frag) in positions(chunks) {
++                self.fleet.put(dserver, frag, Bytes::from_static(b"part"));
++            }
++        }
++        id
++    }
++
++    /// A production Complete of `id` onto `name` naming its first `parts` parts, every stamp the
++    /// rig's clock.
++    async fn complete(
++        &self,
++        id: &UploadId,
++        name: &str,
++        parts: usize,
++    ) -> Result<CompleteOutcome, CompleteError> {
++        let named = NamedParts::new((0..parts).map(|i| (part(i), digest(i))).collect());
++        let request = CompleteRequest {
++            bucket: BUCKET,
++            parent: ROOT,
++            object: name,
++            parts: &named.unwrap(),
++            fenced_at_millis: self.now(),
++            clock_source: WALL_CLOCK_SOURCE,
++        };
++        let publish = PublishRequest { fresh_inode: 900 };
++        complete_upload(&self.store, id, &request, &publish, || self.now()).await
++    }
++
++    /// Everything a removal of `name` may publish, made before the marker is certified.
++    async fn next(&self, name: &str) -> Next {
++        Next {
++            upload: self.session(1, name, &[rs21(NEXT + 100, 1)]).await,
++            plan: self.plan(NEXT, 1).await,
++        }
++    }
++
++    /// Run `removal` of `name` ([`INODE`] at version 1). `Err` is its refusal.
++    async fn remove(&self, removal: Removal, name: &str, next: &Next) -> Result<(), BoxError> {
++        let prior = self.inode(INODE).await;
++        let now = self.now();
++        let refs = next.plan.chunk_refs();
++        let outcome = match removal {
++            Removal::Unlink => {
++                let unlinked = md::unlink(&self.store, None, ROOT, name, now).await?;
++                unlinked.expect("bound").outcome
++            }
++            Removal::Unleased => {
++                let meta = ObjectMeta {
++                    modified: Some(now),
++                    ..ObjectMeta::default()
++                };
++                let size = refs.iter().map(|c| c.len).sum();
++                md::commit_chunk_map_superseding(&self.store, INODE, &prior, refs, size, now, &meta)
++                    .await?
++            }
++            Removal::Leased => {
++                // The certified marker's wait outran the plan's leases: renewed, as a write does.
++                intent(&self.store.inner, &next.plan, now + LEASE).await?;
++                commit_overwrite(&self.store, None, INODE, &prior, &next.plan, now).await?
++            }
++            Removal::Complete => {
++                let outcome = self.complete(&next.upload, name, 1).await?;
++                assert!(matches!(outcome, CompleteOutcome::Published(_)));
++                CommitOutcome::Committed
++            }
++        };
++        assert_eq!(outcome, CommitOutcome::Committed, "{removal:?}");
++        Ok(())
++    }
++
++    /// What `removal` published in the old object's place.
++    async fn kept(&self, removal: Removal) -> Vec<Position> {
++        if removal == Removal::Unlink {
++            assert!(self.store.value(&md::inode_key(INODE)).await.is_none());
++            return Vec::new();
++        }
++        let root = self.inode(INODE).await;
++        assert_eq!(root.version, 2, "{removal:?}");
++        positions(&flat(&root))
++    }
++
++    /// The drain and GC after a removal of `old` at the clock's reading: the drain finishes and no
++    /// pass holds anything; every old fragment is there one millisecond before the grace ends and
++    /// gone past it; `kept` stays; no `retire:`, `orphan:` or `seg:` record is left.
++    async fn reclaimed(&self, context: &str, old: &[Position], kept: &[Position]) {
++        for pass in 1.. {
++            let answer = self.step(false).await;
++            let held = self.holds.0.lock().unwrap().clone();
++            assert!(held.is_empty(), "{context}: pass {pass} held {held:?}");
++            assert_ne!(answer, Reconciled::Blocked, "{context}: pass {pass}");
++            if self.store.under(b"retire:").await.is_empty() {
++                break;
++            }
++            // One step an obligation a pass. A step reads 233 marks, and one that ends inside a
++            // segment record leaves marks past it for the next to read again: twice at most.
++            let steps = 2 * (old.len() / 233 + 2);
++            assert!(pass <= steps, "{context}: the drain finishes");
++        }
++        self.clock.advance(GRACE - 1);
++        for _ in 0..2 {
++            self.step(true).await;
++        }
++        assert_eq!(self.fleet.held(old), old.len(), "{context}: inside grace");
++        self.clock.advance(2);
++        for _ in 0..4 {
++            self.step(true).await;
++            if self.store.under(b"orphan:").await.is_empty() {
++                break;
++            }
++        }
++        assert_eq!(self.fleet.held(old), 0, "{context}: past grace");
++        assert_eq!(self.fleet.held(kept), kept.len(), "{context}: published");
++        for ledger in [&b"retire:"[..], b"orphan:", b"seg:"] {
++            let left: Vec<String> = self
++                .store
++                .under(ledger)
++                .await
++                .keys()
++                .map(|k| name(k))
++                .collect();
++            assert!(left.is_empty(), "{context}: {left:?}");
++        }
++    }
++}
++
++fn part(index: usize) -> PartNumber {
++    PartNumber::new(index as u32 + 1).unwrap()
++}
++
++fn digest(index: usize) -> Digest {
++    Digest::from_bytes([index as u8 + 1; 32])
++}
++
++/// `count` RS(2,1) chunks from id `first`, on servers 0–2.
++fn rs21(first: ChunkId, count: u128) -> Vec<ChunkRef> {
++    let chunk = |id| ChunkRef {
++        id,
++        scheme: RS21,
++        len: 2,
++        placement: vec![0, 1, 2],
++    };
++    (first..first + count).map(chunk).collect()
++}
++
++fn flat(record: &InodeRecord) -> Vec<ChunkRef> {
++    let ChunkMap::Flat(chunks) = &record.chunk_map else {
++        panic!("a flat map");
++    };
++    chunks.clone()
++}
++
++/// The batch of `sent` that removed the old root: the one that mutates [`INODE`]'s record.
++fn removing(sent: &[WriteBatch]) -> &WriteBatch {
++    let root = md::inode_key(INODE);
++    let removes = |batch: &&WriteBatch| {
++        batch.puts.iter().any(|(key, _)| *key == root) || batch.deletes.contains(&root)
++    };
++    let mut found = sent.iter().filter(removes);
++    let batch = found.next().expect("a batch that removes the old root");
++    assert!(found.next().is_none(), "one batch removes the old root");
++    batch
++}
++
++/// What retires [`INODE`] at version 1 in `batch`: its one obligation's length, whether that
++/// obligation names its chunks itself, and every chunk it names, there or in the `seg:` records of
++/// the group it names, which the same batch must create.
++struct Owed {
++    len: usize,
++    itself: bool,
++    chunks: Vec<ChunkRef>,
++}
++
++fn owed(batch: &WriteBatch) -> Owed {
++    let key = generation_key(INODE, 1);
++    let installed = put_under(batch, b"retire:bytes:g:");
++    assert_eq!(installed, BTreeSet::from([key.clone()]), "one obligation");
++    let created = |key: &Vec<u8>| {
++        let mut pins = batch.preconditions.iter().filter(|p| p.key == *key);
++        let pin = pins.next().expect("a pin on what the batch creates");
++        assert!(pin.expected.is_none() && pins.next().is_none());
++    };
++    created(&key);
++    let (_, value) = batch.puts.iter().find(|(k, _)| *k == key).unwrap();
++    let (_, _, payload) = decode_retire_obligation(&key, value).expect("a readable obligation");
++    let len = value.len();
++    let written = put_under(batch, b"seg:");
++    match payload.generation().expect("a generation").map() {
++        RetiredMap::Flat(chunks) => {
++            assert!(written.is_empty(), "a segment record nothing names");
++            Owed {
++                len,
++                itself: true,
++                chunks: chunks.clone(),
++            }
++        }
++        RetiredMap::Segmented(group) => {
++            let mut chunks = Vec::new();
++            for index in 0..written.len() as u32 {
++                let row = md::seg_key(group, index).unwrap();
++                assert!(written.contains(&row), "{} is not written", name(&row));
++                created(&row);
++                let (_, value) = batch.puts.iter().find(|(k, _)| *k == row).unwrap();
++                assert!(value.len() <= VALUE_CEILING);
++                let segment: SegmentRecord = md::decode(value).unwrap();
++                chunks.extend(segment.into_chunks());
++            }
++            Owed {
++                len,
++                itself: false,
++                chunks,
++            }
++        }
++    }
++}
++
++/// Which object a leg removes.
++#[derive(Clone, Copy, Debug)]
++enum Object {
++    /// Written by the production writer, of this scheme and length.
++    Written(Sized, EcScheme),
++    /// [`Sized::Obligation`] of [`STUCK_OBLIGATION`], RS(6,3), its first chunk named twice.
++    Repeated,
++    /// RS(6,3), as long as the store holds, as written before placement was recorded.
++    Legacy,
++}
++
++impl Object {
++    fn servers(self) -> u64 {
++        match self {
++            Self::Written(_, scheme) => fragments_of(scheme),
++            Self::Repeated | Self::Legacy => 9,
++        }
++    }
++
++    async fn make(self, rig: &Rig, name: &str) -> Vec<ChunkRef> {
++        let chunk = |id, placement| ChunkRef {
++            id,
++            scheme: RS63,
++            len: 6,
++            placement,
++        };
++        let record = |chunks: Vec<ChunkRef>| InodeRecord {
++            size: chunks.iter().map(|c| c.len).sum(),
++            chunk_map: chunks.into(),
++            state: md::InodeState::Committed,
++            version: 1,
++            ..InodeRecord::default()
++        };
++        match self {
++            Self::Written(sized, scheme) => rig.write(name, sized, scheme).await,
++            Self::Repeated => {
++                let sized = Sized::Obligation(STUCK_OBLIGATION);
++                let mut ids = sized.ids(RS63);
++                // The two are as wide, so the list is as long as before.
++                assert_eq!(ids[0].ilog10(), ids[1].ilog10());
++                ids[1] = ids[0];
++                let chunks: Vec<_> = ids.iter().map(|&id| chunk(id, (0..9).collect())).collect();
++                assert_eq!(obligation_len(&chunks), STUCK_OBLIGATION);
++                rig.plant_object(name, md::encode(&record(chunks))).await
++            }
++            Self::Legacy => {
++                let stored = |count: u128| {
++                    let chunks = (0..count).map(|i| chunk(10_000_000 + i, Vec::new()));
++                    let text = md::encode(&record(chunks.collect())).to_vec();
++                    let text = String::from_utf8(text).unwrap();
++                    text.replace(",\"placement\":[]", "")
++                };
++                // The size has two digits for two chunks and for three, and at most five for all.
++                let (two, each) = (stored(2).len(), stored(3).len() - stored(2).len());
++                let count = 2 + (VALUE_CEILING - two - 3) / each;
++                let record = stored(count as u128);
++                assert!(
++                    record.len() + each + 3 > VALUE_CEILING,
++                    "as long as one can be"
++                );
++                let chunks = rig.plant_object(name, record.into()).await;
++                assert!(chunks.iter().all(|c| c.placement.is_empty()));
++                // Encoded again it is past what the store holds, by far.
++                assert!(record_len(&chunks) > VALUE_CEILING * 6 / 5);
++                chunks
++            }
++        }
++    }
++}
++
++/// One sound `object` removed by `removal` under a valid marker: the removal commits, in one batch
++/// within 500 operations and 5,000,000 bytes that writes no mark; that batch's one obligation,
++/// within the ceiling, names every chunk the object had, once for each time the object did; and the
++/// old fragments are reclaimed ([`Rig::reclaimed`]).
++async fn removed(removal: Removal, object: Object) -> Owed {
++    let context = format!("{removal:?} of {object:?}");
++    let rig = Rig::new(object.servers()).await;
++    let name = self::object("sound");
++    let chunks = object.make(&rig, &name).await;
++    let old = positions(&chunks);
++    let next = rig.next(&name).await;
++    rig.certify().await;
++    assert_eq!(rig.fleet.held(&old), old.len(), "{context}: whole");
++    rig.store.take_sent();
++
++    if let Err(refused) = rig.remove(removal, &name, &next).await {
++        panic!("{context} is refused: {refused}");
++    }
++    let sent = rig.store.take_sent();
++    let batch = removing(&sent);
++    let kept = rig.kept(removal).await;
++    // The write's own last phase, which would otherwise wait for its leases to lapse.
++    release(&rig.store.inner, &next.plan).await.unwrap();
++    rig.reclaimed(&context, &old, &kept).await;
++
++    assert!(ops(batch) <= MAX_OPS, "{context}: {} ops", ops(batch));
++    assert!(bytes(batch) <= MAX_BYTES, "{context}: {}", bytes(batch));
++    assert!(put_under(batch, b"orphan:").is_empty(), "{context}");
++    let owed = owed(batch);
++    assert!(owed.len <= OBLIGATION_CEILING, "{context}: {}", owed.len);
++    assert_eq!(owed.chunks, chunks, "{context}: all of it is owed");
++    owed
++}
++
++// ─────────────────────────────── (a) and (b) ───────────────────────────────
++
++/// (a), (b) and (c)'s longest record, for one removal. No obligation could name such a list itself.
++async fn over_the_ceiling(removal: Removal) {
++    for sized in [
++        Sized::Obligation(STUCK_OBLIGATION),
++        Sized::Record(VALUE_CEILING),
++    ] {
++        let owed = removed(removal, Object::Written(sized, RS63)).await;
++        assert!(!owed.itself, "{removal:?} of {sized:?}");
++    }
++}
++
++#[test]
++fn the_objects_here_are_past_the_ceiling_and_would_be_stuck() {
++    const { assert!(STUCK_OBLIGATION + SHORTEST_POSITION > VALUE_CEILING) };
++    // The longest record the store holds of such an object has an obligation as stuck.
++    let ids = Sized::Record(VALUE_CEILING).ids(RS63);
++    let chunks: Vec<ChunkRef> = ids
++        .into_iter()
++        .map(|id| ChunkRef {
++            id,
++            scheme: RS63,
++            len: 6,
++            placement: (0..9).collect(),
++        })
++        .collect();
++    assert!(obligation_len(&chunks) + SHORTEST_POSITION > VALUE_CEILING);
++}
++
++#[tokio::test]
++async fn a_an_unlink_of_an_object_past_the_ceiling_commits_and_reclaims() {
++    over_the_ceiling(Removal::Unlink).await;
++}
++
++#[tokio::test]
++async fn a_an_unleased_overwrite_of_an_object_past_the_ceiling_commits_and_reclaims() {
++    over_the_ceiling(Removal::Unleased).await;
++}
++
++#[tokio::test]
++async fn a_a_leased_overwrite_of_an_object_past_the_ceiling_commits_and_reclaims() {
++    over_the_ceiling(Removal::Leased).await;
++}
++
++#[tokio::test]
++async fn b_a_complete_over_an_object_past_the_ceiling_publishes_and_is_never_held() {
++    over_the_ceiling(Removal::Complete).await;
++}
++
++// ─────────────────────────────── (c) ───────────────────────────────
++
++/// An obligation of exactly the ceiling names the whole object itself.
++#[tokio::test]
++async fn c_an_obligation_exactly_at_the_ceiling_names_the_chunks_itself() {
++    for removal in REMOVALS {
++        let at = Sized::Obligation(OBLIGATION_CEILING);
++        let owed = removed(removal, Object::Written(at, RS63)).await;
++        assert!(owed.itself, "{removal:?}");
++        assert_eq!(owed.len, OBLIGATION_CEILING, "{removal:?}");
++    }
++}
++
++// ─────────────────────────────── (d) ───────────────────────────────
++
++/// Every removal of the damaged object `name` is refused, `says` in its text. The unlink and the
++/// overwrites send nothing and leave the store byte-identical. The Complete leaves the prior's
++/// inode, dirent and segments and the `retire:` ledger byte-identical, publishes nothing, and
++/// releases its fence: the session is `Open`, its epoch two higher. Answers what stopped it.
++async fn assert_refused(rig: &Rig, name: &str, next: &Next, says: &str) -> Stop {
++    let mut cause = None;
++    for removal in REMOVALS {
++        if removal == Removal::Leased {
++            // Its fixture leases, so the check below sees only what the overwrite does.
++            intent(&rig.store.inner, &next.plan, rig.now() + LEASE)
++                .await
++                .unwrap();
++        }
++        let before = rig.store.under(b"").await;
++        rig.store.take_sent();
++        let refused = rig.remove(removal, name, next).await;
++        let refused = refused.expect_err("a damaged object is refused");
++        assert!(refused.to_string().contains(says), "{removal:?}: {refused}");
++        let mut after = rig.store.under(b"").await;
++        if removal != Removal::Complete {
++            assert!(rig.store.take_sent().is_empty(), "{removal:?} sent a batch");
++            assert_eq!(after, before, "{removal:?} wrote something");
++            continue;
++        }
++        let refused = refused.downcast::<CompleteError>().expect("typed");
++        let CompleteError::Stopped(stopped) = *refused else {
++            panic!("nothing is in doubt: {refused}");
++        };
++        assert!(matches!(stopped.fence, FenceState::Released { .. }));
++        let key = mpu_key(&next.upload);
++        let session = |rows: &Rows| mp::decode_session_record(&rows[&key]).unwrap();
++        let (was, is) = (session(&before), session(&after));
++        assert!(matches!(is.state(), SessionState::Open { .. }));
++        assert_eq!(is.epoch(), was.epoch() + 2);
++        // The session is the one record a refused Complete moves.
++        after.insert(key.clone(), before[&key].clone());
++        assert_eq!(after, before, "the Complete changed more than its session");
++        cause = Some(stopped.cause);
++    }
++    cause.expect("a Complete is among the removals")
++}
++
++/// An object past the ceiling whose stored chunk list `damage` changed behind every writer's back,
++/// once the marker was certified; and what a removal may publish in its place.
++async fn damaged(name: &str, damage: impl FnOnce(&mut Vec<ChunkRef>)) -> (Rig, Next) {
++    let rig = Rig::new(9).await;
++    let mut chunks = rig
++        .write(name, Sized::Obligation(STUCK_OBLIGATION), RS63)
++        .await;
++    let next = rig.next(name).await;
++    rig.certify().await;
++    damage(&mut chunks);
++    let mut record = rig.inode(INODE).await;
++    record.size = chunks.iter().map(|c| c.len).sum();
++    record.chunk_map = chunks.into();
++    rig.store
++        .plant(WriteBatch::new().put(md::inode_key(INODE), md::encode(&record)))
++        .await;
++    (rig, next)
++}
++
++/// An object past the ceiling, one chunk's placement an entry short of its scheme.
++#[tokio::test]
++async fn d_a_wrong_length_placement_in_an_object_past_the_ceiling_is_refused() {
++    let name = object("placement");
++    let (rig, next) = damaged(&name, |chunks| {
++        chunks[400].placement.pop();
++        assert!(obligation_len(chunks) > OBLIGATION_CEILING);
++    })
++    .await;
++    let says = "placement of 8 entries where its scheme has 9 fragments";
++    let cause = assert_refused(&rig, &name, &next, says).await;
++    assert!(matches!(cause, Stop::Unretirable(_)), "{cause}");
++}
++
++/// An object past the ceiling, one chunk of a scheme the coder does not support, its placement as
++/// long as that scheme asks. A Complete names the record at fault, as it did before.
++#[tokio::test]
++async fn d_a_scheme_the_coder_does_not_support_in_an_object_past_the_ceiling_is_refused() {
++    let name = object("scheme");
++    let (rig, next) = damaged(&name, |chunks| {
++        chunks[400].scheme = EcScheme::ReedSolomon { k: 0, m: 9 };
++        assert_eq!(chunks[400].placement.len(), 9);
++    })
++    .await;
++    let chunk = flat(&rig.inode(INODE).await)[400].id;
++    let fault = RecordError::ChunkSchemeUnsupported {
++        chunk_id: chunk,
++        k: 0,
++        m: 9,
++    };
++    let cause = assert_refused(&rig, &name, &next, &fault.to_string()).await;
++    assert!(
++        matches!(&cause, Stop::Record(found) if *found == fault),
++        "{cause}"
++    );
++}
++
++/// A segmented object a production Complete published, one of its `seg:` records gone.
++#[tokio::test]
++async fn d_a_segmented_object_missing_a_segment_is_refused() {
++    let rig = Rig::new(9).await;
++    let name = object("segment");
++    let parts: Vec<Vec<ChunkRef>> = (1..=4).map(|p| rs21(p * 1_000, 100)).collect();
++    let id = rig.session(2, &name, &parts).await;
++    // Bound to the inode every leg removes: a zero-byte object the Complete supersedes.
++    let empty = InodeRecord {
++        state: md::InodeState::Committed,
++        ..InodeRecord::default()
++    };
++    let dirent = md::encode(&DirentRecord { inode: INODE });
++    let batch = WriteBatch::new()
++        .put(md::dirent_key(ROOT, &name), dirent)
++        .put(md::inode_key(INODE), md::encode(&empty));
++    rig.store.plant(batch).await;
++    let outcome = rig.complete(&id, &name, parts.len()).await.unwrap();
++    assert!(matches!(outcome, CompleteOutcome::Published(_)));
++    let next = rig.next(&name).await;
++    rig.certify().await;
++    let ChunkMap::Segmented(map) = rig.inode(INODE).await.chunk_map else {
++        panic!("a segmented root");
++    };
++    let row = md::seg_key(map.group(), 1).unwrap();
++    assert!(rig.store.value(&row).await.is_some());
++    rig.store.plant(WriteBatch::new().delete(row)).await;
++    let cause = assert_refused(&rig, &name, &next, "its segments do not resolve").await;
++    assert!(matches!(cause, Stop::Unretirable(_)), "{cause}");
++}
++
++// ─────────────────────────────── (e) ───────────────────────────────
++
++const FENCE: &[u8] = b"fence";
++
++/// A flat publication over `prior`, its flip carrying `extra` beside its fence move: what the
++/// committer answers. The object is `name`, bound to [`INODE`].
++async fn flipped(
++    rig: &Rig,
++    name: &str,
++    prior: &InodeRecord,
++    extra: WriteBatch,
++) -> Result<CommitOutcome, PublicationError> {
++    let mut contribution = extra
++        .require(FENCE.to_vec(), Bytes::from_static(b"held"))
++        .put(FENCE.to_vec(), Bytes::from_static(b"moved"));
++    contribution.puts.rotate_right(1);
++    let nonce = SegmentNonce::new("0123456789abcdef0123456789abcdef").unwrap();
++    let publication = Publication {
++        parent: ROOT,
++        name,
++        root: RootTarget::Supersede { id: INODE, prior },
++        group: SegmentGroup::new(nonce.as_str(), 1).unwrap(),
++        chunks: &rs21(NEXT, 1),
++        meta: &ObjectMeta::default(),
++        fence_key: FENCE,
++        segment_contribution: &|_| WriteBatch::new(),
++        resume_from: 0,
++        byte_budget: None,
++        ops_budget: None,
++        flip_contribution: contribution,
++    };
++    let answer = publish(&rig.store, &publication).await;
++    answer.map_err(|refused| *refused.downcast::<PublicationError>().expect("typed"))
++}
++
++/// The operations of a flip with no extra entry: three of the committer's, two on the fence.
++const FLIP_OPS: usize = 5;
++
++/// A flip past either budget is refused, whatever it supersedes: over an object whose obligation
++/// would be past the ceiling too, and when what takes it past is `orphan:` marks — of a prior whose
++/// obligation fits, of a chunk the prior does not name, or of a whole prior past the ceiling.
++#[tokio::test]
++async fn e_every_other_flip_past_a_budget_is_refused() {
++    let absent = |count: usize| {
++        (0..count).fold(WriteBatch::new(), |batch, i| {
++            batch.require_absent(format!("absent:{i}").into_bytes())
++        })
++    };
++    let marks = |chunks: &[ChunkRef]| {
++        mark_keys(&positions(chunks))
++            .into_iter()
++            .fold(WriteBatch::new(), |batch, key| {
++                batch.put(key, Bytes::from_static(b"1"))
++            })
++    };
++    // Values of the ceiling at most, `total` bytes with their keys.
++    let filler = |total: usize| {
++        let (each, mut left) = (90_000, total);
++        let mut batch = WriteBatch::new();
++        for i in 0.. {
++            let key = format!("filler:{i:04}").into_bytes();
++            let value = left.min(each) - key.len();
++            left -= value + key.len();
++            batch = batch.put(key, Bytes::from(vec![0; value]));
++            if left == 0 {
++                break;
++            }
++        }
++        batch
++    };
++    for sized in [
++        Sized::Obligation(STUCK_OBLIGATION),
++        Sized::Obligation(20_000),
++    ] {
++        let rig = Rig::new(9).await;
++        let name = object("flip");
++        let chunks = rig.write(&name, sized, RS63).await;
++        let prior = rig.inode(INODE).await;
++        rig.store
++            .plant(WriteBatch::new().put(FENCE.to_vec(), Bytes::from_static(b"held")))
++            .await;
++        let before = rig.store.under(b"").await;
++        let refused_ops = |extra: &WriteBatch| {
++            Err(PublicationError::BatchOverOps {
++                phase: Phase::Flip,
++                ops: (FLIP_OPS + ops(extra)) as u64,
++                budget: MAX_OPS as u64,
++            })
++        };
++        // One operation past the budget, the marks of one of the prior's own chunks beside it.
++        let mut beside = absent(MAX_OPS - FLIP_OPS + 1);
++        beside.puts = marks(&chunks[..1]).puts;
++        for extra in [
++            absent(MAX_OPS - FLIP_OPS + 1),
++            beside,
++            marks(&rs21(NEXT + 500, 170)),
++            marks(&chunks),
++        ] {
++            let answer = flipped(&rig, &name, &prior, extra.clone()).await;
++            assert_eq!(answer, refused_ops(&extra), "{sized:?}");
++        }
++
++        let empty = {
++            // What the flip carries besides its filler, measured on the one that lands below.
++            let measured = Rig::new(9).await;
++            let chunks = measured.write(&name, sized, RS63).await;
++            assert_eq!(chunks.len(), flat(&prior).len());
++            measured
++                .store
++                .plant(WriteBatch::new().put(FENCE.to_vec(), Bytes::from_static(b"held")))
++                .await;
++            let answer = flipped(&measured, &name, &prior, absent(MAX_OPS - FLIP_OPS)).await;
++            assert_eq!(
++                answer,
++                Ok(CommitOutcome::Committed),
++                "exactly at the budget"
++            );
++            let sent = measured.store.take_sent();
++            assert_eq!(ops(&sent[0]), MAX_OPS);
++            bytes(&sent[0]) - bytes(&absent(MAX_OPS - FLIP_OPS))
++        };
++        let answer = flipped(&rig, &name, &prior, filler(MAX_BYTES - empty + 1)).await;
++        assert_eq!(
++            answer,
++            Err(PublicationError::BatchOverBytes {
++                phase: Phase::Flip,
++                bytes: MAX_BYTES as u64 + 1,
++                budget: MAX_BYTES as u64,
++            }),
++            "{sized:?}"
++        );
++        assert!(rig.store.take_sent().is_empty(), "a refusal sends nothing");
++        assert_eq!(rig.store.under(b"").await, before);
++        let answer = flipped(&rig, &name, &prior, filler(MAX_BYTES - empty)).await;
++        assert_eq!(answer, Ok(CommitOutcome::Committed), "exactly at the bytes");
++    }
++}
++
++// ─────────────────────────────── (f) ───────────────────────────────
++
++/// Chunks of 500 fragments: the marks of any one of them would be a whole batch.
++#[tokio::test]
++async fn f_an_object_of_chunks_wider_than_a_batch_is_removed_within_the_budget() {
++    let wide = Object::Written(Sized::Obligation(STUCK_OBLIGATION), WIDE);
++    for removal in REMOVALS {
++        assert!(!removed(removal, wide).await.itself, "{removal:?}");
++    }
++}
++
++/// A map may name one chunk twice. Every removal takes it, and the drain marks the chunk once.
++#[tokio::test]
++async fn f_an_object_that_names_a_chunk_twice_is_removed() {
++    for removal in REMOVALS {
++        assert!(
++            !removed(removal, Object::Repeated).await.itself,
++            "{removal:?}"
++        );
++    }
++}
++
++/// A record written before placement was recorded, as long as the store holds. Its obligation would
++/// be longer than the store's own ceiling, not only past the room for a position. Deleted only: the
++/// other three require the prior as this build encodes it, which is not how such a record is stored,
++/// so at any length they answer a conflict.
++#[tokio::test]
++async fn f_a_record_without_placements_as_long_as_the_store_holds_is_deleted_within_the_budget() {
++    assert!(!removed(Removal::Unlink, Object::Legacy).await.itself);
++}
++
++/// A run of chunks of no bytes longer than a segment record, in an object past the ceiling: damage,
++/// since no writer makes a chunk of no bytes, and every removal says so rather than lose a chunk. A
++/// Complete is stopped by it like the others, its fence released.
++#[tokio::test]
++async fn f_a_long_run_of_chunks_of_no_bytes_past_the_ceiling_is_refused_as_damage() {
++    let name = object("nothing");
++    let (rig, next) = damaged(&name, |chunks| {
++        for chunk in &mut chunks[100..700] {
++            chunk.len = 0;
++        }
++        assert_eq!(obligation_len(chunks), STUCK_OBLIGATION);
++    })
++    .await;
++    let says = "its chunk list is too long for one retirement obligation and cannot be written out";
++    let cause = assert_refused(&rig, &name, &next, says).await;
++    assert!(matches!(cause, Stop::Unretirable(_)), "{cause}");
++}
++
++// ─────────────────────────────── (g) ───────────────────────────────
++
++/// Two objects past the ceiling, one after the other under one inode id, both deleted at version 1.
++/// A drain reads the first's obligation and finds its records gone, another drain having finished
++/// them meanwhile, so it sends the batch that deletes the obligation. Before that lands, the id is
++/// handed out again, its counter set back, and the second object is written and deleted. The late
++/// batch must change nothing: the second's obligation stays, and its fragments are reclaimed.
++#[tokio::test]
++async fn g_a_late_drain_of_one_object_leaves_the_obligation_of_the_next_under_its_inode() {
++    fn key() -> Vec<u8> {
++        generation_key(INODE, 1)
++    }
++    let rig = Rig::new(9).await;
++    let sized = Sized::Obligation(STUCK_OBLIGATION);
++    let (one, two) = (object("one"), object("two"));
++    let first = rig.write(&one, sized, RS63).await;
++    rig.certify().await;
++    let unlink = async |name: &str| {
++        let unlinked = md::unlink(&rig.store, None, ROOT, name, rig.now()).await;
++        let unlinked = unlinked.expect("a sound object").expect("bound");
++        assert_eq!(unlinked.outcome, CommitOutcome::Committed);
++        rig.store.value(&key()).await.expect("an obligation")
++    };
++    let read = unlink(&one).await;
++    let (_, _, payload) = decode_retire_obligation(&key(), &read).unwrap();
++    let RetiredMap::Segmented(group) = payload.generation().unwrap().map().clone() else {
++        panic!("an obligation that names a group");
++    };
++    let (at_records, read_them) = rig.store.hold_up(Call::Scan(md::seg_range_prefix(&group)));
++
++    let late = async {
++        rig.step(false).await;
++        // Were a call never made, the other side would wait for it for good: end that wait.
++        rig.store.held_up.lock().unwrap().take();
++    };
++    let meanwhile = async {
++        at_records.await.expect("the late drain reads the records");
++        for pass in 1.. {
++            rig.step(false).await;
++            if rig.store.value(&key()).await.is_none() {
++                break;
++            }
++            assert!(pass < 100, "the other drain finishes");
++        }
++        let (at_commit, send_it) = rig.store.hold_up(Call::Delete(key()));
++        read_them.send(()).unwrap();
++        at_commit
++            .await
++            .expect("the late drain deletes the obligation");
++
++        let counter = Bytes::from(INODE.to_string());
++        rig.store
++            .plant(WriteBatch::new().put(NEXT_INODE_KEY.to_vec(), counter))
++            .await;
++        let id = allocate(&rig.store.inner, &mut Fixed(None)).await.unwrap();
++        assert_eq!(id, INODE, "the id is handed out again");
++        // Chunk ids are minted once: as wide as the first object's, none the same.
++        let ids: Vec<ChunkId> = first
++            .iter()
++            .map(|chunk| chunk.id + 10_u128.pow(chunk.id.ilog10()))
++            .collect();
++        assert!(first.iter().all(|chunk| !ids.contains(&chunk.id)));
++        let second = rig.write_ids(&two, sized, RS63, ids).await;
++        let installed = unlink(&two).await;
++        assert_eq!(installed.len(), read.len(), "nothing but its content tells");
++        rig.store.take_sent();
++        send_it.send(()).unwrap();
++        second
++    };
++    let ((), second) = tokio::join!(late, meanwhile);
++
++    let sent = rig.store.take_sent();
++    let late = sent.first().expect("the late drain's batch");
++    assert_eq!(late.deletes, [key()]);
++    assert_eq!(late.preconditions[0].expected.as_ref(), Some(&read));
++    assert!(
++        rig.store.value(&key()).await.is_some(),
++        "the late drain deleted the second object's obligation"
++    );
++    rig.reclaimed("the second object", &positions(&second), &[])
++        .await;
++    assert_eq!(rig.fleet.held(&positions(&first)), 0, "the first object");
++}
+diff --git a/docs/design/architecture/05-building-block-view.md b/docs/design/architecture/05-building-block-view.md
+index 1d9c1e6..fa696db 100644
+--- a/docs/design/architecture/05-building-block-view.md
++++ b/docs/design/architecture/05-building-block-view.md
+@@ -267,7 +267,7 @@ ADR-0047's file-level meaning of `modified` (the file's last-modified time, ADR-
+ "content-publication time"): the `+1 ms` step and the shown-time cap are implementation
+ detail below that decision, not a change to it.
+ 
+-The record **types** of the multipart commit protocol (proposal 0016, still a draft) are landed ahead of most of their writers, under disjoint key prefixes: the `mpuctl` admission ledger singleton (a `Budget` profile and the session count it derives `MAX_SESSIONS` from), and per-upload `mpu:<id>` (a session's target, lifecycle state and epoch, and its segment-group nonce — stored in every state from Create to the terminal delete, so the batch that ends a `Completing` attempt can name that attempt's segment records, the nonce at the attempt's fence epoch, and the terminal delete can name the group's reservation marker even for an upload that never reached Complete), `slot:<id>:<k>` (an in-flight part reservation), `part:<id>:<n>` (a committed part's chunk list, length and digest) and `psum:<id>:<n>` (that part's summary), and the reclamation pair `retire:bytes:<token>` (bytes to orphan-mark, then the records that named them) and `retire:records:<token>` (records to delete whose bytes something else still protects), whose value names what one obligation owes — a session's staged residue, a range-encoded set of its part numbers, one part attempt's chunk list, a superseded generation (by the chunk list a flat root carried, or by the segment group a segmented one named — the two shapes a published map has, never both) or a rolled-back completion attempt's segment records, in the combinations the protocol installs as single obligations — every one validated structurally at decode (ADR-0045) rather than trusted on successful JSON parsing alone, so a stored record whose fields disagree with each other (a session whose publish target names another object or another fence epoch, a part whose length is not its chunks' summed length, a slot born already lapsed) is a typed error rather than a live value. A retirement obligation's identity lives partly in its `<token>` — which session at which fence epoch, which part attempt of it, which superseded generation — so its value is decoded **against its own key**, and a payload whose mode, token scope, generation identity or segment epoch disagrees with the token naming it is likewise a typed error rather than an obligation that would reclaim one attempt's bytes while clearing another's. The owned staging entry `sidx:<id>:<n>:<chunk>` is the lease record a streaming write stores under `pending:<chunk>`, plus the owning upload id (`owner`) and the chunk's planned placement (`staged` — an erasure scheme the coder must support, and a D server per planned fragment, a count that decode leaves unchecked as for a committed chunk). Both are present on an owned entry and absent on an ordinary lease, and each is omitted when absent, so a `pending:` record written before them decodes and re-encodes byte-identically — load-bearing because a renewal puts a freshly encoded entry over the bytes it read. A value whose fields disagree with each other or with its key (one field alone, an owned entry under `pending:`, an ordinary lease under `sidx:`, an owner other than the key's) is refused by every reader and both `pending:` writers, and an expiry sweep skips it without reclaiming its chunk; GC's expired-lease input, off unless an operator arms it, also names it on the audit seam, and the post-restore reconciliation holds its chunk unmarked and reports the entry as needing a human, as it does an unreadable chunk map. An ownership field spelled `null` is refused too: the encoder never emits that spelling, so a lease that carried it would be rewritten by its next renewal. Their first production reader and writer is the post-restore session fence (`wyrd custodian --reconcile-after-restore`, `crates/custodian/src/restore.rs`): after its reference passes it re-lists `mpu:` in bounded pages and moves each `Open@E` session to `Aborting@E+1` in one commit with its `retire:` `{session, all}` obligation, so a session resurrected by the restore cannot be completed over reclaimed bytes (proposal 0016 D-B). `CreateMultipartUpload`'s admission writes them too: `wyrd_core::multipart::create::create_session` (#894) writes `mpuctl`, `mpu:` and `seggrp:`, and has no production caller until the S3 verb is wired (#668). It admits a session through `mpuctl` and installs it in one batch: the ledger's compare-and-set on its exact bytes (or, on a store with no ledger yet, the ledger's first value, taken from the caller's profile), the session at `Open`, and its `seggrp:` reservation, each new key under `require_absent`, with the bucket marker required on its exact bytes. So every session it installs is counted in the batch that installs it. A full ledger, a caller whose profile differs from the stored one, a missing or replaced bucket marker, and a session whose record could grow past the value ceiling in a later state are refused, with nothing written. A contention refusal means the create lost or could not settle its commit as many times as the profile in effect admits sessions; each loss is the ledger moving, an outcome the store could not report, or, on TiKV, a lock another writer held with nothing moved, so on TiKV lock contention alone can refuse a create on a ledger with room. A minted identity already in the store is minted again, on a separate budget. A commit with an unknown outcome is re-driven under the same upload id with every precondition read again; a session found under that id afterwards is answered as created only when it is byte for byte the record its batch puts. One that keeps the create's nonce and request but has moved on since its batch landed (a teardown fence, say) is the create's own session, never a collision, and it ends the create in the same error as a batch the create cannot settle: an error that names the upload id and nonce and classifies as indeterminate, so no session it installs goes unreported. `AbortMultipartUpload`'s fence writes them too: `wyrd_core::multipart::abort::abort_session` (#895) moves an `Open@E` session to `Aborting@E+1` and installs its `retire:bytes:` `{session, all}` obligation in the same batch, with the session required on the exact bytes read and the obligation key required absent. The client Abort and the post-restore fence build that batch in one place (`abort::fence_batch`), so the two writers of the `Open → Aborting` edge cannot differ. The fence never moves the admission count: a fenced session still holds its `mpu:` record and its staged bytes, and stays counted until the terminal delete. A `Completing` session is refused `OperationAborted`, and a `Completed` or absent one answers `NoSuchUpload`, with nothing written. Two Aborts racing for one session answer one fenced and one already aborting when the store reports both commits' outcomes; an Abort whose own commit's outcome was unknown cannot tell its fence from a rival's byte-identical one, so it answers fenced too, which is harmless, since the session was fenced once, with one obligation. A lost commit is judged from what the store holds, never inferred: a conflict no re-read explains (on TiKV, a lock another writer held) is retried within a bounded number of rounds, and an obligation key found taken is damage only if the session is still unchanged when read again. An Abort that ends while a fence of it may still land, or before a read could say whether one landed, ends with that unknown outcome: an error that names the upload id and classifies as indeterminate, never one that says nothing was written. It has no production caller until the S3 verb is wired (#668). The custodian consumes both modes of obligation: its retirement leg (`wyrd_custodian::retirement`) deletes the records a `retire:records:` obligation names (#1061), and for a `retire:bytes:` one writes an `orphan:` mark naming the obligation at every fragment position it owes before, in a later batch, deleting the records that named them (#1062), in bounded batches either way — and, before it walks the ledger, walks each `Aborting` or `Completed` session's own `sidx:` range the same way — keeping how far it has got inside an entry that names more positions than one batch marks in a bookmark of its own, `custodian:owned-walk:<id>` (the entry's key and a count), removed with that entry or with the session, and where its next page starts, once it has passed entries it holds, in a scan position of its own, `custodian:owned-scan:<id>` (the key of the last entry passed), removed when the walk is back at the head of the range or with the session — and then deletes the session itself: its `mpu:` record, its `slot:` records and its `seggrp:` marker unless a `seg:` record names the nonce, in one batch conditioned on the session's exact bytes that lowers `mpuctl`'s count by one, the only writer that does (#1013; a `Completed` session waits for its tombstone window, `W_tombstone`, two minutes from its publication stamp on the custodian's own clock, #1099) — and records how far it has got in an optional `cursor` field of the obligation, omitted until the drain first writes it, so no installer's bytes change, and every installer leaves room for it under the value ceiling (the runtime view's delete and reclamation section has the walk, and what holds an obligation). The custodian's multipart reaper (#625) writes them too: it moves an abandoned or over-age `Open@E` session to `Aborting@E+1` with its `{session, all}` obligation through the same `abort::fence_batch`, after reading `mpuctl`, the `mpu:` listing and the session's `slot:`, `psum:` and owned `sidx:` ranges, and keeps where its listing resumes, when one pass does not reach the end of it, in a position of its own, `custodian:reaper-cursor` (the last `mpu:` key a pass judged, prefixed `clean-lap:` while no pass since the head has ended, contended or held an upload, or empty for the head). No judgment, commit or drain reads it — the prefix only lets the pass that finishes a clean lap report that nothing is left — so a damaged value costs a lap, and one longer than a backend accepts as a key is replaced by the head rather than handed to the store. Nothing else writes or consumes them in production yet — the rest of the protocol (the gateway's fenced state transitions, staged publication) arrives with the later store round trips (#657–#658) and is specified in the proposal, not here. Because every transition it specifies is a compare-and-set on the record's exact bytes, the decoders enforce serialization identity now, before the protocol's writers exist to depend on it: the accepted set is exactly the encoder's image, byte for byte — an absent `content_type` is spelled only by omitting the field (the inode trio's omitted-when-absent rule), a noncanonical spelling of an accepted value (fields reordered, whitespace inserted) is a decode error rather than bytes a CAS could never match, and a part record's chunk values are read through a closed wire shape of their own, so an unknown or omitted chunk field is a decode error rather than a silent rewrite.
++The record **types** of the multipart commit protocol (proposal 0016, still a draft) are landed ahead of most of their writers, under disjoint key prefixes: the `mpuctl` admission ledger singleton (a `Budget` profile and the session count it derives `MAX_SESSIONS` from), and per-upload `mpu:<id>` (a session's target, lifecycle state and epoch, and its segment-group nonce — stored in every state from Create to the terminal delete, so the batch that ends a `Completing` attempt can name that attempt's segment records, the nonce at the attempt's fence epoch, and the terminal delete can name the group's reservation marker even for an upload that never reached Complete), `slot:<id>:<k>` (an in-flight part reservation), `part:<id>:<n>` (a committed part's chunk list, length and digest) and `psum:<id>:<n>` (that part's summary), and the reclamation pair `retire:bytes:<token>` (bytes to orphan-mark, then the records that named them) and `retire:records:<token>` (records to delete whose bytes something else still protects), whose value names what one obligation owes — a session's staged residue, a range-encoded set of its part numbers, one part attempt's chunk list, a superseded or deleted generation (by the chunk list a flat root carried, or by a segment group, never both: the group a segmented root named, or, for a flat root whose chunk list is too long for one obligation, a group its root never named, under which the commit that removes the root writes the list out as `seg:` records, #1180) or a rolled-back completion attempt's segment records, in the combinations the protocol installs as single obligations — every one validated structurally at decode (ADR-0045) rather than trusted on successful JSON parsing alone, so a stored record whose fields disagree with each other (a session whose publish target names another object or another fence epoch, a part whose length is not its chunks' summed length, a slot born already lapsed) is a typed error rather than a live value. A retirement obligation's identity lives partly in its `<token>` — which session at which fence epoch, which part attempt of it, which superseded generation — so its value is decoded **against its own key**, and a payload whose mode, token scope, generation identity or segment epoch disagrees with the token naming it is likewise a typed error rather than an obligation that would reclaim one attempt's bytes while clearing another's. The owned staging entry `sidx:<id>:<n>:<chunk>` is the lease record a streaming write stores under `pending:<chunk>`, plus the owning upload id (`owner`) and the chunk's planned placement (`staged` — an erasure scheme the coder must support, and a D server per planned fragment, a count that decode leaves unchecked as for a committed chunk). Both are present on an owned entry and absent on an ordinary lease, and each is omitted when absent, so a `pending:` record written before them decodes and re-encodes byte-identically — load-bearing because a renewal puts a freshly encoded entry over the bytes it read. A value whose fields disagree with each other or with its key (one field alone, an owned entry under `pending:`, an ordinary lease under `sidx:`, an owner other than the key's) is refused by every reader and both `pending:` writers, and an expiry sweep skips it without reclaiming its chunk; GC's expired-lease input, off unless an operator arms it, also names it on the audit seam, and the post-restore reconciliation holds its chunk unmarked and reports the entry as needing a human, as it does an unreadable chunk map. An ownership field spelled `null` is refused too: the encoder never emits that spelling, so a lease that carried it would be rewritten by its next renewal. Their first production reader and writer is the post-restore session fence (`wyrd custodian --reconcile-after-restore`, `crates/custodian/src/restore.rs`): after its reference passes it re-lists `mpu:` in bounded pages and moves each `Open@E` session to `Aborting@E+1` in one commit with its `retire:` `{session, all}` obligation, so a session resurrected by the restore cannot be completed over reclaimed bytes (proposal 0016 D-B). `CreateMultipartUpload`'s admission writes them too: `wyrd_core::multipart::create::create_session` (#894) writes `mpuctl`, `mpu:` and `seggrp:`, and has no production caller until the S3 verb is wired (#668). It admits a session through `mpuctl` and installs it in one batch: the ledger's compare-and-set on its exact bytes (or, on a store with no ledger yet, the ledger's first value, taken from the caller's profile), the session at `Open`, and its `seggrp:` reservation, each new key under `require_absent`, with the bucket marker required on its exact bytes. So every session it installs is counted in the batch that installs it. A full ledger, a caller whose profile differs from the stored one, a missing or replaced bucket marker, and a session whose record could grow past the value ceiling in a later state are refused, with nothing written. A contention refusal means the create lost or could not settle its commit as many times as the profile in effect admits sessions; each loss is the ledger moving, an outcome the store could not report, or, on TiKV, a lock another writer held with nothing moved, so on TiKV lock contention alone can refuse a create on a ledger with room. A minted identity already in the store is minted again, on a separate budget. A commit with an unknown outcome is re-driven under the same upload id with every precondition read again; a session found under that id afterwards is answered as created only when it is byte for byte the record its batch puts. One that keeps the create's nonce and request but has moved on since its batch landed (a teardown fence, say) is the create's own session, never a collision, and it ends the create in the same error as a batch the create cannot settle: an error that names the upload id and nonce and classifies as indeterminate, so no session it installs goes unreported. `AbortMultipartUpload`'s fence writes them too: `wyrd_core::multipart::abort::abort_session` (#895) moves an `Open@E` session to `Aborting@E+1` and installs its `retire:bytes:` `{session, all}` obligation in the same batch, with the session required on the exact bytes read and the obligation key required absent. The client Abort and the post-restore fence build that batch in one place (`abort::fence_batch`), so the two writers of the `Open → Aborting` edge cannot differ. The fence never moves the admission count: a fenced session still holds its `mpu:` record and its staged bytes, and stays counted until the terminal delete. A `Completing` session is refused `OperationAborted`, and a `Completed` or absent one answers `NoSuchUpload`, with nothing written. Two Aborts racing for one session answer one fenced and one already aborting when the store reports both commits' outcomes; an Abort whose own commit's outcome was unknown cannot tell its fence from a rival's byte-identical one, so it answers fenced too, which is harmless, since the session was fenced once, with one obligation. A lost commit is judged from what the store holds, never inferred: a conflict no re-read explains (on TiKV, a lock another writer held) is retried within a bounded number of rounds, and an obligation key found taken is damage only if the session is still unchanged when read again. An Abort that ends while a fence of it may still land, or before a read could say whether one landed, ends with that unknown outcome: an error that names the upload id and classifies as indeterminate, never one that says nothing was written. It has no production caller until the S3 verb is wired (#668). The custodian consumes both modes of obligation: its retirement leg (`wyrd_custodian::retirement`) deletes the records a `retire:records:` obligation names (#1061), and for a `retire:bytes:` one writes an `orphan:` mark naming the obligation at every fragment position it owes before, in a later batch, deleting the records that named them (#1062), in bounded batches either way — and, before it walks the ledger, walks each `Aborting` or `Completed` session's own `sidx:` range the same way — keeping how far it has got inside an entry that names more positions than one batch marks in a bookmark of its own, `custodian:owned-walk:<id>` (the entry's key and a count), removed with that entry or with the session, and where its next page starts, once it has passed entries it holds, in a scan position of its own, `custodian:owned-scan:<id>` (the key of the last entry passed), removed when the walk is back at the head of the range or with the session — and then deletes the session itself: its `mpu:` record, its `slot:` records and its `seggrp:` marker unless a `seg:` record names the nonce, in one batch conditioned on the session's exact bytes that lowers `mpuctl`'s count by one, the only writer that does (#1013; a `Completed` session waits for its tombstone window, `W_tombstone`, two minutes from its publication stamp on the custodian's own clock, #1099) — and records how far it has got in an optional `cursor` field of the obligation, omitted until the drain first writes it, so no installer's bytes change, and every installer leaves room for it under the value ceiling (the runtime view's delete and reclamation section has the walk, and what holds an obligation). The custodian's multipart reaper (#625) writes them too: it moves an abandoned or over-age `Open@E` session to `Aborting@E+1` with its `{session, all}` obligation through the same `abort::fence_batch`, after reading `mpuctl`, the `mpu:` listing and the session's `slot:`, `psum:` and owned `sidx:` ranges, and keeps where its listing resumes, when one pass does not reach the end of it, in a position of its own, `custodian:reaper-cursor` (the last `mpu:` key a pass judged, prefixed `clean-lap:` while no pass since the head has ended, contended or held an upload, or empty for the head). No judgment, commit or drain reads it — the prefix only lets the pass that finishes a clean lap report that nothing is left — so a damaged value costs a lap, and one longer than a backend accepts as a key is replaced by the head rather than handed to the store. Nothing else writes or consumes them in production yet — the rest of the protocol (the gateway's fenced state transitions, staged publication) arrives with the later store round trips (#657–#658) and is specified in the proposal, not here. Because every transition it specifies is a compare-and-set on the record's exact bytes, the decoders enforce serialization identity now, before the protocol's writers exist to depend on it: the accepted set is exactly the encoder's image, byte for byte — an absent `content_type` is spelled only by omitting the field (the inode trio's omitted-when-absent rule), a noncanonical spelling of an accepted value (fields reordered, whitespace inserted) is a decode error rather than bytes a CAS could never match, and a part record's chunk values are read through a closed wire shape of their own, so an unknown or omitted chunk field is a decode error rather than a silent rewrite.
+ 
+ `UploadPart`'s staging half gives `slot:` and `sidx:` their first writer: `wyrd_core::multipart::stage::stage_part` (#932). It reserves one in-flight slot, a free index of the session's fixed slot range, under `require_absent` on that key with the session required `Open` on its exact bytes, so the cap is the key space and a slot a crashed or refused attempt leaves counts toward it until the session is reclaimed. It then streams the body into chunks and registers each chunk's owned `sidx:` entry, with the placement its fragments will go to, before any of those fragments is written. That intent batch requires the session `Open` on the bytes the attempt was fenced on, and the absence of a drain record for every server it names (`desired:dserver:<id>`, a key that now lives in core and that the custodian shares), so it fails once the session has left `Open` or a selected server's drain is recorded; a chunk is planned around draining servers and re-planned when a drain lands first, never refused for it. Each intent checks every lease of the attempt at its own clock reading before it is sent, and refuses a lapsed one rather than reviving it. For as long as the request runs, including while a body read or a fragment write is pending (on a timer the caller supplies), one batch moves the slot's lease and every owned lease forward together, half a lease TTL after the last such batch (#933). It rewrites the slot in the same batch as every owned lease it renews, under the session fence, so a reaper fence that pinned the slot bytes it judged cannot land over a request that has since renewed. That renewal never holds staging past a pending write's deadline or the body-idle bound: work that answers while it commits is taken, and the renewal is then awaited to its end; one still committing when such a deadline passes is reported as an unknown outcome. Every round of a renewal checks every lease at its own clock reading, so a lapsed lease is refused, never revived. A renewal that fails, or finds the session gone from `Open`, stops staging at once; if a fragment write is then still pending, or the chunk store could not verify one, the error that stops staging is classed indeterminate, carries the renewal's cause and any doubt about its own commit, and is never a plain refusal. No renewal batch can exceed the per-batch operation budget `B_ops`: a knob set whose largest part would need one fails the knob clamps, and staging refuses a request whose chunk bound would. The staged attempt gives the part commit one last renewal of the same kind, which succeeds only when its leases still cover a span the caller names, judged at a clock reading taken after its last commit returned. Every fragment write carries an authorization deadline measured from the clock reading taken before its chunk's intent was committed, and staging waits for the writes no longer than that deadline: a write still pending then, or one the chunk store could not verify, is counted neither written nor not written, the error that stops staging is classed indeterminate in either case, and whatever such a write leaves sits at a position the chunk's owned entry already names. Every body read is bounded too: a read the client leaves without a non-empty piece for the caller's idle bound stops staging, and a piece or end of body that staging only sees once the bound has passed counts as none. An outcome the store could not report is settled by re-reading the batch's own record, never guessed, and an ambiguous reserve retries only the index it may already hold, so no attempt ever holds two slots. Staging writes no `part:` or `psum:` record and releases nothing: it hands its attempt, with one complete chunk reference per chunk, to the part commit (#927). Its production caller is the S3 `UploadPart` verb, through `commit::upload_part` (#1194).
+ 
+@@ -275,7 +275,7 @@ The part commit, `wyrd_core::multipart::commit::commit_part` (#1027), gives `par
+ 
+ `CompleteMultipartUpload`'s fence phase writes `mpu:` too: `wyrd_core::multipart::complete::fence_complete` (#1007). It answers every state but `Open` from the decision-3 table and writes nothing: another publisher's `Completing` fence is refused `OperationAborted` and left untouched, and a `Completed` tombstone answers only an identical part list, with the publication it recorded. A request for another target than the session's own answers `NoSuchUpload`, and one whose clock source is not the session's is stopped before anything is written, so every stamp in a session comes from one clock. On `Open@E` it first checks the named list: part numbers strictly ascending, every part present in the session's `psum:` range with the named digest, and the bucket marker present. It also checks the two part-number sets the publication would store, each inside one obligation value: the named parts, and the session's other parts, which the list leaves out. Each must fit the store's value ceiling (`MAX_VALUE_BYTES`, measured as the stored `{"parts":…}` value, not the bare set), or the list is refused `SessionTooLarge` (#1011). Every isolated part number is a run of its own in that encoding, so only part numbers spread past S3's range (1 to 10,000) can cross it; inside that range the widest set is under 59 KB. A list that is already invalid is answered without a fence, and a session that has spent `MAX_COMPLETE_ATTEMPTS` fences is refused with nothing written. Otherwise one batch, conditioned on the exact bytes read, moves the session to `Completing@E+1` with the fence time, no segment written, a publish target of the session's own parent, name and new epoch, and one more attempt spent. Behind the fence the list is checked again, against the part set the fence froze, and that check is the one that decides: a part replaced between the two checks, a part added that carries a set past the value ceiling, or a bucket deleted, is a rejection. A rejected request releases its fence in one batch conditioned on the fence's own bytes, back to `Open@E+2` with the attempt given back, and then answers the rejection; so a client's mistake never spends the budget, and an `Open` session can always be fenced again. A valid request hands its caller the held fence (the frozen part summaries, the fence epoch, the bucket marker bytes read and the two part-set obligations measured against the ceiling) and publishes nothing itself: the verb below does. A lost commit is judged from what the store holds, within a bounded number of rounds for the fence and for the release. A commit whose outcome the store could not report is never taken as a conflict: the request reads the session again (#1010). A fence's bytes are fixed by the session read and the request's fence time, and a `Completing` record names no request, so two Completes that read the same `Open` session with the same time build the same fence; finding those bytes therefore never proves the fence is this request's, and the request ends in an error that names the upload and classifies as indeterminate, writing nothing more, which leaves a fence it did place to the reaper's rollback (#625). Finding the session `Open` and unchanged, the fence is sent again within the same round bound. Finding it `Open` again with an attempt spent since, the shape the reaper's rollback leaves, it answers `OperationAborted` and writes nothing: the rollback may have taken down this request's own fence, so its fence time may be the one the rollback found too old, and the client's retry brings a fresh one. An `Open` session with no attempt spent since is fenced again, since only a Complete that owned its fence gives the attempt back when it releases it. An outcome the store says may still be applied later is kept as a doubt until a read finds the session off the bytes it requires, as Abort keeps one, and while it is kept no answer is given from that `Open` session without a fence that lands first. A read after such an outcome that fails, or that finds a session record it cannot decode, settles nothing and ends the request in the indeterminate error. A release whose outcome the store could not report ends the request in the indeterminate error at once. A release that runs out of rounds or that the store refuses for good ends in an error that says the fence still stands, which the reaper's rollback (#625) then clears; neither is ever an answer. A store fault while checking behind the fence is never answered as a rejection, but it still tries one release, so a fault of the store's does not cost the client an attempt or a wait: the error keeps the fault and says the fence was taken down, or that it still stands if that release did not land. If that release finds another writer moved the session to a state with an answer of its own (an abort, a rival's fence, a tombstone, a removed record), the request gets that answer instead, and the fault is not reported. A release that conflicts and whose re-read fails says the fence's state is unknown, since nothing can tell. Its production caller is the S3 verb, through the verb below (#670).
+ 
+-The verb itself, `wyrd_core::multipart::complete::complete_upload` (#1008, #1009), runs that fence phase and then publishes the object. Behind its fence the verb reads each named part's `part:` record, which must agree with the summary the fence froze, and joins their chunk lists in part order. Publication goes through the staged-publication committer (#653). A list of at most `MAX_MAP_CHUNKS` (158) chunks is published as one flat root. A longer one is published segmented (#1009): the committer first writes the chunk list as `seg:` records under the session's segment-group nonce at the fence epoch, in batches sized to the transaction envelope, and each of those batches also moves the session's `segments_written` cursor, conditioned on the session's exact bytes at the cursor it starts from. The segment count is the committer's own, which wide chunk references can push above `⌈chunks / MAX_SEG_CHUNKS⌉`. Only once every record is read back does the flip publish a root that names them. The root flip is one batch, which pins the target's dirent and inode on both branches and writes version 1 for a free name or the re-read prior's version + 1. The same batch requires the session at the cursor the segment phase left (0 for a flat object), moves it to `Completed`, recording the inode, the version, the multipart ETag, the publication time and the list's fingerprint — the publication time being the session clock's reading the committer takes once every segment record is durable, immediately before it sends the flip, so a long segment phase spends none of the tombstone window that is measured from it (`0016:2520`, #1099); pins the `bucket:` marker at the exact bytes read behind the fence; and installs the flip's obligations, each under `require_absent`: `retire:records:` for the published parts only, `retire:bytes:` for frozen parts the list left out (their bytes, then their records), these two as the fence phase measured them against the value ceiling, and `retire:bytes:` for a superseded prior that names any chunk, so a zero-byte prior gets none. The root carries the multipart ETag, the session's content type and a `modified` ordered after the prior's. A round that loses (its flip, or one of its segment batches) is judged from what the store holds: a session another writer moved is answered from its new state; a bucket marker gone or changed releases the fence and answers `NoSuchBucket`; otherwise the dirent and inode are read again and the next round is sent with the version recomputed, from the cursor the session holds (a segment already written is read back, never written again), up to `R_PUBLISH` rounds, after which the fence is released and the request answers `OperationAborted`, so the client may retry without re-uploading. A round the store refuses for good is not retried: one release, then an error with that store error as its cause that says whether the fence was taken down. Every release goes from the cursor the session holds. A fence that wrote no segment is released with its attempt given back, so a failed flat publication spends nothing. A fence whose segment batch landed stays charged: its release keeps `attempts` as the fence set it and installs, under `require_absent`, a `retire:records:` obligation naming that attempt's segment group, so every `seg:` record a fence wrote is named either by the published root or by that obligation, and `MAX_COMPLETE_ATTEMPTS` bounds how many segment generations and obligations one session can leave. A round whose outcome the store could not report is never taken as a conflict either: the request reads the session again (#1010). Finding the `Completed` record one of its own flips put, it answers that the object is published, with that flip's publication; finding its fence at some segment cursor, it sends the next round from that cursor at the same epoch, so a segment already written is read back and never written again, and the round counts against `R_PUBLISH`; finding any other state, it answers from that state as after a lost round, so a session the reaper rolled back to `Open` answers `OperationAborted` and the client's retry is the fresh Complete (this call does not fence again, since its fence time is the one the rollback found too old). An outcome the store says may still be applied later is kept as a doubt until a read finds the session past the bytes that batch requires; while it is kept the request sends no release, so whatever would release the fence (the bucket marker gone, the rounds spent, a fault) ends it in the indeterminate error instead and the fence is left to that batch or to the reaper. A read of the session after an unknown outcome that fails, or that finds a record it cannot decode, also ends the request in that error, never in an answer. For a round that had segment batches to send, the error says it was one of them or the flip, since the committer does not say which. The S3 front door's CompleteMultipartUpload calls it (#670; section 6.7), on a task of its own that a dropped request never cancels.
++The verb itself, `wyrd_core::multipart::complete::complete_upload` (#1008, #1009), runs that fence phase and then publishes the object. Behind its fence the verb reads each named part's `part:` record, which must agree with the summary the fence froze, and joins their chunk lists in part order. Publication goes through the staged-publication committer (#653). A list of at most `MAX_MAP_CHUNKS` (158) chunks is published as one flat root. A longer one is published segmented (#1009): the committer first writes the chunk list as `seg:` records under the session's segment-group nonce at the fence epoch, in batches sized to the transaction envelope, and each of those batches also moves the session's `segments_written` cursor, conditioned on the session's exact bytes at the cursor it starts from. The segment count is the committer's own, which wide chunk references can push above `⌈chunks / MAX_SEG_CHUNKS⌉`. Only once every record is read back does the flip publish a root that names them. The root flip is one batch, which pins the target's dirent and inode on both branches and writes version 1 for a free name or the re-read prior's version + 1. The same batch requires the session at the cursor the segment phase left (0 for a flat object), moves it to `Completed`, recording the inode, the version, the multipart ETag, the publication time and the list's fingerprint — the publication time being the session clock's reading the committer takes once every segment record is durable, immediately before it sends the flip, so a long segment phase spends none of the tombstone window that is measured from it (`0016:2520`, #1099); pins the `bucket:` marker at the exact bytes read behind the fence; and installs the flip's obligations, each under `require_absent`: `retire:records:` for the published parts only, `retire:bytes:` for frozen parts the list left out (their bytes, then their records), these two as the fence phase measured them against the value ceiling, and `retire:bytes:` for a superseded prior that names any chunk, so a zero-byte prior gets none — a flat prior whose chunk list is too long for one obligation has the list written out as `seg:` records in the same flip, under a group named by a digest of that version and its chunk list, which the obligation then names (#1180; a delete and an overwrite do the same, section 6.7). The root carries the multipart ETag, the session's content type and a `modified` ordered after the prior's. A round that loses (its flip, or one of its segment batches) is judged from what the store holds: a session another writer moved is answered from its new state; a bucket marker gone or changed releases the fence and answers `NoSuchBucket`; otherwise the dirent and inode are read again and the next round is sent with the version recomputed, from the cursor the session holds (a segment already written is read back, never written again), up to `R_PUBLISH` rounds, after which the fence is released and the request answers `OperationAborted`, so the client may retry without re-uploading. A round the store refuses for good is not retried: one release, then an error with that store error as its cause that says whether the fence was taken down. Every release goes from the cursor the session holds. A fence that wrote no segment is released with its attempt given back, so a failed flat publication spends nothing. A fence whose segment batch landed stays charged: its release keeps `attempts` as the fence set it and installs, under `require_absent`, a `retire:records:` obligation naming that attempt's segment group, so every `seg:` record a fence wrote is named either by the published root or by that obligation, and `MAX_COMPLETE_ATTEMPTS` bounds how many segment generations and obligations one session can leave. A round whose outcome the store could not report is never taken as a conflict either: the request reads the session again (#1010). Finding the `Completed` record one of its own flips put, it answers that the object is published, with that flip's publication; finding its fence at some segment cursor, it sends the next round from that cursor at the same epoch, so a segment already written is read back and never written again, and the round counts against `R_PUBLISH`; finding any other state, it answers from that state as after a lost round, so a session the reaper rolled back to `Open` answers `OperationAborted` and the client's retry is the fresh Complete (this call does not fence again, since its fence time is the one the rollback found too old). An outcome the store says may still be applied later is kept as a doubt until a read finds the session past the bytes that batch requires; while it is kept the request sends no release, so whatever would release the fence (the bucket marker gone, the rounds spent, a fault) ends it in the indeterminate error instead and the fence is left to that batch or to the reaper. A read of the session after an unknown outcome that fails, or that finds a record it cannot decode, also ends the request in that error, never in an answer. For a round that had segment batches to send, the error says it was one of them or the flip, since the committer does not say which. The S3 front door's CompleteMultipartUpload calls it (#670; section 6.7), on a task of its own that a dropped request never cancels.
+ 
+ The custodian keeps one more kind of record beside its `orphan:` ledger, outside the multipart protocol: the **settlement record** `vacated:<dserver>:<chunk>:<index>` (`wyrd_core::metadata::VACATED_PREFIX`, #1311), one for each position a committed repair or evacuation moved a fragment away from while nobody could read the `orphan:` mark there, because it does not decode or the store refused to return it. Its value is the mark that move would have written, in the ledger's own codec. The movers write it in the commit that repoints the placement; the commit that settles the mark, the move's own next one or a GC pass's, deletes it, and so does the pre-mark of any move that takes the position again. Its presence, whatever its value, keeps GC from deleting the fragment (the runtime view's reclamation steps). A custodian older than the record neither reads nor deletes one, so none may run on a store that may hold one (section 8.7).
+ 
+diff --git a/docs/design/architecture/06-runtime-view.md b/docs/design/architecture/06-runtime-view.md
+index 2540f88..000d166 100644
+--- a/docs/design/architecture/06-runtime-view.md
++++ b/docs/design/architecture/06-runtime-view.md
+@@ -91,11 +91,11 @@ Delete is a commit-point operation too, and its cost is paid lazily, off the cri
+ 
+    Bytes a multipart upload has staged but not yet published — the fragments its committed parts and its in-flight staging entries name — are protected as a class of their own, apart from committed references: GC never reclaims a staged fragment, and the post-restore pass never marks one, whatever state the upload is in. Both passes read each upload's staging entries, then its committed parts, and only then the committed objects, so a part commit or a publication that lands while they read leaves every chunk visible in at least one of the three. The upload records are read a page at a time — the list of uploads, then each upload's own records — never in one listing of a whole namespace. A staged record a pass cannot read at all stops it from reclaiming or marking anything until the record is repaired, and the post-restore pass names that record in its report; a staged record a pass can read but not trust holds only that chunk's fragments; and a store fault while reading staged records fails the pass. The post-restore pass protects the upload records already written when it reads them; it is run with writers stopped. The drain-status query reads these records too, and counts a staged fragment as held: a drain is reported finished only once no byte that can still become referenced is left on the server — neither one a committed object places there nor one an upload has staged there — because telling an operator a server is safe to wipe while a live upload's bytes sit on it is the same permanent loss as deleting them. That answer covers the records the query read; keeping an upload from staging a new byte onto a server after its drain was requested is a precondition on the upload's own staging write, which no writer carries yet because none exists. A staged record that query cannot read, or can read but not trust, blocks every drain the same way an unreadable or untrustworthy committed record does, and is named in the answer. The evacuation loop is the other side of that: it moves committed content only and never rewrites an upload's own records, so a server holding only staged bytes has nothing for it to move and waits instead for those uploads to finish, abort or be reaped. Scrub reads committed references and, of an upload's own records, its committed parts alone — never its in-flight staging entries, since checking a fragment needs the committed scheme a part record carries; it too reads the committed parts before the committed objects, so a chunk a publication hands over mid-pass is still checked instead of certified unread. Once a committed object names a chunk, scrub checks the chunk where that object places it, not where the upload's part record does: the part record stays until the upload's records are retired and is not updated when the repair loop moves a fragment, so the position it names may hold nothing, and checking it there would have scrub queue, every pass, a repair the repair loop finds nothing to do for and drains. A part record scrub can read but whose placement it cannot trust is named, and for a chunk no committed object names it stops scrub from reporting the store checked, since that chunk was not. The repair loop settles an obligation for a chunk a committed object names against that object alone, as it always has, whatever a leftover part record says. For a chunk no committed object names, it reads the staged classes first, so a publication landing mid-pass is seen in at least one of them. While the upload is still open, a chunk its committed part names is repaired like a committed one — its obligation drained as a duplicate finding if nothing is missing — by a move that strands nothing it writes. The pass rebuilds the missing fragment and chooses a destination in a free failure domain, on a server of its fleet that carries no drain or decommission record of any value; it marks the destination position before writing there, with a fresh mark stamped from the reconstruction clock whatever mark was there before; it authorizes the writes only while that mark is younger than the longest a mover may take between marking a position and authorizing the write into it, and sends all of one move's writes together, each with a deadline the mark's stamp fixes, which the D server refuses to accept at or after — so one slow write never uses up the time another has, and a chunk missing several fragments is repaired in one pass when every write lands in time; and it then adopts the fragment in one commit, conditioned on the upload's record, the part record, the destination's mark and the absence of a drain record on the destination, which repoints the part record, removes the destination's mark, marks the position it vacates and removes the obligation. If anything changed in between — the upload fenced by a complete, an abort or a reaper, the part record rewritten, a drain recorded, GC deciding to reclaim the mark — or the D server refused the write or could not confirm it landed in time, nothing is adopted: the part record is left as it was, the destination's mark stays over whatever was written, for GC to reclaim after its grace, and the obligation stays queued. A position whose mark GC is already reclaiming, or whose mark cannot be read, is never written, and rules out only that position, not its server; a vacated position whose mark cannot be read, or an upload record that cannot be read, withholds the repair before anything is written and is named for an operator. The pass keeps the obligation, and does not report the pass finished, while the chunk is named only by an in-flight staging entry, while its upload has left the open state — the repair is retried once the chunk is published — or while an upload record holds it with a placement that cannot be used. A destination mark a stopped move leaves with no fragment beneath it names the move that wrote it, so GC's sweep of such records leaves it in place, as it leaves every record that names its event. One case is bounded rather than prevented: if the published object is deleted or overwritten before the upload's records are retired, after the repair loop moved one of its fragments, the leftover part record again names the chunk with no committed object to overrule it, at a position that now holds nothing, so scrub queues the chunk and the repair loop keeps it, every pass, until the drain that retires the upload's records deletes the part record.
+ 
+-   Work too large for the batch that creates it — the records a multipart publication leaves behind, a rolled-back completion attempt's segments — is recorded as a **retirement obligation**: one small record installed in that same batch, which the custodian drains afterwards, a bounded batch at a time, as part of every repair-loop pass. A pass looks at a fixed number of obligations, reads a fixed number of pages and commits a fixed number of batches, whatever the size of the ledger. It resumes after the last obligation the previous pass looked at and returns to the start once it reaches the end, keeping where to resume in one small record of its own, as GC's walk does; an obligation the drain cannot work on still counts against the pass, so a run of them delays the rest by at most a lap and never blocks them. Each batch deletes the next records the obligation names and writes the obligation back with its progress — a cursor kept inside the obligation itself, the batch conditioned on the obligation's exact stored bytes, so two drainers can never both advance it — and the batch that deletes the last record deletes the obligation with it. An obligation comes in one of two modes, named in its key. The first owes records whose bytes something else still protects — the published parts' records, whose bytes the published object now names, and a rolled-back attempt's segments, whose bytes the upload's own parts still name — and its drain only deletes, never writing a grace record. An attempt's segments are found by reading its range, since the obligation names the attempt and not how many segments it wrote, and they count as done only when the store says no segment follows the batch — a page the store returns shorter than asked is never taken for the end — and a read of the whole range from its start finds none left. An obligation the drain cannot act on — one that does not decode, one the store refuses to return as past the value ceiling, one whose progress would no longer fit the store's value ceiling, one whose recorded progress disagrees with what the range holds, one whose batch the store refused — is left exactly as it is and named to the operator, and the drain goes on to the next. A pass reports nothing left to do only when it read the whole ledger, from its start to its end, and found no obligation in it; one that resumed part-way, or left an obligation unfinished, says so and the next pass goes on. Every obligation is installed with room left for its cursor under the value ceiling, so one written by this build always fits. The cursor is a field an older build does not know: downgrading past it loses no data, since GC protects by an obligation's presence and never decodes one, but the older post-restore pass reports an obligation carrying a cursor as unreadable.
++   Work too large for the batch that creates it — the records a multipart publication leaves behind, a rolled-back completion attempt's segments — is recorded as a **retirement obligation**: one small record installed in that same batch, which the custodian drains afterwards, a bounded batch at a time, as part of every repair-loop pass. A pass looks at a fixed number of obligations, reads a fixed number of pages and commits a fixed number of batches, whatever the size of the ledger. It resumes after the last obligation the previous pass looked at and returns to the start once it reaches the end, keeping where to resume in one small record of its own, as GC's walk does; an obligation the drain cannot work on still counts against the pass, so a run of them delays the rest by at most a lap and never blocks them. Each batch deletes the next records the obligation names and writes the obligation back with its progress — a cursor kept inside the obligation itself, the batch conditioned on the obligation's exact stored bytes, so two drainers can never both advance it — and the batch that deletes the last record deletes the obligation with it. An obligation comes in one of two modes, named in its key. The first owes records whose bytes something else still protects — the published parts' records, whose bytes the published object now names, and a rolled-back attempt's segments, whose bytes the upload's own parts still name — and its drain only deletes, never writing a grace record. An attempt's segments are found by reading its range, since the obligation names the attempt and not how many segments it wrote, and they count as done only when the store says no segment follows the batch — a page the store returns shorter than asked is never taken for the end — and a read of the whole range from its start finds none left. An obligation the drain cannot act on — one that does not decode, one the store refuses to return as past the value ceiling, one whose progress would no longer fit the store's value ceiling, one whose recorded progress disagrees with what the range holds, one whose batch the store refused — is left exactly as it is and named to the operator, and the drain goes on to the next. A pass reports nothing left to do only when it read the whole ledger, from its start to its end, and found no obligation in it; one that resumed part-way, or left an obligation unfinished, says so and the next pass goes on. An obligation is installed with room left for its cursor under the value ceiling, so one written by this build fits, with one exception: the chunk list of a single multipart part is not measured, and can be too long under an erasure scheme with many more fragments a chunk than the default RS(6,3). The cursor is a field an older build does not know: downgrading past it loses no data, since GC protects by an obligation's presence and never decodes one, but the older post-restore pass reports an obligation carrying a cursor as unreadable.
+ 
+    The second mode owes **bytes** nothing will name once the obligation is gone — an aborted upload's parts and staged residue, the parts a completion left unnamed, a re-uploaded or losing part's chunks, a superseded or deleted generation's chunks or segments — and its drain **writes the grace record of every fragment position before it deletes the record that named it**, in an earlier commit, never the same one; a row whose bytes no record names goes with its last grace record. Each grace record names the obligation that wrote it, and GC leaves a fragment alone while that obligation is present, so the grace window of drained bytes **starts at the drain**: each batch is stamped with the repair loop's own clock, read for that batch once its obligation is in hand, never the pass's earlier reading, so an obligation installed while the pass ran gets grace records no older than itself. A record already naming this obligation is left as it is; one naming another event, or none, is replaced under a condition on its exact value; an absent one is written under a condition that it is still absent. A record GC has moved to *reclaiming* is never replaced, whatever it names: where no record the drain keeps names its position, GC destroys the fragment and deletes the record itself, and the drain writes a fresh one after, which GC's sweep of records with no fragment beneath them deletes once the obligation is gone and the late-write deadline has passed — as it does every grace record the drain wrote over a position with no fragment; where an upload part the drain still keeps names it, GC never moves (the upload's own protection outranks the record) and the drain does not either — the obligation is held, named to the operator as needing a human, and only an operator's repair moves it. A segmented generation's segments are read when the drain reaches them, so a fragment a repair moved before the supersede is marked where it now is. The drain checks every placement before it marks from it and holds an upload part whose placement is not one server per fragment, deleting nothing under it — unless the upload was aborted, when the part is retired by chunk id as described below; it holds an obligation whose record it was part-way through marking is gone when it returns, since nothing is left to name the rest of that record's positions; it waits on an ended upload's obligation while the upload still owns staged residue, which the upload's own teardown below empties first; and it deletes no part of an upload whose rolled-back attempt still has segments owed, so the post-restore check never reads an honest half-drained state as damage. Each batch reads and writes at most a fixed number of grace records and records, whatever the size of the obligation.
+ 
+-   A gateway **delete or overwrite** installs such a generation obligation in its own commit, in place of its grace records, when those would not fit one batch — counted as every batch is counted: each precondition, write and delete the commit carries, its own checks and an overwrite's write-lease checks included, against both the operation and the byte budget — and for every segmented object, whose segments no single commit can mark. It does so only while the orphan-identity marker below is valid, and conditions the commit on the marker and the restore-fence record exactly as it read them, so a restore landing in between makes the commit lose and change nothing. With no valid marker it does what it always did: grace records in the commit for a flat object, however many, and a refusal for a segmented one. The commit that installs the obligation is counted the same way and held to the same budget: an overwrite whose own write-lease checks — one for each chunk of the new version — leave no room for the obligation and its conditions is refused with an error that gives the commit's size, and nothing is written; a new version with fewer chunks fits. Before it removes the object it proves the obligation names everything the object named, in a form the drain can finish: every segment record the object's root lists is present and matches what the root says of it — the reader's own completeness check — and every chunk's placement has exactly one server per fragment, or none, for an object written before placement was recorded (fragment *i* is then on server *i*, the rule every reader applies). An object that fails is refused with an error naming the damage — the missing segment, or the chunk and its placement — and nothing is written, since an obligation over it would drain across the missing record and report itself finished, or be held for good, while the root that showed the damage was gone; a human repairs the object first. A multipart completion that would supersede such an object makes the same check when it reads its target, and stops the same way: it publishes nothing, installs no obligation, and releases its fence, leaving the upload open for a retry.
++   A gateway **delete or overwrite** installs such a generation obligation in its own commit, in place of its grace records, when those would not fit one batch — counted as every batch is counted: each precondition, write and delete the commit carries, its own checks and an overwrite's write-lease checks included, against both the operation and the byte budget — and for every segmented object, whose segments no single commit can mark. It does so only while the orphan-identity marker below is valid, and conditions the commit on the marker and the restore-fence record exactly as it read them, so a restore landing in between makes the commit lose and change nothing. A flat object's obligation repeats the object's chunk list, and it is held to a slightly lower length than the object's own record may have, so that the drain can always write its position back into it. When the list is too long for that, the same commit writes the list out as segment records of a group that belongs to the removed object alone, and the obligation names that group; the drain marks and deletes those records as it does a segmented object's. The group is named by a digest of the version and its chunk list, not by the inode and version alone: an inode id can be handed out again, and a drain still working from the first object's obligation must not match the second's. So the length of a flat object's record never keeps the object from being deleted, overwritten or replaced by a multipart completion: the longest list adds at most twenty such records to the commit. With no valid marker it does what it always did: grace records in the commit for a flat object, however many, and a refusal for a segmented one. The commit that installs the obligation is counted the same way and held to the same budget: an overwrite whose own write-lease checks — one for each chunk of the new version — leave no room for the obligation and its conditions is refused with an error that gives the commit's size, and nothing is written; a new version with fewer chunks fits. Before it removes the object it proves the obligation names everything the object named, in a form the drain can finish: every segment record the object's root lists is present and matches what the root says of it — the reader's own completeness check — and every chunk's placement has exactly one server per fragment, or none, for an object written before placement was recorded (fragment *i* is then on server *i*, the rule every reader applies). An object that fails is refused with an error naming the damage — the missing segment, or the chunk and its placement — and nothing is written, since an obligation over it would drain across the missing record and report itself finished, or be held for good, while the root that showed the damage was gone; a human repairs the object first. A multipart completion that would supersede such an object makes the same check when it reads its target, and stops the same way: it publishes nothing, installs no obligation, and releases its fence, leaving the upload open for a retry.
+ 
+    GC trusts a grace record to name the event that last unreferenced its fragment only once the **orphan-identity cleanup** has proved that every record does (proposal 0016 decision 4). A stale record — older than its fragment's latest unreference, as a restored image, an older custodian or a move can leave — would otherwise be judged by its old stamp: a multipart completion supersedes a generation by installing one obligation and writes no grace records of its own, so a superseded fragment could go inside the grace a reader of it is owed. Until a small **completion marker** (`custodian:orphan-identity-marker`) says the cleanup has finished, GC **reclaims no marked fragment at all**, and it starts again only one grace window after the instant the marker records; unmarked fragments and the sweep of records with no fragment beneath them are as before. The cleanup runs last in every repair-loop pass that has a fleet, whatever the reaper answered, and not in the pass without one. It walks the ledger in GC's windows, keeping where it stopped in one more record (`custodian:orphan-identity-lap`), and judges each window against one fresh reading of the staged, committed and obligation records taken in that same pass: a stale record on a position a committed object or a pending obligation still names is deleted, under a condition on the exact bytes of everything it was judged by, so the drain or a later unreference writes the true one; a record nothing names is left as GC's ordinary input. Neither of the cleanup's own records is under a prefix GC or any reference scan reads. Its cost is a matter of the store's size, not a fixed number of passes: a lap that meets nothing blocking writes the marker within ⌈L / (W − a)⌉ + 1 passes, for a ledger of L records, a window of W = 65,536 and a records added ahead of the walk per pass — a ledger smaller than one window takes at most two — and each pass while a lap is under way reads every staged, committed and obligation record once more, about what one GC pass reads. That bound holds only while a stays below W: while deletes and overwrites add 65,536 or more grace records ahead of the walk every pass, the lap does not reach the ledger's end and marked reclamation stays stopped; it resumes on its own, with no human, once that rate falls below W. Once the marker is in place a pass reads the marker and the fence record and nothing else. The instant the marker records is read from the repair loop's clock after the lap's last reading of the staged, committed and obligation records — never the instant the pass began with, which a supersede the lap went on to see can be younger than. The marker is not written while the walk meets a *reclaiming* record under a live reference, a record — fresh or stale — on a position an upload's staged record still names, a placement it cannot trust, or a reference record it cannot read: each is named to the operator, the next lap starts again from the start of the ledger, and marked reclamation stays stopped until the cause is gone — the staged record retired, as the next paragraph says of each kind, or a human's repair. A restore brings back an old marker, but every post-restore pass opens a new fence generation and a marker is valid only under the generation it was written in, so after a restore marked reclamation stops again until the cleanup has walked the restored ledger and one more grace window has passed; this relies on the post-restore pass running after metadata is restored, as the restore procedure requires. A lap writes its record before it judges anything, and every deletion, position and marker it commits requires that record exactly as written; no restored image holds it, so a restore landing while a pass is under way makes that pass write nothing — a second restore of the same backup included, though it writes the same fence generation as the first. Each lap's record also carries an identity of its own, drawn when the lap begins from neither the store nor the clock, so a lap begun again after such a restore differs from the earlier one even in the same millisecond, and a pass still under way from the earlier lap writes nothing into it. A lap record or a marker the lap cannot use — damaged, or past the value ceiling, so that the store refuses to return it — is a lost position, never evidence, and a new lap from the start of the ledger replaces it. A refused value gives the commit that replaces it no bytes to require, so that one commit does not notice a restore landing between the pass's first reads and itself when the backup holds the same fence record and marker, just as it does not when neither store holds a lap record. It carries nothing judged: everything the lap judges, deletes or certifies is read after it, from the restored store. From then on the rule above holds unchanged, and of two passes that replaced one refused record only the later one's record stands, so the other writes nothing more. A marker whose recorded instant is ahead of the repair loop's clock by more than the clock-skew budget — the clock ran ahead when the marker was written and was set back since — is named to the operator and the ledger is walked again, so marked reclamation resumes one grace window after the new marker rather than once the clock catches up. The marker is proved once and never checked again: once it is in place nothing walks the ledger until a restore, so it stays true only while no writer leaves a grace record on a position a record still names — except a teardown's own, written in a commit before the one that deletes the record it owes. Every writer keeps that rule today: a delete or overwrite at the gateway writes its grace records in the commit that stops naming the positions, or — past one batch, or over a segmented object — writes none, only its obligation; a multipart completion's supersede writes none, only its obligation; the drain above, and the teardown of a session's staged residue, write theirs before the commit that deletes the record; a repair or an evacuation marks only a destination its placement does not name, clears the grace record on one it does (a fragment rebuilt in place, the repair of a still-open upload's part included), and marks a vacated position in the commit that stops naming it, or, when nobody could read the mark there, in one after it that requires the position's settlement record, which any later move deletes before a placement can name the position again (a custodian older than that record would not, which is one reason none may run on a store that may hold one: section 8.7); and GC marks a record *reclaiming* only on a position its own pass found unnamed. The one exception is a chunk two upload parts name, an inconsistent record the repair already reports for a human. Under the opt-in `--gc-expired-pending`, GC's expired-lease arm reclaims nothing while any obligation that owes bytes is present. The fragments a routed delete or overwrite, a completion's supersede, or a stale record the cleanup deleted leave without a grace record until the drain reaches them are unreferenced and unmarked, and an expired write lease on their chunk is no evidence their grace has run; while one such obligation is in the ledger, GC cannot tell those fragments from unrelated expired-lease garbage, so all of it waits, and the first pass that finds no such obligation reclaims the garbage as before. That is judged afresh every pass, so an obligation held for good — the reaper refusing the stored budget profile, or a drain hold that needs a human — holds unrelated expired-lease garbage for exactly as long, and the operator ends it by clearing that hold (the profile, or the record the drain names), after which the drain finishes and the next pass reclaims. The cost falls only on the opt-in: by default GC never reclaims expired-lease garbage at all. One limit is known: the walk trusts a stored position that is a well-formed ledger key: one that is well-formed but wrong — past records the walk has not judged — is not detected.
+ 
