@@ -3861,3 +3861,107 @@ getwyrd/wyrd-pdca:
 - **#398, if live routing is turned on:** no round is rebuilt when every open finding needs the human. Revisit it if
   a defect that one more round would have found is accepted.
 - **#399, once closed:** no reviewer says that the brief's prior-art search misses a changed path.
+
+# Act review — 2026-12-28 — cycles considered: 562, 972, 974, 1105, 1173, 1180, 1181, 1182, 1183, 1274, 1288, 1328, 1329 (with Eduard Ralph in session)
+
+> All 13 were signed off merged-wider on 2026-12-28 (date in §9). 1182 and 1329 were closed without a
+> patch. The index holds 258; the other 245 were reviewed before. No disposition is re-decided. The
+> session ran on 2026-12-31.
+
+## What the records exposed
+
+**The reviewer's prior-art question caused most of the waste: it started 5 of 35 automatic rebuilds alone,
+and it kept the mutation gate from running on five final patches. The fix is merged upstream but not
+released. One new gate issue came out of this review; nothing was changed here.**
+
+- **Prior art, on the T4 row, counts as builder work (562, 974, 1180, 1288, 1328).** Five rebuilds had
+  nothing else to fix: 1180 round 4, 1288 round 4, 562 round 3, 974 round 2, 1328 round 5. The rounds
+  they started used about 444,000 output tokens. On T5 the same question waits for the human.
+- **It also blocked C5-mutants on the final patch (562, 1180, 1181, 1274, 1328).** The row runs only when no
+  builder item is open, and the prior-art question was the only one. Checked with the driver's own
+  classifier on copies of the bundles. **Correction to the 2026-12-27 review:** it listed 281 as "by
+  design"; 281 has this cause too. 289, 1282 and 1327 had other builder items open.
+- **What `mutants-pr` on GitHub showed for those five:** no mutant missed on 562, 1180, 1181 and 1274.
+  For 1328 the step was killed (exit 137) before it logged a result, and the job still shows as passed.
+- **Live triage would have stopped 15 of the 35 rebuilds.** After 3 of them the next round listed P0 to P2
+  findings. Over all 84 scored so far: 29 stopped, 8 followed by such findings.
+- **C4-diff-cov gave two misleading results.** For 1173 it did not run a test file the patch changed; for
+  1183, a patch of tests only, it reported a broken measurement.
+- **The size count treats documents as production logic.** This inflates the outcome figures: 1180 has 52 KB
+  of production Rust and 72 KB of documents, counted as 124 KB of logic. 1181's oversize warning for 15
+  production files counted five documents.
+- **C5-mutants timed out twice on 1288,** while compiling `wyrd-server` in the test step: wyrd#1317.
+- **No action:** C4-ci took over its 10-minute advisory budget in 8 cycles, by at most 83 s. Its timeout is
+  30 minutes.
+
+## Process deltas
+
+**None applied**, because Act only files issues (decided 2026-12-27).
+
+1. Gate: getwyrd/wyrd-pdca#402 (https://github.com/getwyrd/wyrd-pdca/issues/402): C4-diff-cov runs changed
+   test files too, and passes a test-only patch (`engine/scripts/run-diff-cov.sh`).
+
+**Considered and not filed:** a local rule that the reviewer raises prior art only on T5
+(`.claude/agents/reviewer.md:168`). Eduard Ralph asked for a check first, and the need is already covered:
+eduralph/pdca-harness#575, fixed by #1286 (merged 2026-12-25, planned for 0.61.0), and
+getwyrd/wyrd-pdca#399. The same local rule was turned down on 2026-12-24.
+
+## Follow-ups routed
+
+- **getwyrd/wyrd, new issues:**
+  - From 1105: #1419 (https://github.com/getwyrd/wyrd/issues/1419), an S3 refusal during an upload loses its
+    error code.
+  - From 1180: #1420 (https://github.com/getwyrd/wyrd/issues/1420), records without placement cannot be
+    overwritten; #1421 (https://github.com/getwyrd/wyrd/issues/1421), a part's retirement record is not
+    measured.
+  - From 1181: #1422 (https://github.com/getwyrd/wyrd/issues/1422), threat-model exception, comments, a test
+    gap and a release note.
+  - From 1274: #1423 (https://github.com/getwyrd/wyrd/issues/1423), `wyrd get` and the S3 role can hang;
+    #1424 (https://github.com/getwyrd/wyrd/issues/1424), a doc and a missing test.
+  - From 1288: #1425 (https://github.com/getwyrd/wyrd/issues/1425), the wait for the cleanup has no limit of
+    its own.
+  - From 1328: #1426 (https://github.com/getwyrd/wyrd/issues/1426), a shorter page instead of a 500.
+  - From 562: #1427 (https://github.com/getwyrd/wyrd/issues/1427), slow name lookups stop the start; #1428
+    (https://github.com/getwyrd/wyrd/issues/1428), health checks side by side.
+  - Small leftovers: #1429 (https://github.com/getwyrd/wyrd/issues/1429) from 972 and 1105, #1430
+    (https://github.com/getwyrd/wyrd/issues/1430) from 974, #1431
+    (https://github.com/getwyrd/wyrd/issues/1431) from 1183.
+  - From the CI of PR #1408: #1432 (https://github.com/getwyrd/wyrd/issues/1432), a flaky test.
+- **Comments with this review's numbers:** getwyrd/wyrd-pdca#399
+  (https://github.com/getwyrd/wyrd-pdca/issues/399#issuecomment-8251057301), #398
+  (https://github.com/getwyrd/wyrd-pdca/issues/398#issuecomment-8251057813), #310
+  (https://github.com/getwyrd/wyrd-pdca/issues/310#issuecomment-8251058157), and getwyrd/wyrd#1317
+  (https://github.com/getwyrd/wyrd/issues/1317#issuecomment-8251058495).
+- **Open Act item. Owner: Eduard Ralph. Next step:** install pdca-harness 0.61.0 once it is out, then close
+  getwyrd/wyrd-pdca#399. Until then the prior-art rebuilds go on.
+- **Open Act item. Owner: Eduard Ralph. Next step:** re-run the failed `rust` job on PR #1408 (wyrd#1432).
+- **Open Act item. Owner: Eduard Ralph. Next step:** keep getwyrd/wyrd#1182 open until PR #1414 has merged;
+  that PR carries its documentation fix.
+- **Open Act item. Owner: Eduard Ralph. Next step:** before closing getwyrd/wyrd#1329, decide whether points
+  5 and 6 of ADR-0051, which have no clause in the shared test suite, need an issue.
+- **Open Act item (carried). Owner: Eduard Ralph. Next step:** schedule getwyrd/wyrd-pdca#397, #398 and #399.
+- **Open Act item (carried). Owner: Eduard Ralph. Next step:** put the re-gate results on
+  getwyrd/wyrd-pdca#384.
+- **Open Act item (carried, smaller). Owner: Eduard Ralph. Next step:** decide whether to add 766's case to
+  getwyrd/wyrd-pdca#282. The size figures are now on #310.
+- **Open Act item (carried). Owner: Eduard Ralph. Next step:** decide whether getwyrd/wyrd#1237 needs
+  scheduling. It is open with no milestone.
+
+## Effect checks from earlier reviews
+
+- **#397, #398, #399:** all open, so their checks do not apply yet.
+- **pdca-harness#575:** closed, but its fix is not in a release, so the rebuilds went on.
+- **wyrd#1317:** open, with two new timeouts (1288).
+- **#384 (re-gate between waves):** ran four more times from 2026-12-29 to 2026-12-31, all green: 590 s, 551 s,
+  534 s and 534 s.
+- **Coverage of reviews:** met. All 13 cycles that no earlier entry covered are listed above.
+- **Not checked:** the red count, and the size check at sign-off.
+
+## How effectiveness will be judged
+
+- **0.61.0, once installed:** no automatic rebuild has only the prior-art question to fix, and C5-mutants runs
+  on every final patch that has no other builder item open.
+- **#402, once closed:** no sign-off has to explain a C4-diff-cov result caused by a test file that was not run
+  or by a patch without production changes.
+- **#310:** once documents are counted apart, compare the sizer's first estimate at Plan with production code
+  only.
