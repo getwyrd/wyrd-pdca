@@ -871,6 +871,16 @@ class LiveFollowUps(_LiveBase):
             self.assertNotIn("[x](", text)
             text.encode("utf-8")
 
+    def test_an_ai_decision_is_carried_as_written(self) -> None:  # #351
+        from pdca_harness import autoiterate
+        decision = "--retry, not a | b; keep max_len < 8 and Vec[u8](x)"
+        self._triage([_f("DESIGN", "P2", summary="flag", decision=decision)])
+        self.cfg.finding_triage_route = "live"
+        self.assertTrue(self._iterate()[0])
+        for text in (autoiterate.deferred(self.d)[0],
+                     (self.d / "signoff-decision").read_text(encoding="utf-8")):
+            self.assertIn("--retry, not a | b; keep max_len < 8", text)
+
     def test_an_undecided_minor_design_finding_goes_to_the_human(self) -> None:  # #344
         from pdca_harness import autoiterate
         r = ft.route([_f("DESIGN", "P2", decision="  ")], [])

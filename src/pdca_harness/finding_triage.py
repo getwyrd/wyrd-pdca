@@ -630,11 +630,18 @@ def live_record(d: Path, cfg: Config) -> dict | None:
         return None
 
 
-# Model text written into live artifacts (the §9 / brief carry-forward, the deferred ledger,
-# §6) goes through :func:`_inert`, as §5 does: it cannot hide later rows behind an HTML
-# comment, and an unpaired surrogate cannot make the write raise (wyrd-pdca#340, #355). It
-# is never clipped: a condition or a reason cut off a decision would be lost to both the
-# builder and the human (wyrd-pdca#347, #351).
+def _literal(text: object) -> str:
+    """Model text for the live artifacts (the §9 / brief carry-forward, the deferred ledger,
+    §6): one line, valid UTF-8 (an unpaired surrogate cannot make a write raise), no HTML
+    tag or comment that would hide later rows, no link or image (wyrd-pdca#340, #355).
+    Unlike :func:`_inert`, made for the §5 table, it keeps what the text says: these
+    carry decisions the builder applies, so ``--retry`` and ``a | b`` stay as written. It is
+    never clipped: a condition or a reason cut off a decision would be lost to both the
+    builder and the human (wyrd-pdca#347, #351)."""
+    s = " ".join(str(text or "").encode("utf-8", "replace").decode("utf-8").split())
+    return re.sub(r"<(?=[A-Za-z!/?])", "&lt;", s).replace("](", "]\\(")
+
+
 
 
 def live_rationale(t: dict, *, attempt: int) -> str:
@@ -642,14 +649,14 @@ def live_rationale(t: dict, *, attempt: int) -> str:
     AI-decided DESIGN choices are written into the brief, marked as such, for the build."""
     r = t["routing"]
     fix = [f for f in t["findings"] if f["type"] == "IMPL" and f["priority"] in ("P0", "P1", "P2")]
-    parts = [f"{f['priority']}: {_inert(f['summary'])}"
-             + (f" ({_inert(f['path_line'])})" if f.get("path_line") else "") for f in fix]
+    parts = [f"{f['priority']}: {_literal(f['summary'])}"
+             + (f" ({_literal(f['path_line'])})" if f.get("path_line") else "") for f in fix]
     line = f"Finding triage (round {attempt}): rebuilding for — " + ("; ".join(parts) or "—")
     if r.get("gating_red"):
-        line += f". Red gating gates: {', '.join(_inert(g) for g in r['gating_red'])}"
+        line += f". Red gating gates: {', '.join(_literal(g) for g in r['gating_red'])}"
     if r["ai_decided"]:
         line += (f". {AI_DECIDED} (apply these in this build; the human may overrule): "
-                 + "; ".join(f"{f['priority']}: {_inert(f['summary'])} → {_inert(f['decision'])}"
+                 + "; ".join(f"{f['priority']}: {_literal(f['summary'])} → {_literal(f['decision'])}"
                              for f in r["ai_decided"]))
     return line
 
@@ -661,10 +668,10 @@ def for_human_row(f: dict) -> str:
     differs from another only by case also carries a digest of its exact spelling
     (wyrd-pdca#359)."""
     path = str(f.get("path_line") or "")
-    where = f" at {_inert(path)}" if path else ""
+    where = f" at {_literal(path)}" if path else ""
     if path != path.casefold():
         where += f" #{hashlib.sha256(path.encode('utf-8', 'replace')).hexdigest()[:8]}"
-    return f"{_inert(f['summary'])}{where} (finding triage: {f['type']} {f['priority']})"
+    return f"{_literal(f['summary'])}{where} (finding triage: {f['type']} {f['priority']})"
 
 
 def blocker_rows(t: dict) -> list[str]:
@@ -733,8 +740,8 @@ def write_live_decision(d: Path, items: list, t: dict) -> None:
     if t["routing"]["route"] != REBUILD:
         raise ValueError("finding triage: refusing to write a decision for a non-rebuild route")
     autoiterate.defer(d, items)   # raises DeferredLedgerUnreadable before anything is spent
-    ai = [f"{AI_DECIDED} {f['priority']}: {_inert(f['summary'])} — decided: "
-          f"{_inert(f['decision'])} (tick once dealt with: a tick alone keeps it; to overrule "
+    ai = [f"{AI_DECIDED} {f['priority']}: {_literal(f['summary'])} — decided: "
+          f"{_literal(f['decision'])} (tick once dealt with: a tick alone keeps it; to overrule "
           "it, tick it AND record iterate-plan with your choice — the tick retires this row, "
           "so do not accept)" for f in t["routing"]["ai_decided"]]
     # The triage's own findings for the human are held too, not only those §6 tagged HUMAN:
