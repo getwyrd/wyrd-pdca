@@ -521,7 +521,10 @@ never weaken one — as running cycles surface them.
   `pdca split --accept`, no split or reslicing proposal** (a proposal is intake with the
   filing deferred). A count of 6 leaves room for none. Counted states are PLANNED, BUILT,
   CHECKED, AWAITING_SIGNOFF, ITERATE_DO and ITERATE_PLAN, exactly as `pdca status` prints
-  them; UNPLANNED, COMPLETE, DISCONTINUED and RESOLVED are not intake.
+  them; UNPLANNED, COMPLETE, DISCONTINUED and RESOLVED are not intake. Nor is a close
+  bundle (a `close-disposition` marker, most often a split parent) that is BUILT, CHECKED
+  or AWAITING_SIGNOFF (getwyrd/wyrd-pdca#299): it holds no build work, and each child of a
+  split spends its own slot.
   `scripts/plan-cap --need N` prints the count and the room and exits non-zero when N does
   not fit — the planner runs it before a batch and after each brief, the splitter before
   drafting, and the human reads the same line. An explicit per-id override by the human,

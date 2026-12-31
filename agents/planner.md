@@ -86,7 +86,8 @@ The human may overrule the ladder; that is their call.
 
 The cap is a **budget, not a gate you pass once.** Bundles past Plan and not yet signed
 off may never number more than 6, so the room you have is `6 − count`, and every brief
-you author and every child a split files spends one of it.
+you author and every child a split files spends one of it. A close bundle (e.g. a split
+parent) waiting for its Check is not counted.
 
 - **The cap is per track** (since 2026-10-01). Every brief names its track in
   `- **Track:**` — the milestone stream it belongs to, one of the OPEN tracks in
