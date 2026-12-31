@@ -1029,6 +1029,7 @@ class LiveFollowUps(_LiveBase):
         (self.d / "check-gates.json").write_text(json.dumps({"rows": [   # something to carry
             {"check": "lint", "rule_id": "lint", "result": "fail", "gating": True, "path_line": "x"}]}),
             encoding="utf-8")
+        autoiterate._write_ledger(self.d, ["an earlier round's question"])   # before the triage
         self._triage([_f("HUMAN", "P1", summary="pick the format")])
         rows = ft.blocker_rows(ft.live_record(self.d, self.cfg))
         (self.d / "signoff-decision").write_text("iterate-do\nfix the parser\n", encoding="utf-8")
@@ -1039,7 +1040,6 @@ class LiveFollowUps(_LiveBase):
             brief_before = (self.d / "brief.md").read_text(encoding="utf-8")
             with mock.patch.object(driver.state, "state", return_value=target), \
                     mock.patch.object(driver, "_archive_iteration"), \
-                    mock.patch.object(autoiterate, "deferred", return_value=["held"]), \
                     mock.patch.object(autoiterate, "retire_cleared") as retire, \
                     contextlib.redirect_stderr(io.StringIO()), \
                     contextlib.redirect_stdout(io.StringIO()):
