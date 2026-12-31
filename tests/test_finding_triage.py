@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -978,8 +979,8 @@ class LiveFollowUps(_LiveBase):
         notice = "T4 batch unverifiable — 1 changed file(s) exceed the reviewer input budget"
         items = [mock.Mock(no_verdict=True, text=notice)]
         (self.d / "check-gates.json").write_text(json.dumps({"rows": [
-            {"check": "T4 batch", "rule_id": "T4-batch-review", "result": "unverifiable"}]}),
-            encoding="utf-8")
+            {"check": "T4 batch", "rule_id": "T4-batch-review", "result": "unverifiable",
+             "started_at": time.time() - 60, "duration_secs": 600}]}), encoding="utf-8")
 
         def held_back(summary: str, source: str) -> bool:
             return ft._no_verdict(self.d, items, {"summary": summary, "source": source})
@@ -991,10 +992,17 @@ class LiveFollowUps(_LiveBase):
         for source in ("T4-batch-review", "gate T4 batch"):
             self.assertFalse(held_back(real, source), source)
             self.assertTrue(held_back(notice, source), source)     # the notice itself
+        os.utime(self.d / "review-batch.md", (0, 0))
+        (self.d / "check-gates.json").write_text(json.dumps({"rows": [
+            {"check": "T4 batch", "rule_id": "T4-batch-review", "result": "unverifiable",
+             "started_at": 100.0}]}), encoding="utf-8")
+        self.assertTrue(held_back(real, "T4-batch-review"))        # an earlier run's report
 
     def test_code_reaches_the_builder_as_written(self) -> None:  # #411
         self.assertEqual(ft._literal("Return Vec<u8> here"), "Return `Vec<u8>` here")
         self.assertEqual(ft._literal("keep `Vec<u8>` as is"), "keep `Vec<u8>` as is")
+        # New backticks would run into the span's own.
+        self.assertEqual(ft._literal("`Vec`<u8> and <b>`x`"), "`Vec`&lt;u8> and &lt;b>`x`")
         self.assertEqual(ft._literal("see [x](http://e.example) now"),
                          "see `[x](http://e.example)` now")
         self.assertEqual(ft._literal("hide <!-- rows"), "hide &lt;!-- rows")

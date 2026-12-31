@@ -644,22 +644,31 @@ def _literal(text: object) -> str:
     Code stays as written: inside a code span Markdown reads nothing as markup, so a word
     that would be a tag or a link (``Vec<u8>``) is put in one, not rewritten: the builder
     reads this text raw (wyrd-pdca#411). Where the backticks already in the text do not
-    pair up, a span cannot be relied on, and the markup is escaped instead. ``<!`` is
-    always escaped."""
+    pair up, a span cannot be relied on, and the markup is escaped instead; so is a word
+    that touches a span, where new backticks would run into its own. ``<!`` is always
+    escaped."""
     s = " ".join(str(text or "").encode("utf-8", "replace").decode("utf-8").split())
     s = s.replace("<!", "&lt;!")
     pieces = _CODE_SPAN.split(s)    # prose, ticks, code, prose, …
     prose = pieces[::3]
     if "\\`" in s or any("`" in p for p in prose):
-        return _MARKUP.sub("&lt;", s).replace("](", "]\\(")
+        return _escaped(s)
     out = []
     for i, p in enumerate(prose):
-        out.append(" ".join(f"`{w}`" if _MARKUP.search(w) or "](" in w else w
-                            for w in p.split(" ")))
+        words = p.split(" ")
+        for j, w in enumerate(words):
+            if _MARKUP.search(w) or "](" in w:
+                touches = (i > 0 and j == 0) or (i < len(prose) - 1 and j == len(words) - 1)
+                words[j] = _escaped(w) if touches else f"`{w}`"
+        out.append(" ".join(words))
         if 3 * i + 2 < len(pieces):
             ticks, code = pieces[3 * i + 1], pieces[3 * i + 2]
             out.append(f"{ticks}{code}{ticks}")
     return "".join(out)
+
+
+def _escaped(s: str) -> str:
+    return _MARKUP.sub("&lt;", s).replace("](", "]\\(")
 
 
 #: A Markdown code span: a run of backticks closed by a run of the same length.
@@ -749,8 +758,11 @@ def _partly_reviewed(d: Path) -> bool:
     """Did the batch review raise findings although its gate gave no verdict? It reports
     what it found in the chunks it did review and then exits unverifiable when a file was
     too big to review (``scripts/review-branch``) (wyrd-pdca#409)."""
+    path = d / "review-batch.md"
+    if not _from_current_t4(d, path):   # an earlier run's report says nothing about this one
+        return False
     try:
-        report = (d / "review-batch.md").read_text(encoding="utf-8")
+        report = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
         return False
     return re.search(r"^- \[ \] ", report, re.M) is not None
