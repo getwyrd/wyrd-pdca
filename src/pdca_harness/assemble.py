@@ -15,6 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
+# INSTANCE DELTA (eduralph/pdca-harness#1151): `finding_triage`, and its §5 block below.
 from . import brief, doctor, finding_triage, settle, size_signal, state
 from .config import Config
 from .gates import canonical_elements
@@ -614,6 +615,13 @@ def assemble_summary(d: Path, cfg: Config, *, settling: bool = False) -> None:
     # …plus every HUMAN finding an auto-iterate round deferred (#409), which lives only in
     # the ledger once its round's SUMMARY is archived.
     needs_human += _deferred_needs_human(d, needs_human)
+    # INSTANCE DELTA (eduralph/pdca-harness#1151): with the triage live, the findings it
+    # leaves to the human are §6 rows before any sign-off opens, whether or not
+    # auto-iterate is on (wyrd-pdca#343, #358). Shadow mode has no live record: unchanged.
+    if record := finding_triage.live_record(d, cfg):
+        seen = {_norm_text(t) for t in needs_human}
+        needs_human += [r for r in finding_triage.blocker_rows(record)
+                        if _norm_text(r) not in seen]
 
     advisory_block = "\n".join(
         f"\n### Advisory — {p.stem.removeprefix('check-advisory-')}\n\n{t.strip()}"
@@ -664,7 +672,10 @@ def assemble_summary(d: Path, cfg: Config, *, settling: bool = False) -> None:
             *([triage_block] if (triage_block := finding_triage.section(d, cfg)) else []),
             "",
             "## 6. NEEDS-HUMAN — items the human must clear before sign-off",
-            _needs_human_block(needs_human),
+            # INSTANCE DELTA (eduralph/pdca-harness#1175): Pass B re-assembles a SUMMARY
+            # the human may have been ticking meanwhile (wyrd-pdca#335).
+            (_keep_ticks(d / "SUMMARY.md", _needs_human_block(needs_human)) if settling
+             else _needs_human_block(needs_human)),
             "",
             "## 7. Proven / not proven",
             f"- Proven by which oracle: gates overall = {gates['overall']} (stub oracles).",
@@ -688,6 +699,35 @@ def assemble_summary(d: Path, cfg: Config, *, settling: bool = False) -> None:
         ]
     )
     (d / "SUMMARY.md").write_text(out, encoding="utf-8")
+
+
+def _keep_ticks(summary_path: Path, block: str) -> str:
+    """``block`` (the new §6) with the human's ticks from the SUMMARY being replaced: a row
+    rendered again is ticked again, and a ticked row that is not (reworded by a re-review,
+    or annotated by the human) is kept as it was. No open row is removed or ticked unless
+    the human ticked that very text. The driver's own notices about the settled round are
+    dropped once they no longer apply.
+
+    INSTANCE DELTA (eduralph/pdca-harness#1175): wyrd-pdca#335."""
+    from . import signoff
+
+    def key(row: str) -> str:
+        # Case kept: a tick on ``src/A.rs`` is no clearance of ``src/a.rs``.
+        return " ".join(row.strip()[len("- [ ]"):].split())
+
+    ticked = {key(x): x for x in signoff.cleared_needs_human(summary_path)}
+    if not ticked:
+        return block
+    lines = block.splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith("- [ ]") and ticked.pop(key(line), None):
+            lines[i] = "- [x]" + line[len("- [ ]"):]
+    kept = [x for x in ticked.values()
+            if "NEVER RAN — deferred to the settled round" not in x
+            and "settled round INTERRUPTED" not in x]
+    if kept:
+        lines = [x for x in lines if not x.startswith("- (none")] + kept
+    return "\n".join(lines)
 
 
 def _deferred_needs_human(d: Path, fresh: list[str]) -> list[str]:

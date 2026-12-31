@@ -93,6 +93,13 @@ def _chunks(items: list, n: int):
 #: bundle is mid-repair, and breaking would strand it one beat short of a fresh SUMMARY.
 REASSEMBLE = "reassemble"
 
+#: :func:`_apply_decision` / :func:`_apply_recorded_decision` outcome meaning "another holds
+#: the bundle's :func:`settle.guard`": nothing was read or written. Unlike ``"blocked"`` it
+#: asks for NO sign-off session, which would write the decision and SUMMARY under a running
+#: settled round; the run leaves the bundle for a later one.
+#: INSTANCE DELTA (eduralph/pdca-harness#1175): wyrd-pdca#335.
+BUSY = "busy"
+
 
 def _quarantine_summary(d: Path, today: str) -> Path | None:
     """Move a malformed ``SUMMARY.md`` aside so the bundle can reassemble; ``None`` on failure.
@@ -150,6 +157,24 @@ class _SameWave:
 
 
 def _apply_decision(
+    cfg: Config, d: Path, *, by: str, today: str, apply_now: bool,
+    same_wave: _SameWave | None = None,
+) -> str | None:
+    """:func:`_apply_decision_guarded` under :func:`settle.guard`: nothing is read for C6,
+    written or archived while a settlement runs. Refused is :data:`BUSY`, the decision left
+    in the bundle for a later run.
+
+    INSTANCE DELTA (eduralph/pdca-harness#1175): wyrd-pdca#335."""
+    try:
+        with settle.guard(d, cfg):
+            return _apply_decision_guarded(cfg, d, by=by, today=today, apply_now=apply_now,
+                                           same_wave=same_wave)
+    except settle.SettlementRunning as exc:
+        print(f"flow: {exc}", file=sys.stderr)
+        return BUSY
+
+
+def _apply_decision_guarded(
     cfg: Config, d: Path, *, by: str, today: str, apply_now: bool,
     same_wave: _SameWave | None = None,
 ) -> str | None:
@@ -273,6 +298,11 @@ def accept_blockers(d: Path, cfg: Config | None = None) -> list[str]:
     ``## 6. NEEDS-HUMAN`` block a leaf quoted into §5 (``signoff._needs_human_section``).
     Read from the quote, a block of ticked rows passed an accept over open rows below it.
 
+    INSTANCE DELTA (eduralph/pdca-harness#1175): an unfinished settled round refuses the
+    accept whatever §6 says, since a SUMMARY assembled before it does not show what its rows
+    found (wyrd-pdca#335).
+
+    INSTANCE DELTA (eduralph/pdca-harness#1151): the finding triage.
     With the finding triage live (``cfg`` given), the blockers of this round's triage record
     are put into §6 too (``finding_triage.hand_over``), so neither an accept already recorded
     in the bundle, which never reaches ``_triage_iterate``, nor ``pdca signoff --accept``
@@ -286,7 +316,20 @@ def accept_blockers(d: Path, cfg: Config | None = None) -> list[str]:
     if record is not None and (added := finding_triage.hand_over(d, record)):
         print(f"{d.name} — finding triage: added {added} finding(s) for the human to §6 "
               "NEEDS-HUMAN", file=sys.stderr)
-    return signoff.open_needs_human(d / "SUMMARY.md")
+    blockers = signoff.open_needs_human(d / "SUMMARY.md")
+    if (d / settle.MARKER).is_file():
+        unfinished = (f"- settled round not finished (running or interrupted) — `pdca run "
+                      f"{d.name.removeprefix('issue_')}` completes it")
+        print(f"{d.name} — {unfinished[2:]}", file=sys.stderr)
+        blockers = [*blockers, unfinished]
+    # Nor may a gating row still be unrun, ticked notice or not: before Pass B starts there
+    # is no marker yet, and an accept recorded then would stop it from ever running.
+    if pending := settle.pending_gating_ids(d):
+        unrun = (f"- gating row(s) not run yet on this patch ({', '.join(sorted(pending))}) "
+                 f"— `pdca run {d.name.removeprefix('issue_')}` runs them")
+        print(f"{d.name} — {unrun[2:]}", file=sys.stderr)
+        blockers = [*blockers, unrun]
+    return blockers
 
 
 def _same_wave_refused(cfg: Config, d: Path, same_wave: _SameWave) -> bool:
@@ -710,7 +753,13 @@ def _apply_recorded_decision(
     """
     action = leaves.signoff_decision(d)
     if not action:
-        return UNDECIDED
+        # INSTANCE DELTA (eduralph/pdca-harness#1175): no session over a running settlement.
+        try:
+            with settle.guard(d, cfg):
+                return UNDECIDED
+        except settle.SettlementRunning as exc:
+            print(f"flow: {exc}", file=sys.stderr)
+            return BUSY
     outcome = _apply_decision(cfg, d, by=by, today=today, apply_now=apply_now,
                               same_wave=same_wave)
     if outcome == action:
@@ -725,11 +774,33 @@ def _signoff_and_apply(
     """Single-issue: apply the decision the bundle already carries (issue #453); only when
     there is none — or when C6 refuses it, so the human genuinely must come back — run the
     interactive sign-off leaf and apply the decision it writes."""
-    applied = _apply_recorded_decision(cfg, d, by=by, today=today, apply_now=apply_now)
-    if applied not in (UNDECIDED, "blocked"):
-        return applied
-    leaves.run_signoff(d, cfg)
-    return _apply_decision(cfg, d, by=by, today=today, apply_now=apply_now)
+    # INSTANCE DELTA (eduralph/pdca-harness#1175), wyrd-pdca#335: the guard spans the session
+    # too, so no settlement changes the evidence while it is being judged.
+    try:
+        with settle.guard(d, cfg):
+            applied = _apply_recorded_decision(cfg, d, by=by, today=today,
+                                               apply_now=apply_now)
+            if applied not in (UNDECIDED, "blocked"):
+                return applied
+            leaves.run_signoff(d, cfg)
+            return _apply_decision(cfg, d, by=by, today=today, apply_now=apply_now)
+    except settle.SettlementRunning as exc:
+        print(f"flow: {exc}", file=sys.stderr)
+        return BUSY
+
+
+def _hold_for_signoff(held: contextlib.ExitStack, cfg: Config, d: Path) -> str | None:
+    """Take bundle ``d``'s :func:`settle.guard` for as long as ``held`` lives: a batch holds
+    each bundle's from before it reads a recorded decision until the session's is applied.
+    ``True`` once held, :data:`BUSY` when another writer has it.
+
+    INSTANCE DELTA (eduralph/pdca-harness#1175): wyrd-pdca#335."""
+    try:
+        held.enter_context(settle.guard(d, cfg))
+    except settle.SettlementRunning as exc:
+        print(f"flow: {exc}", file=sys.stderr)
+        return BUSY
+    return True
 
 
 def _auto_iterate_or_settle(
@@ -740,7 +811,34 @@ def _auto_iterate_or_settle(
 
     Returns True iff the bundle was routed to ITERATE_DO. A rebuild never pays for the
     settled rows; a hand-over always has them (#302). The second decision is what keeps a
-    gating settled row gating: its hard fail is an IMPL item, so it rebuilds as before."""
+    gating settled row gating: its hard fail is an IMPL item, so it rebuilds as before.
+
+    A bundle another run holds is left alone (False), never waited on: its sign-off then
+    finds it busy, and the rest of the wave goes on."""
+    # INSTANCE DELTA (eduralph/pdca-harness#1175), wyrd-pdca#335: under the guard throughout,
+    # so ``settle.settle`` below never has to wait for another holder.
+    try:
+        with settle.guard(d, cfg):
+            return _auto_iterate_or_settle_held(cfg, d, by=by, today=today,
+                                                apply_now=apply_now)
+    except settle.SettlementRunning as exc:
+        print(f"flow: not auto-iterating — {exc}", file=sys.stderr)
+        return False
+
+
+def _auto_iterate_or_settle_held(
+    cfg: Config, d: Path, *, by: str, today: str, apply_now: bool
+) -> bool:
+    # INSTANCE DELTA (eduralph/pdca-harness#1175): a settlement an earlier run left
+    # unfinished is completed before anything is decided. Deciding first could rebuild on
+    # the live triage's record and archive the attempt unsettled (wyrd-pdca#346, #354).
+    if (d / settle.MARKER).is_file() and state.state(d) == state.AWAITING_SIGNOFF:
+        settle.settle(d, cfg)
+        if (d / settle.MARKER).exists():
+            print(f"flow: {d.name} — settled round not finished; not auto-iterating",
+                  file=sys.stderr)
+            return False
+        return _maybe_auto_iterate(cfg, d, by=by, today=today, apply_now=apply_now)
     if _maybe_auto_iterate(cfg, d, by=by, today=today, apply_now=apply_now):
         return True
     if state.state(d) != state.AWAITING_SIGNOFF:
@@ -771,6 +869,23 @@ def _auto_iterate_or_settle(
 
 
 def _maybe_auto_iterate(
+    cfg: Config, d: Path, *, by: str, today: str, apply_now: bool
+) -> bool:
+    """:func:`_auto_iterate_guarded` under :func:`settle.guard`: no decision or ledger is
+    written while a settlement runs.
+
+    INSTANCE DELTA (eduralph/pdca-harness#1175): wyrd-pdca#335."""
+    if not cfg.auto_iterate:
+        return False
+    try:
+        with settle.guard(d, cfg):
+            return _auto_iterate_guarded(cfg, d, by=by, today=today, apply_now=apply_now)
+    except settle.SettlementRunning as exc:
+        print(f"flow: not auto-iterating — {exc}", file=sys.stderr)
+        return False
+
+
+def _auto_iterate_guarded(
     cfg: Config, d: Path, *, by: str, today: str, apply_now: bool
 ) -> bool:
     """Rebuild without asking while Check still finds implementation work (#264, #409).
@@ -816,6 +931,7 @@ def _maybe_auto_iterate(
         print(f"flow: {d.name} — cannot classify Check findings ({type(exc).__name__}: {exc}); "
               f"not auto-iterating", file=sys.stderr)
         return False
+    # INSTANCE DELTA (eduralph/pdca-harness#1151): live finding triage routes the round.
     if finding_triage.live(cfg):
         record = finding_triage.live_record(d, cfg)
         if record is not None:
@@ -864,6 +980,7 @@ def _maybe_auto_iterate(
                            apply_now=apply_now) == "iterate-do"
 
 
+# INSTANCE DELTA (eduralph/pdca-harness#1151): the live finding triage's router.
 def _triage_iterate(cfg: Config, d: Path, items: list, record: dict, *, by: str, today: str,
                     apply_now: bool) -> bool:
     """Live finding triage (docs/finding-triage.md): rebuild iff the stored triage routes
@@ -992,7 +1109,7 @@ def flow(
             # stopping one beat short of a usable summary. Bounded by `max_iters` like every
             # other retry here, and reassembly is deterministic code, so it cannot spin.
             continue
-        if applied in (None, "blocked"):
+        if applied in (None, "blocked", BUSY):
             break
         if state.state(d) == state.COMPLETE:
             break
@@ -4257,6 +4374,9 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
     names = {b.name for b in wave}
     _same_wave_starts(wave)
     used = 0
+    # Bundles another held when this wave reached their sign-off (:data:`BUSY`): left to a
+    # later run, so the passes are not spent asking again.
+    busy: set[str] = set()
     for _ in range(max_passes):
         used += 1
         before = [state.state(d) for d in wave]
@@ -4271,13 +4391,14 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
         auto_iterated = False
         if cfg.auto_iterate:
             for d in wave:
-                if _isolate(d, "auto-iterate", lambda d=d: _auto_iterate_or_settle(
+                if d.name not in busy and _isolate(d, "auto-iterate", lambda d=d: _auto_iterate_or_settle(
                         cfg, d, by=by, today=today, apply_now=False)):
                     auto_iterated = True
         # A bundle the same-wave check refused that has had its one more session is left
         # out (#782, `_parked`): nothing it carries can settle it this wave.
         pending = [e.bundle for e in queue.awaiting_signoff(cfg)
-                   if e.bundle.name in names and not _parked(e.bundle)]
+                   if e.bundle.name in names and e.bundle.name not in busy
+                   and not _parked(e.bundle)]
         if not pending:
             # A fired auto-iterate IS progress, even though it leaves the bundle in the state
             # the pass began in (PR #270 review). A bundle already ITERATE_DO gets rebuilt by
@@ -4293,7 +4414,7 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
                 # Genuinely stuck (all terminal / planner declined an UNPLANNED) — but an
                 # ITERATE_* bundle here is progress the driver can no longer make. One the
                 # same-wave check settled is named with its own step instead (#782).
-                _warn_abandoned([d for d in wave if not _settled(d)],
+                _warn_abandoned([d for d in wave if not _settled(d) and d.name not in busy],
                                 why="a full pass made no progress")
                 _report_same_wave(wave)
                 return used
@@ -4309,30 +4430,46 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
         # RAISED is `_isolate`'s None — loudly skipped for this pass, like any other
         # per-bundle step that fails, rather than handed a session over an unread decision.
         needing_session: list[Path] = []
-        for d in pending:
-            applied = _isolate(d, "applying the recorded sign-off decision",
-                               lambda d=d: _apply_recorded_decision(
-                                   cfg, d, by=by, today=today, apply_now=False,
-                                   same_wave=same_wave))
-            if applied in (UNDECIDED, "blocked"):
-                needing_session.append(d)
-        for chunk in _chunks(needing_session, SIGNOFF_BATCH_SIZE):
-            try:
-                leaves.run_signoff_batch(cfg, chunk)
-            except Exception as exc:  # noqa: BLE001 — a dropped session is not fatal
-                print(f"flow: sign-off session over {[b.name for b in chunk]} failed "
-                      f"({type(exc).__name__}: {exc}); applying decisions written so far",
-                      file=sys.stderr)
-            else:
-                # A session that ran is the one more a same-wave refusal is offered (#782); a
-                # dropped one is not, and is offered again. Counted before the apply below,
-                # so a new refusal it brings gets one more session of its own.
+        # INSTANCE DELTA (eduralph/pdca-harness#1175), wyrd-pdca#335: held until the
+        # decisions are applied, so no settlement changes what a session is judging.
+        with contextlib.ExitStack() as held:
+            for d in pending:
+                locked = _isolate(d, "locking for sign-off",
+                                  lambda d=d: _hold_for_signoff(held, cfg, d))
+                if locked == BUSY:
+                    busy.add(d.name)
+                if locked is not True:    # no guard, no session
+                    continue
+                applied = _isolate(d, "applying the recorded sign-off decision",
+                                   lambda d=d: _apply_recorded_decision(
+                                       cfg, d, by=by, today=today, apply_now=False,
+                                       same_wave=same_wave))
+                if applied == BUSY:
+                    busy.add(d.name)
+                elif (applied in (UNDECIDED, "blocked")
+                      # Queued before the guard was ours: another run may have moved it on.
+                      and _isolate(d, "reading its state",
+                                   lambda d=d: state.state(d)) == state.AWAITING_SIGNOFF):
+                    needing_session.append(d)
+            for chunk in _chunks(needing_session, SIGNOFF_BATCH_SIZE):
+                try:
+                    leaves.run_signoff_batch(cfg, chunk)
+                except Exception as exc:  # noqa: BLE001 — a dropped session is not fatal
+                    print(f"flow: sign-off session over {[b.name for b in chunk]} failed "
+                          f"({type(exc).__name__}: {exc}); applying decisions written so far",
+                          file=sys.stderr)
+                else:
+                    # A session that ran is the one more a same-wave refusal is offered
+                    # (#782); a dropped one is not, and is offered again. Counted before the
+                    # apply below, so a new refusal it brings gets one more session.
+                    for d in chunk:
+                        _session_offered(d)
                 for d in chunk:
-                    _session_offered(d)
-            for d in chunk:
-                _isolate(d, "sign-off", lambda d=d: _apply_decision(
-                    cfg, d, by=by, today=today, apply_now=False, same_wave=same_wave))
-        if all(state.state(d) in _TERMINAL or _settled(d) for d in wave):
+                    if _isolate(d, "sign-off", lambda d=d: _apply_decision(
+                            cfg, d, by=by, today=today, apply_now=False,
+                            same_wave=same_wave)) == BUSY:
+                        busy.add(d.name)
+        if all(state.state(d) in _TERMINAL or _settled(d) or d.name in busy for d in wave):
             _report_same_wave(wave)
             return used
     # Budget spent with work still in flight. An `iterate-do` recorded on the last allowed

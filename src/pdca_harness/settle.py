@@ -28,8 +28,13 @@ verdict on it buys nothing unless it changes the decision. issue_1083 paid C5-mu
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import re
 import sys
+import threading
+from collections.abc import Iterator
 from pathlib import Path
 
 from .config import Config
@@ -105,16 +110,85 @@ def needs_settle(d: Path) -> bool:
     return bool(pending_ids(d)) or (d / MARKER).is_file()
 
 
+#: A ``path:line`` in a §6 row.
+_LOCATION = re.compile(r"[\w./-]+\.\w+:\d+")
+
+
+def _mentions(row: str, token: str) -> bool:
+    """``token`` stands in ``row`` whole: ``a.rs:3`` is not part of ``a.rs:30``,
+    ``x/a.rs:3`` or ``a.rs:3-9``, nor ``lint`` of ``lint-extra``."""
+    return re.search(rf"(?<![\w./-]){re.escape(token)}(?![\w-]|[./]\w|:\d)", row) is not None
+
+
 def open_impl(d: Path, cfg: Config) -> list[str]:
-    """The implementation-level (IMPL) findings in this round's §6: work a rebuild still has
-    to do, so the round is not ready for acceptance. A red gating row is one of them. If §6
-    cannot be read, nothing is reported: the settled rows then run (more evidence, never
-    less)."""
-    from . import assemble  # lazy: assemble imports this module
+    """The implementation-level work a rebuild still has to do on this round, so it is not
+    ready for acceptance: the §6 IMPL findings (a red gating row is one), or, with the
+    finding triage live and its record usable, what the triage would rebuild for. What the
+    human has ticked in §6 is cleared (wyrd-pdca#360, #362); with every §6 row ticked,
+    nothing is left. If this cannot be read, nothing is reported: the settled rows then run
+    (more evidence, never less).
+
+    INSTANCE DELTA (eduralph/pdca-harness#1175): the ticks.
+    INSTANCE DELTA (eduralph/pdca-harness#1151): the live triage (wyrd-pdca#364)."""
+    from . import assemble, autoiterate, finding_triage, signoff  # lazy: import cycles
     try:
-        return [i.text for i in assemble.collect_needs_human(d, cfg) if i.kind == assemble.IMPL]
+        summary = d / "SUMMARY.md"
+
+        def rows(lines: list[str]) -> list[str]:   # case kept: locations are case-sensitive
+            return [" ".join(x.strip()[len("- [ ]"):].split()) for x in lines]
+
+        ticked = rows(signoff.cleared_needs_human(summary))
+        still_open = rows(signoff.open_needs_human(summary))
+        if ticked and not still_open:
+            return []
+
+        def cleared(text: str, where: str = "", gate: bool = False) -> bool:
+            key, where = autoiterate._norm(text), " ".join(where.split())
+            if not key:
+                return False
+
+            def exact(row: str) -> bool:
+                return autoiterate._norm(row) == key
+
+            def about(row: str) -> bool:
+                row_text = autoiterate._norm(row)
+                if gate:   # the row assembly renders for this gate, not a longer name's
+                    return row_text.startswith(f"{key} failed (gating)")
+                if where and _mentions(row, where):
+                    return True
+                # The wording, unless the row places it somewhere else.
+                return _mentions(row_text, key) and not (where and _LOCATION.search(row))
+
+            # An open row wins over a ticked one; an exact row over a looser match.
+            if any(map(exact, still_open)):
+                return False
+            if any(map(exact, ticked)):
+                return True
+            return not any(map(about, still_open)) and any(map(about, ticked))
+
+        record = finding_triage.live_record(d, cfg)
+        if record is None:
+            return [i.text for i in assemble.collect_needs_human(d, cfg)
+                    if i.kind == assemble.IMPL and not cleared(i.text)]
+        r = record["routing"]
+        return ([f["summary"] for f in r["rebuild_for"] + r["ai_decided"]
+                 if not cleared(f["summary"], f["path_line"])]
+                + [g for g in r["gating_red"] if not cleared(g, gate=True)])
     except Exception:  # noqa: BLE001 — unreadable §6: fall back to running the rows
         return []
+
+
+def _human_acts(d: Path) -> tuple:
+    """What a sign-off changes: the recorded decision, §9, and the attempt (an iterate
+    applied). §6 ticks are not here: assembly carries them over.
+
+    INSTANCE DELTA (eduralph/pdca-harness#1175): wyrd-pdca#335."""
+    from . import finding_triage, signoff
+    try:
+        decision = (d / "signoff-decision").read_bytes()
+    except OSError:
+        decision = None
+    return (decision, signoff.outcome_token(d / "SUMMARY.md"), finding_triage._attempt(d))
 
 
 def _review_predates_gates(d: Path) -> bool:
@@ -127,7 +201,93 @@ def _review_predates_gates(d: Path) -> bool:
         return True
 
 
+class SettlementRunning(RuntimeError):
+    """Refused: another process or thread holds the bundle's guard."""
+
+
+_HELD = threading.local()   # the bundles whose guard this thread holds
+
+# ``fcntl`` is Unix-only and cli.py imports this module at load time (as in :mod:`act`).
+if os.name == "nt":  # pragma: no cover — exercised only on Windows
+    import msvcrt
+
+    def _flock(fd: int, *, wait: bool) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        while True:      # LK_LOCK gives up after ten tries; flock waits
+            try:
+                msvcrt.locking(fd, msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
+                return
+            except OSError:
+                if not wait:
+                    raise BlockingIOError from None
+else:
+    import fcntl
+
+    def _flock(fd: int, *, wait: bool) -> None:
+        fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+
+
+@contextlib.contextmanager
+def guard(d: Path, cfg: Config, *, wait: bool = False) -> Iterator[None]:
+    """One writer of a bundle's attempt at a time. Pass B holds it for all of it (the rows
+    can take hours) and everything that records a sign-off, moves or re-runs the attempt
+    takes it too: ``driver.advance`` (every beat, an iterate's archive included), ``pdca
+    signoff`` / ``gates`` / ``split --accept`` / ``cleanup``, and the flow's decisions.
+    Without ``wait`` a held guard raises :class:`SettlementRunning`, so nothing is archived
+    or rewritten under a running gate; Pass B waits, then finds nothing left to do or resumes
+    what an interrupted one left. Re-entrant in one thread. An OS lock, dropped when its
+    process ends: the marker a crashed Pass B leaves blocks only an accept, never a resume
+    or an iterate. The lock files sit with the drive claims, outside every bundle.
+
+    INSTANCE DELTA (eduralph/pdca-harness#1175): wyrd-pdca#335."""
+    from . import drive_claim
+
+    if not d.is_dir():   # no bundle, nothing to guard
+        yield
+        return
+    # Named for the resolved bundle, as the drive claim is, so two paths to it share a lock.
+    name = f"settle-{drive_claim._claim_file(cfg, d).name}"
+    held = _HELD.__dict__.setdefault("names", set())
+    if name in held:
+        yield
+        return
+    path = Path(cfg.process_dir) / drive_claim.CLAIMS_DIR / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT)
+    try:
+        try:
+            try:
+                _flock(fd, wait=False)
+            except BlockingIOError:
+                if not wait:
+                    raise
+                # A sign-off session can hold it for hours: say why nothing moves.
+                print(f"{d.name}: waiting — another run holds this bundle (a sign-off "
+                      "session, or a settled round)…", file=sys.stderr, flush=True)
+                _flock(fd, wait=True)
+        except BlockingIOError:
+            raise SettlementRunning(
+                f"{d.name} is busy: a settled round, a sign-off session, or another command "
+                "changing this attempt, is running. Nothing was changed; try again when it "
+                "ends.") from None
+        held.add(name)
+        try:
+            yield
+        finally:
+            held.discard(name)
+    finally:
+        os.close(fd)   # releases the lock
+
+
 def settle(d: Path, cfg: Config) -> bool:
+    """:func:`_settle` under :func:`guard`.
+
+    INSTANCE DELTA (eduralph/pdca-harness#1175): wyrd-pdca#335."""
+    with guard(d, cfg, wait=True):
+        return _settle(d, cfg)
+
+
+def _settle(d: Path, cfg: Config) -> bool:
     """Pass B: run the bundle's pending rows, re-review on a non-pass, re-assemble.
 
     Resumable: a marker (:data:`MARKER`) spans the whole of Pass B, so an interrupted
@@ -135,11 +295,16 @@ def settle(d: Path, cfg: Config) -> bool:
 
     Returns True iff anything ran. Callers re-read the bundle afterwards (state, §6): the
     SUMMARY on disk is the one assembled from the settled record."""
-    from . import assemble, driver, finding_triage, gates, leaves  # lazy: driver imports this
+    from . import assemble, driver, finding_triage, gates, leaves, signoff  # lazy: driver imports this
 
-    ids = pending_ids(d)
     marker = d / MARKER
     resumed = False
+    # INSTANCE DELTA (eduralph/pdca-harness#1175), wyrd-pdca#335: under the guard, and
+    # only on a bundle not signed off while this waited for it.
+    if signoff.is_set(d / "SUMMARY.md"):   # as ``state`` reads a sign-off
+        return False
+    before = _human_acts(d)
+    ids = pending_ids(d)
     if ids:
         marker.write_text(json.dumps({"ids": sorted(ids)}) + "\n", encoding="utf-8")
         driver._say(f"→ {d.name}: Check — settled round, running {len(ids)} deferred "
@@ -171,13 +336,25 @@ def settle(d: Path, cfg: Config) -> bool:
         leaves.run_review(d, cfg)
     driver._size_backstop(d, cfg)
     # Pass B changed the evidence (settled rows, maybe a re-review): triage it again so the
-    # shadow triage describes the round actually handed over or rebuilt (#331 review).
-    before = finding_triage.fingerprint(d)
-    finding_triage.run(d, cfg)
-    if finding_triage.fingerprint(d) != before:
-        # A sign-off landed while the model was asked (up to 120 s): never re-assemble
-        # over it (the wider Pass B window predates the triage: wyrd-pdca#335).
-        driver._say(f"→ {d.name}: a sign-off was recorded during the triage; "
+    # triage describes the round actually handed over or rebuilt (#331 review).
+    # INSTANCE DELTA (eduralph/pdca-harness#1175): a §6 tick made while the model was asked
+    # makes the triage discard its result. Ask again rather than finish the round on Pass
+    # A's stale record; if it keeps changing, the marker stays for a later resume.
+    for _ in range(2):
+        asked = finding_triage.fingerprint(d)
+        finding_triage.run(d, cfg)
+        if (not finding_triage.enabled(cfg) or _human_acts(d) != before
+                or finding_triage.fingerprint(d) == asked):
+            break
+    else:
+        driver._say(f"→ {d.name}: the bundle kept changing during the finding triage; "
+                    "settled round left to resume")
+        return True
+    # INSTANCE DELTA (eduralph/pdca-harness#1175): every sign-off command is refused while
+    # the guard is held; this catches a §9 edited by hand, or a decision a sign-off session
+    # wrote meanwhile (wyrd-pdca#335).
+    if _human_acts(d) != before:
+        driver._say(f"→ {d.name}: a sign-off was recorded during the settled round; "
                     "SUMMARY left as it is")
         # The marker stays: final assembly has not happened, so a later run must still
         # be able to settle (and a new attempt's marker is never this round's to remove).

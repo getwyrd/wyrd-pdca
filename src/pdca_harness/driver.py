@@ -36,7 +36,15 @@ DOWNSTREAM_GLOBS = state.DOWNSTREAM_GLOBS
 
 
 def advance(d: Path, cfg: Config) -> None:
-    """Run the one beat the bundle's current state calls for."""
+    """Run the one beat the bundle's current state calls for, under :func:`settle.guard`.
+    Raises :class:`settle.SettlementRunning`, having done nothing, while another holds it.
+
+    INSTANCE DELTA (eduralph/pdca-harness#1175): wyrd-pdca#335."""
+    with settle.guard(d, cfg):
+        _advance(d, cfg)
+
+
+def _advance(d: Path, cfg: Config) -> None:
     s = state.state(d)
     close = _close_class(d, cfg)
     # Pre-dispatch policy (#321). Evaluated here because every path into Do converges on
@@ -132,6 +140,7 @@ def advance(d: Path, cfg: Config) -> None:
         # settled rows pending this triages Pass A's provisional evidence and Pass B
         # triages again: a handed-over settled round pays twice (~$0.18), the price of
         # keeping the triage out of auto-iterate's decide-and-archive window.
+        # INSTANCE DELTA (eduralph/pdca-harness#1151): the triage and its guard.
         before = finding_triage.fingerprint(d)
         finding_triage.run(d, cfg)
         if finding_triage.enabled(cfg) and finding_triage.fingerprint(d) != before:
@@ -211,6 +220,10 @@ def run_issue(d: Path, cfg: Config) -> str:
     while state.state(d) not in state.HALTED:
         try:
             advance(d, cfg)
+        except settle.SettlementRunning as exc:
+            # INSTANCE DELTA (eduralph/pdca-harness#1175): held, like a policy hold.
+            _say(f"→ {exc}")
+            break
         except plan_policy.PolicyHold:
             # The bundle stays in-flight in a NON-halted state, so the loop must exit here
             # or spin forever: nothing about a hold changes the state it is held in.

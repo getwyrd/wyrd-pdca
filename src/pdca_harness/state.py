@@ -152,6 +152,7 @@ DOWNSTREAM_OF_BRIEF = [
     # An interrupted settled round's marker (getwyrd/wyrd-pdca#302): it belongs to the
     # attempt whose gates it settled, never to the rebuild.
     "settle-pending.json",
+    # INSTANCE DELTA (eduralph/pdca-harness#1151): archive the triage with its attempt.
     # The finding triage of this attempt (getwyrd/wyrd-pdca prototype, #1151): it judged THIS
     # attempt's findings, so an iterate archives it and the rebuild is triaged fresh.
     "finding-triage.json",
@@ -277,6 +278,7 @@ EVIDENCE_OWNERS: dict[str, str] = {
     "size-signal.json": OWNER_CHECK,
     # This instance's own Check artifacts (getwyrd/wyrd-pdca#302, #1151); an iterate archives them.
     "settle-pending.json": OWNER_CHECK,
+    # INSTANCE DELTA (eduralph/pdca-harness#1151): the triage is Check's.
     "finding-triage.json": OWNER_CHECK,
     "finding-triage.md": OWNER_CHECK,
     DEPENDENCY_ADJUDICATION: OWNER_CHECK,

@@ -376,6 +376,7 @@ class Config:
     # once the bundle is about to stop for the human (:mod:`settle`). ``pdca flow`` sets it
     # iff auto-iterate is on — the only path that rebuilds without a human.
     defer_settled_rows: bool = False
+    # INSTANCE DELTA (eduralph/pdca-harness#1151): the [finding_triage] settings.
     # Finding triage, shadow mode (getwyrd/wyrd-pdca prototype, eduralph/pdca-harness#1151;
     # :mod:`finding_triage`). ``[finding_triage]`` in pdca.toml. "off" (the default) ⇒ today's
     # behaviour, byte for byte; "stub" writes an empty offline triage; "api" calls the model.
@@ -737,6 +738,7 @@ class Config:
         # Claude/TTY) even when the shipped config wires the leaves to "command".
         mode_override = os.environ.get("PDCA_LEAVES_MODE") or None
 
+        # INSTANCE DELTA (eduralph/pdca-harness#1151): parse [finding_triage].
         ft_cfg = data.get("finding_triage", {})
         finding_triage_mode = str(ft_cfg.get("mode", "off"))
         if finding_triage_mode not in ("off", "stub", "api"):
@@ -1059,6 +1061,7 @@ class Config:
             lanes=lanes,
             max_passes=max_passes,
             auto_iterate=auto_iterate,
+            # INSTANCE DELTA (eduralph/pdca-harness#1151): pass them on.
             finding_triage_mode=finding_triage_mode,
             finding_triage_model=str(ft_cfg.get("model", "claude-opus-5-5")),
             finding_triage_effort=str(ft_cfg.get("effort", "high")),

@@ -1,5 +1,8 @@
 """Finding triage — shadow mode (getwyrd/wyrd-pdca prototype, upstream eduralph/pdca-harness#1151).
 
+INSTANCE DELTA (eduralph/pdca-harness#1151): this module and every hook that calls it are
+local until upstream ships finding-based routing.
+
 After Check and before SUMMARY assembly, a model sorts every open finding of the round by
 type (IMPL / DESIGN / HUMAN) and priority (P0-P3), using ``docs/finding-triage.md`` word for
 word as its rubric. Fixed code (:func:`route`) then decides what the round would do under
@@ -128,10 +131,15 @@ def route(findings: list[dict], gating_red: list[str], *, cap_spent: bool = Fals
     design_human = pick("DESIGN", ("P0", "P1"))
     impl_rebuild = pick("IMPL", ("P0", "P1", "P2"))
     human = pick("HUMAN", tuple(PRIORITIES))
+    # A DESIGN P2/P3 the model did not decide is no AI decision: there is nothing to build
+    # or to ratify, so it is held for the human like a HUMAN finding (wyrd-pdca#344).
+    minor = pick("DESIGN", ("P2", "P3"))
+    decided = [f for f in minor if str(f.get("decision") or "").strip()]
+    undecided = [f for f in minor if f not in decided]
     out = {
-        "ai_decided": pick("DESIGN", ("P2", "P3")),
+        "ai_decided": decided,
         "follow_ups": pick("IMPL", ("P3",)),
-        "for_human": design_human + human,
+        "for_human": design_human + undecided + human,
         "rebuild_for": impl_rebuild,
         "gating_red": gating_red,
     }
@@ -143,12 +151,17 @@ def route(findings: list[dict], gating_red: list[str], *, cap_spent: bool = Fals
               if out["ai_decided"] else "")
         red = f"; gating gate red: {', '.join(gating_red)}" if gating_red else ""
         held = f"; {len(human)} HUMAN finding(s) held for the handover" if human else ""
+        if undecided:
+            held += f"; {len(undecided)} undecided DESIGN P2/P3 finding(s) held for the human"
         out["route"], out["reason"] = REBUILD, f"{n} IMPL P0-P2 finding(s){ai}{red}{held}"
         if cap_spent:
             out["route"] = STOP
             out["reason"] += "; but the rebuild cap (max_auto_iters) is spent"
-    elif human:
-        out["route"], out["reason"] = STOP, f"{len(human)} HUMAN finding(s)"
+    elif human or undecided:
+        said = [f"{len(human)} HUMAN finding(s)"] if human else []
+        if undecided:
+            said.append(f"{len(undecided)} DESIGN P2/P3 finding(s) with no stated decision")
+        out["route"], out["reason"] = STOP, "; ".join(said)
     elif not criterion_met:
         # A failed success criterion is P0 by the rubric; with no blocking finding listed
         # the answer contradicts itself, so never recommend accepting it.
@@ -308,6 +321,19 @@ def _from_current_t4(d: Path, p: Path) -> bool:
 _LOG_TAIL, _LOGS_TOTAL = 8_000, 40_000
 
 
+def _escaped_tail(text: str, limit: int) -> tuple[str, int]:
+    """The longest end of ``text`` that is at most ``limit`` bytes once escaped for its
+    prompt document (:func:`_wrap`), and that size: the limits hold for what is sent, not
+    for the raw log, which ``&`` and ``<`` grow several-fold (wyrd-pdca#338)."""
+    sent, start = 0, len(text)
+    while start:
+        cost = len(html.escape(text[start - 1], quote=False).encode("utf-8"))
+        if sent + cost > limit:
+            break
+        sent, start = sent + cost, start - 1
+    return text[start:], sent
+
+
 def _gate_log_tails(d: Path) -> list[str]:
     """The tail of every gate log whose row did not plainly pass (failed, flaky, deferred,
     unverifiable…): the gate table keeps one line, a gate may report several findings."""
@@ -333,9 +359,10 @@ def _gate_log_tails(d: Path) -> list[str]:
                 raw = fh.read(want)
         except OSError:
             continue
-        budget -= len(raw)   # bytes, the unit of the limit, before decoding
-        tail = raw.decode("utf-8", errors="replace")
-        cut = "[…start of log omitted…]\n" if size > want else ""
+        text = raw.decode("utf-8", errors="replace")
+        tail, sent = _escaped_tail(text, want)
+        budget -= sent
+        cut = "[…start of log omitted…]\n" if size > want or len(tail) < len(text) else ""
         out.append(_wrap(f"gate log {r['log']} ({r.get('check', '?')}: {r.get('result')})",
                          cut + tail))
     return out
@@ -514,7 +541,7 @@ def run(d: Path, cfg: Config) -> bool:
             cached = None  # unreadable or truncated (an interrupted write): a cache miss
         try:
             usable = (isinstance(cached, dict) and cached.get("input_digest") == key
-                      and not cached.get("error") and bool(_validated(cached)))
+                      and not cached.get("error") and _complete(cached))
         except (ValueError, TypeError, KeyError, AttributeError):
             usable = False   # a malformed record is a cache miss: ask the model again
         if usable:
@@ -587,9 +614,11 @@ def live_record(d: Path, cfg: Config) -> dict | None:
             return None
         if t.get("input_digest") != _input_digest(d, cfg, _request(d, cfg)):
             return None   # stale: made on other evidence
-        v = _validated(t)
-        if v.get("error"):
+        # A damaged record must not steer a round: every required field, of its JSON type,
+        # before the tolerant :func:`_validated` (which coerces) sees it (wyrd-pdca#356).
+        if not _complete(t):
             return None
+        v = _validated(t)
         # Only the classifications are reused. The route is worked out again from them,
         # the gates as they stand and the budget as it stands, never taken from the file.
         from . import autoiterate
@@ -601,10 +630,18 @@ def live_record(d: Path, cfg: Config) -> dict | None:
         return None
 
 
-def _plain(text: object, limit: int = 300) -> str:
-    """Model text for the brief's carry-forward: one line, bounded."""
-    s = " ".join(str(text).split())
-    return s if len(s) <= limit else s[:limit - 1] + "…"
+def _literal(text: object) -> str:
+    """Model text for the live artifacts (the §9 / brief carry-forward, the deferred ledger,
+    §6): one line, valid UTF-8 (an unpaired surrogate cannot make a write raise), no HTML
+    tag or comment that would hide later rows, no link or image (wyrd-pdca#340, #355).
+    Unlike :func:`_inert`, made for the §5 table, it keeps what the text says: these
+    carry decisions the builder applies, so ``--retry`` and ``a | b`` stay as written. It is
+    never clipped: a condition or a reason cut off a decision would be lost to both the
+    builder and the human (wyrd-pdca#347, #351)."""
+    s = " ".join(str(text or "").encode("utf-8", "replace").decode("utf-8").split())
+    return re.sub(r"<(?=[A-Za-z!/?])", "&lt;", s).replace("](", "]\\(")
+
+
 
 
 def live_rationale(t: dict, *, attempt: int) -> str:
@@ -612,15 +649,14 @@ def live_rationale(t: dict, *, attempt: int) -> str:
     AI-decided DESIGN choices are written into the brief, marked as such, for the build."""
     r = t["routing"]
     fix = [f for f in t["findings"] if f["type"] == "IMPL" and f["priority"] in ("P0", "P1", "P2")]
-    parts = [f"{f['priority']}: {_plain(f['summary'])}"
-             + (f" ({_plain(f['path_line'], 120)})" if f.get("path_line") else "") for f in fix]
+    parts = [f"{f['priority']}: {_literal(f['summary'])}"
+             + (f" ({_literal(f['path_line'])})" if f.get("path_line") else "") for f in fix]
     line = f"Finding triage (round {attempt}): rebuilding for — " + ("; ".join(parts) or "—")
     if r.get("gating_red"):
-        line += f". Red gating gates: {', '.join(_plain(g, 80) for g in r['gating_red'])}"
+        line += f". Red gating gates: {', '.join(_literal(g) for g in r['gating_red'])}"
     if r["ai_decided"]:
         line += (f". {AI_DECIDED} (apply these in this build; the human may overrule): "
-                 + "; ".join(f"{f['priority']}: {_plain(f['summary'])} → "
-                             f"{_plain(f['decision'] or 'use your judgment, state the choice')}"
+                 + "; ".join(f"{f['priority']}: {_literal(f['summary'])} → {_literal(f['decision'])}"
                              for f in r["ai_decided"]))
     return line
 
@@ -628,39 +664,124 @@ def live_rationale(t: dict, *, attempt: int) -> str:
 def for_human_row(f: dict) -> str:
     """The §6 / ledger text of a finding the triage leaves to the human. The location is
     part of it, so two findings worded alike at different places are two rows, each ticked
-    on its own: §6 and the ledger both deduplicate on the text."""
-    where = f" at {_plain(f['path_line'], 120)}" if f.get("path_line") else ""
-    return f"{_plain(f['summary'])}{where} (finding triage: {f['type']} {f['priority']})"
+    on its own. §6 and the ledger deduplicate on the casefolded text, so a location that
+    differs from another only by case also carries a digest of its exact spelling
+    (wyrd-pdca#359)."""
+    path = str(f.get("path_line") or "")
+    where = f" at {_literal(path)}" if path else ""
+    if path != path.casefold():
+        where += f" #{hashlib.sha256(path.encode('utf-8', 'replace')).hexdigest()[:8]}"
+    return f"{_literal(f['summary'])}{where} (finding triage: {f['type']} {f['priority']})"
+
+
+def blocker_rows(t: dict) -> list[str]:
+    """The §6 rows for the findings the triage leaves to the human (``for_human``)."""
+    return [for_human_row(f) for f in t["routing"].get("for_human", [])]
 
 
 def hand_over(d: Path, t: dict) -> int:
     """On a live hand-over (no rebuild), put the triage's blockers into §6 as open rows.
 
-    The DESIGN P0/P1 and HUMAN findings that stop the route (``for_human``) are otherwise
-    shown only in the §5 triage block, and C6 reads §6 alone: a finding only the triage
-    raised could be accepted past without the human deciding on it (wyrd-pdca#349). Each is
-    added through ``signoff.ensure_needs_human_item``, so a row already there, open or
-    ticked, is left alone. Returns the number of rows added."""
+    The findings that stop the route (``for_human``) are otherwise shown only in the §5
+    triage block, and C6 reads §6 alone: a finding only the triage raised could be accepted
+    past without the human deciding on it (wyrd-pdca#343, #349). Assembly renders them
+    already; this covers a SUMMARY assembled before the record existed. Each is added
+    through ``signoff.ensure_needs_human_item``, so a row already there, open or ticked, is
+    left alone. Returns the number of rows added."""
     from . import signoff
-    return sum(signoff.ensure_needs_human_item(d / "SUMMARY.md", for_human_row(f))
-               for f in t["routing"].get("for_human", []))
+    return sum(signoff.ensure_needs_human_item(d / "SUMMARY.md", row) for row in blocker_rows(t))
+
+
+def _words(text: object) -> tuple[str, ...]:
+    return tuple(re.findall(r"[a-z0-9]+", str(text or "").casefold()))
+
+
+def _source_forms(text: object) -> list[tuple[str, tuple[str, ...]]]:
+    """The ways to read a finding's source as ``(kind, name)``, most literal first: the
+    words as written (less a ``check-…md`` file wrapper), then without a leading ``gate`` /
+    ``advisory``, then without a trailing ``gate`` / ``advisory`` / ``leaf``. ``kind`` is
+    what the words dropped so far call it, or "". Only the ends are ever trimmed, so
+    ``lint-check`` is never read as ``lint``."""
+    words = _words(text)
+    if words[-1:] == ("md",):
+        words = words[:-1]
+        words = words[1:] if words[:1] == ("check",) else words
+    elif words[:2] == ("check", "advisory"):
+        words = words[1:]
+    kind = ""
+    forms = [(kind, words)]
+    if words[:1] in (("gate",), ("advisory",)):
+        kind, words = words[0], words[1:]
+        forms.append((kind, words))
+    while words[-1:] in (("gate",), ("advisory",), ("leaf",)):
+        kind, words = kind or ("" if words[-1] == "leaf" else words[-1]), words[:-1]
+        forms.append((kind, words))
+    return forms
+
+
+def _no_verdict(d: Path, items: list, f: dict) -> bool:
+    """Is the finding ``f`` about a ``no_verdict`` row of this round's §6 — a review or a
+    gate that gave no verdict, which the next Check runs again? Held in the ledger, it would
+    come back after the problem had gone (wyrd-pdca#342, #350).
+
+    Matched on its source (a gate that could not run, or a leaf that produced nothing, has
+    no other findings) or on its wording (the model restating the §6 row itself)."""
+    from . import assemble, autoiterate
+    rows = [i.text for i in items if i.no_verdict]
+    if not rows:
+        return False
+    silent: list[tuple[str, object]] = []   # (kind, name) of each source with no verdict
+    spoke: list[tuple[str, object]] = []    # and of each gate or leaf that gave one
+    try:
+        gate_rows = json.loads((d / "check-gates.json").read_text(encoding="utf-8"))["rows"]
+    except (OSError, ValueError, KeyError, TypeError):
+        gate_rows = []
+    gate_rows = [r for r in gate_rows if isinstance(r, dict)]
+    for r in gate_rows:
+        (silent if r.get("result") == "unverifiable" else spoke).extend(
+            ("gate", r.get(k)) for k in ("check", "rule_id"))
+    if (not (d / "check-review.md").exists()
+            or any(assemble.REVIEW_UNAVAILABLE_FINDING in t for t in rows)):
+        silent += [("", "reviewer"), ("", "review")]
+    else:   # so a gate of either name cannot pass for the reviewer that did report
+        spoke += [("", "reviewer"), ("", "review")]
+    leaves = [p.stem.removeprefix("check-advisory-") for p in d.glob("check-advisory-*.md")]
+    for leaf in leaves:
+        mark = assemble.ADVISORY_UNAVAILABLE_FINDING.split(" ({")[0].format(leaf=leaf)
+        # The decorrelation note is about this Check's own selection, whatever its text
+        # (``assemble.collect_needs_human`` keys it on the artifact too).
+        quiet = leaf == "decorrelation" or any(mark in t for t in rows)
+        (silent if quiet else spoke).append(("advisory", leaf))
+    known = ([(k, _words(n), True) for k, n in silent]
+             + [(k, _words(n), False) for k, n in spoke])
+    # The first reading that names a known source decides, and the wording is then not asked.
+    # A gate and a leaf may share a name: unless the source says which it is, both must have
+    # been silent, and anything else is held (the safe side).
+    for kind, name in _source_forms(f.get("source")):
+        found = [quiet for k, n, quiet in known if name and n == name and kind in ("", k)]
+        if found:
+            return all(found)
+    return any(autoiterate._same_finding(f["summary"], t) for t in rows)
 
 
 def write_live_decision(d: Path, items: list, t: dict) -> None:
     """Live mode's counterpart of ``autoiterate.write_decision``: hold today's HUMAN
     findings in the ledger, add one §6 entry per AI-decided DESIGN choice (the human ticks
-    it to keep it, or overrules with iterate-plan), spend one round, write ``iterate-do``.
-    Only ever a rebuild: anything else is refused, so this can never accept."""
+    it once dealt with; a tick beside an iterate-plan retires an overruled one), spend one
+    round, write ``iterate-do``. Only ever a rebuild: anything else is refused, so this can
+    never accept."""
     from . import autoiterate
     if t["routing"]["route"] != REBUILD:
         raise ValueError("finding triage: refusing to write a decision for a non-rebuild route")
     autoiterate.defer(d, items)   # raises DeferredLedgerUnreadable before anything is spent
-    ai = [f"{AI_DECIDED} {f['priority']}: {_plain(f['summary'])} — decided: "
-          f"{_plain(f['decision'] or 'left to the builder')} (tick to keep; to overrule, "
-          "record iterate-plan with your choice)" for f in t["routing"]["ai_decided"]]
-    # The triage's own HUMAN findings are held too, not only those §6 tagged HUMAN: one it
-    # reclassified, or raised from an advisory report, must still reach the handover.
-    held = [for_human_row(f) for f in t["findings"] if f["type"] == "HUMAN"]
+    ai = [f"{AI_DECIDED} {f['priority']}: {_literal(f['summary'])} — decided: "
+          f"{_literal(f['decision'])} (tick once dealt with: a tick alone keeps it; to overrule "
+          "it, tick it AND record iterate-plan with your choice — the tick retires this row, "
+          "so do not accept)" for f in t["routing"]["ai_decided"]]
+    # The triage's own findings for the human are held too, not only those §6 tagged HUMAN:
+    # one it reclassified, or raised from an advisory report, must still reach the handover.
+    held = [for_human_row(f) for f in t["routing"].get("for_human", [])
+            if not _no_verdict(d, items, f)]
     if ai or held:
         ledger = autoiterate.deferred(d)
         seen = {autoiterate._norm(x) for x in ledger}
@@ -696,6 +817,18 @@ def section(d: Path, cfg: Config) -> str:
     how = ("live: routes auto-iterate" if live(cfg) else "does not route")
     return f"\n{_HEADING.replace('shadow mode', 'finding triage') if live(cfg) else _HEADING}" \
            f", {how} (docs/finding-triage.md)\n\n{body}"
+
+
+def _complete(t: object) -> bool:
+    """True iff the stored record carries every field :data:`SCHEMA` requires, each of its
+    JSON type. A record short of that is a cache miss (wyrd-pdca#337) and never routes a
+    live round (wyrd-pdca#356). :func:`_validated`, for display, fills gaps instead."""
+    keys = SCHEMA["properties"]["findings"]["items"]["required"]
+    if not (isinstance(t, dict) and isinstance(t.get("findings"), list)
+            and isinstance(t.get("criterion_met"), bool) and isinstance(t.get("notes"), str)):
+        return False
+    return all(isinstance(f, dict) and all(isinstance(f.get(k), str) for k in keys)
+               and f["type"] in TYPES and f["priority"] in PRIORITIES for f in t["findings"])
 
 
 def _validated(t: object) -> dict:

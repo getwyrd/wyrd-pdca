@@ -54,7 +54,7 @@ class Route(unittest.TestCase):
 
     def test_an_ai_decided_design_finding_is_built_by_a_rebuild(self) -> None:
         r = ft.route([_f("IMPL", "P3"), _f("DESIGN", "P2", decision="pick A"),
-                      _f("DESIGN", "P3")], [])
+                      _f("DESIGN", "P3", decision="keep the name")], [])
         self.assertEqual(r["route"], ft.REBUILD)
         self.assertEqual(len(r["ai_decided"]), 2)
 
@@ -608,7 +608,7 @@ class Run(_Bundle):
         self.assertIn(ft.MD, state.DOWNSTREAM_OF_BRIEF)
 
 
-class Live(_Bundle):
+class _LiveBase(_Bundle):
     def _triage(self, findings: list[dict], *, criterion: bool = True) -> None:
         self.cfg.finding_triage_mode = "api"
         answer = {"findings": findings, "criterion_met": criterion, "notes": ""}
@@ -626,6 +626,8 @@ class Live(_Bundle):
                                         apply_now=False)
         return done, apply
 
+
+class Live(_LiveBase):
     def test_shadow_has_no_live_record(self) -> None:
         self._triage([_f("IMPL", "P1")])
         self.assertIsNone(ft.live_record(self.d, self.cfg))
@@ -806,6 +808,238 @@ class Live(_Bundle):
         self._triage([])
         self.cfg.finding_triage_route = "live"
         self.assertIn("live: routes auto-iterate", ft.section(self.d, self.cfg))
+
+
+class LiveFollowUps(_LiveBase):
+    """The follow-ups to the live switch."""
+
+    def test_a_cached_record_missing_a_required_field_is_a_miss(self) -> None:  # #337
+        self.cfg.finding_triage_mode = "api"
+        answer = {"findings": [_f("IMPL", "P1")], "criterion_met": False, "notes": ""}
+        with mock.patch.object(ft, "_ask_model", return_value=answer) as ask:
+            ft.run(self.d, self.cfg)
+            rec = json.loads((self.d / ft.JSON).read_text(encoding="utf-8"))
+            del rec["findings"][0]["summary"]
+            (self.d / ft.JSON).write_text(json.dumps(rec), encoding="utf-8")
+            ft.run(self.d, self.cfg)
+        self.assertEqual(ask.call_count, 2)
+        self.assertNotIn("error", json.loads((self.d / ft.JSON).read_text(encoding="utf-8")))
+
+    def test_a_damaged_record_never_routes(self) -> None:  # #356
+        self._triage([_f("IMPL", "P1")])
+        self.cfg.finding_triage_route = "live"
+        good = (self.d / ft.JSON).read_text(encoding="utf-8")
+        for damage in (lambda r: r.update(criterion_met="false", findings=[]),
+                       lambda r: r.pop("notes"),
+                       lambda r: r["findings"][0].pop("decision"),
+                       lambda r: r["findings"][0].update(path_line=3)):
+            rec = json.loads(good)
+            damage(rec)
+            (self.d / ft.JSON).write_text(json.dumps(rec), encoding="utf-8")
+            self.assertIsNone(ft.live_record(self.d, self.cfg), rec)
+
+    def test_gate_log_limits_apply_to_the_escaped_text(self) -> None:  # #338
+        logs = self.d / "gate-logs"
+        logs.mkdir(exist_ok=True)
+        rows = []
+        for n in range(8):
+            (logs / f"g{n}.log").write_text("&" * 8000 + "END", encoding="utf-8")
+            rows.append({"check": f"g{n}", "result": "fail", "log": f"gate-logs/g{n}.log"})
+        (self.d / "check-gates.json").write_text(json.dumps({"rows": rows}), encoding="utf-8")
+        docs = ft._gate_log_tails(self.d)
+        sizes = [len(x.encode("utf-8")) for x in docs]
+        self.assertLessEqual(max(sizes), ft._LOG_TAIL + 200)
+        self.assertLessEqual(sum(sizes), ft._LOGS_TOTAL + len(docs) * 200)
+        self.assertIn("END", docs[0])
+        self.assertIn("start of log omitted", docs[0])
+
+    def test_live_model_text_is_inert_and_never_breaks_a_write(self) -> None:  # #340, #355
+        from pdca_harness import autoiterate, signoff
+        bad = "see <!-- hidden \udc80 [x](http://e)"
+        self._triage([_f("IMPL", "P1", summary=bad), _f("HUMAN", "P1", summary=bad),
+                      _f("DESIGN", "P2", summary=bad, decision=bad)])
+        self.cfg.finding_triage_route = "live"
+        summary = self.d / "SUMMARY.md"
+        summary.write_text("## 6. NEEDS-HUMAN\n", encoding="utf-8")
+        self.assertTrue(self._iterate()[0])
+        ft.hand_over(self.d, ft._validated(json.loads(
+            (self.d / ft.JSON).read_text(encoding="utf-8"))))
+        written = [*autoiterate.deferred(self.d), *signoff.open_needs_human(summary),
+                   (self.d / "signoff-decision").read_text(encoding="utf-8")]
+        for text in written:
+            self.assertNotIn("<!--", text)
+            self.assertNotIn("[x](", text)
+            text.encode("utf-8")
+
+    def test_an_ai_decision_is_carried_as_written(self) -> None:  # #351
+        from pdca_harness import autoiterate
+        decision = "--retry, not a | b; keep max_len < 8 and Vec[u8](x)"
+        self._triage([_f("DESIGN", "P2", summary="flag", decision=decision)])
+        self.cfg.finding_triage_route = "live"
+        self.assertTrue(self._iterate()[0])
+        for text in (autoiterate.deferred(self.d)[0],
+                     (self.d / "signoff-decision").read_text(encoding="utf-8")):
+            self.assertIn("--retry, not a | b; keep max_len < 8", text)
+
+    def test_an_undecided_minor_design_finding_goes_to_the_human(self) -> None:  # #344
+        from pdca_harness import autoiterate
+        r = ft.route([_f("DESIGN", "P2", decision="  ")], [])
+        self.assertEqual((r["route"], r["ai_decided"], len(r["for_human"])), (ft.STOP, [], 1))
+        self._triage([_f("IMPL", "P1"), _f("DESIGN", "P3", summary="which name")])
+        self.cfg.finding_triage_route = "live"
+        self.assertTrue(self._iterate()[0])
+        self.assertNotIn("which name",
+                         (self.d / "signoff-decision").read_text(encoding="utf-8"))
+        ledger = autoiterate.deferred(self.d)
+        self.assertTrue(any("which name" in x and "DESIGN P3" in x for x in ledger), ledger)
+        self.assertFalse(any(x.startswith(ft.AI_DECIDED) for x in ledger))
+
+    def test_an_overruled_ai_decision_is_retired_alone(self) -> None:  # #345
+        from pdca_harness import autoiterate, driver
+        self._triage([_f("DESIGN", "P2", summary="name the retry flag", decision="--retry"),
+                      _f("DESIGN", "P3", summary="order of the columns", decision="by id"),
+                      _f("IMPL", "P1"), _f("HUMAN", "P2", summary="accept the data risk?")])
+        self.cfg.finding_triage_route = "live"
+        self.assertTrue(self._iterate()[0])
+        ledger = autoiterate.deferred(self.d)
+        row = next(x for x in ledger if "retry flag" in x)
+        self.assertIn("to overrule it, tick it AND record iterate-plan", row)
+        (self.d / "SUMMARY.md").write_text(
+            "## 6. NEEDS-HUMAN\n" + "".join(
+                f"- [{'x' if x == row else ' '}] {x}\n" for x in ledger), encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()):
+            driver._retire_cleared_deferrals(self.d, self.cfg)
+        self.assertEqual(autoiterate.deferred(self.d), [x for x in ledger if x != row])
+
+    def test_the_whole_ai_decision_is_carried(self) -> None:  # #347, #351
+        from pdca_harness import autoiterate
+        decision = "use the slow path " + "because " * 60 + "ONLY-IF-EMPTY"
+        self._triage([_f("DESIGN", "P2", summary="s", decision=decision)])
+        self.cfg.finding_triage_route = "live"
+        self.assertTrue(self._iterate()[0])
+        self.assertIn("ONLY-IF-EMPTY",
+                      (self.d / "signoff-decision").read_text(encoding="utf-8"))
+        self.assertIn("ONLY-IF-EMPTY", autoiterate.deferred(self.d)[0])
+
+    def test_no_verdict_findings_are_not_held(self) -> None:  # #342, #350
+        from pdca_harness import autoiterate
+        (self.d / "check-review.md").unlink(missing_ok=True)
+        (self.d / "check-gates.json").write_text(json.dumps({"rows": [
+            {"check": "C4 Wyrd gate", "rule_id": "C4-wyrd", "result": "unverifiable",
+             "path_line": "no docker", "oracle": "", "element": "C4", "gating": False}]}),
+            encoding="utf-8")
+        items = assemble.collect_needs_human(self.d, self.cfg)
+        self.assertTrue(all(i.no_verdict for i in items[:2]), items)
+        no_verdict = [dict(_f("HUMAN", "P1", summary="nobody reviewed this"), source="reviewer"),
+                      dict(_f("HUMAN", "P1", summary="docker was missing"),
+                           source="gate C4-wyrd")]
+        real = dict(_f("HUMAN", "P1", summary="accept the risk?"), source="batch-review")
+        self._triage([_f("IMPL", "P1"), *no_verdict, real])
+        self.cfg.finding_triage_route = "live"
+        self.assertTrue(self._iterate(items)[0])
+        ledger = " | ".join(autoiterate.deferred(self.d))
+        self.assertIn("accept the risk?", ledger)
+        self.assertNotIn("nobody reviewed this", ledger)
+        self.assertNotIn("docker was missing", ledger)
+
+    def test_a_decorrelation_notice_is_not_held(self) -> None:  # #342, #350
+        from pdca_harness import autoiterate
+        (self.d / "check-advisory-decorrelation.md").write_text(
+            "# Advisory review — decorrelation\n\n- NEEDS-HUMAN — no other vendor to ask\n",
+            encoding="utf-8")
+        items = assemble.collect_needs_human(self.d, self.cfg)
+        self._triage([_f("IMPL", "P1"), dict(
+            _f("HUMAN", "P1", summary="the same model family judged itself"),
+            source="check-advisory-decorrelation.md")])
+        self.cfg.finding_triage_route = "live"
+        self.assertTrue(self._iterate(items)[0])
+        self.assertFalse(any("model family" in x for x in autoiterate.deferred(self.d)))
+
+    def test_a_gate_and_a_leaf_of_one_name_are_told_apart(self) -> None:  # #342, #350
+        items = [mock.Mock(no_verdict=True, text="lint unverifiable — no tool")]
+        (self.d / "check-gates.json").write_text(json.dumps({"rows": [
+            {"check": "lint", "rule_id": "lint", "result": "unverifiable"}]}), encoding="utf-8")
+        (self.d / "check-review.md").write_text("fine\n", encoding="utf-8")
+        (self.d / "check-advisory-lint.md").write_text("a finding\n", encoding="utf-8")
+
+        def held_back(source: str) -> bool:
+            return ft._no_verdict(self.d, items, {"summary": "accept the risk of the new API?",
+                                                  "source": source})
+
+        self.assertTrue(held_back("gate lint"))
+        self.assertFalse(held_back("check-advisory-lint.md"))
+        self.assertFalse(held_back("advisory lint"))
+        self.assertFalse(held_back("lint"))           # which of the two: hold it
+        (self.d / "check-advisory-lint.md").unlink()
+        self.assertTrue(held_back("lint"))
+
+    def test_a_gate_with_a_similar_name_is_not_the_silent_one(self) -> None:  # #342, #350
+        items = [mock.Mock(no_verdict=True, text="lint unverifiable — no tool")]
+        (self.d / "check-gates.json").write_text(json.dumps({"rows": [
+            {"check": "lint", "rule_id": "lint", "result": "unverifiable"},
+            {"check": "lint-check", "rule_id": "lint-check", "result": "fail"}]}),
+            encoding="utf-8")
+        (self.d / "check-review.md").write_text("fine\n", encoding="utf-8")
+
+        def held_back(source: str) -> bool:
+            return ft._no_verdict(self.d, items, {"summary": "accept the risk of the new API?",
+                                                  "source": source})
+
+        for source in ("lint-check", "gate lint-check", "lint check", "lint-gate-check"):
+            self.assertFalse(held_back(source), source)
+        for source in ("lint", "gate lint", "lint gate"):
+            self.assertTrue(held_back(source), source)
+
+    def test_a_silent_gate_named_review_is_not_the_reviewer(self) -> None:  # #342, #350
+        items = [mock.Mock(no_verdict=True, text="review unverifiable — no tool")]
+        (self.d / "check-gates.json").write_text(json.dumps({"rows": [
+            {"check": "review", "rule_id": "review", "result": "unverifiable"}]}),
+            encoding="utf-8")
+        (self.d / "check-review.md").write_text("a finding\n", encoding="utf-8")
+        for source in ("check-review.md", "reviewer", "review"):
+            self.assertFalse(ft._no_verdict(self.d, items, {
+                "summary": "accept the risk of the new API?", "source": source}), source)
+
+    def test_a_reporting_source_is_not_matched_on_wording(self) -> None:  # #342, #350
+        items = [mock.Mock(no_verdict=True,
+                           text="Integration tests unverifiable — missing Docker")]
+        (self.d / "check-gates.json").write_text(json.dumps({"rows": [
+            {"check": "it", "rule_id": "it", "result": "unverifiable"}]}), encoding="utf-8")
+        (self.d / "check-review.md").write_text("a finding\n", encoding="utf-8")
+        finding = {"summary": "Integration tests unverifiable — missing Docker; require an "
+                              "alternate oracle"}
+        self.assertFalse(ft._no_verdict(self.d, items, {**finding, "source": "reviewer"}))
+        self.assertTrue(ft._no_verdict(self.d, items, {**finding, "source": "somewhere"}))
+
+    def test_assembly_puts_the_blockers_in_section_6_without_auto_iterate(self) -> None:
+        from pdca_harness import signoff                                   # #343, #358
+        self.cfg.auto_iterate = False
+        self._triage([_f("DESIGN", "P1", summary="pick the format")])
+        summary = self.d / "SUMMARY.md"
+        with contextlib.redirect_stderr(io.StringIO()):
+            assemble.assemble_summary(self.d, self.cfg)          # shadow: §6 unchanged
+            self.assertFalse(any("pick the format" in r
+                                 for r in signoff.open_needs_human(summary)))
+            self.cfg.finding_triage_route = "live"
+            assemble.assemble_summary(self.d, self.cfg)
+        rows = [r for r in signoff.open_needs_human(summary) if "pick the format" in r]
+        self.assertEqual(len(rows), 1)
+
+    def test_locations_differing_by_case_or_a_long_tail_are_two_rows(self) -> None:  # #359
+        def row(path: str) -> str:
+            return ft.for_human_row(dict(_f("HUMAN", "P1", summary="same"), path_line=path))
+        for a, b in (("src/A.rs:1", "src/a.rs:1"), ("x/" * 80 + "a.rs", "x/" * 80 + "b.rs")):
+            self.assertNotEqual(row(a).casefold(), row(b).casefold())
+
+    def test_the_hooks_are_marked_as_instance_deltas(self) -> None:  # #357
+        import re
+        src = Path(ft.__file__).parent
+        ref = "eduralph/pdca-harness#1151"
+        for name in ("finding_triage", "flow", "driver", "assemble", "config", "state"):
+            lines = (src / f"{name}.py").read_text(encoding="utf-8").splitlines()
+            self.assertTrue(any(
+                re.search(r"\binstance\s+delta\b", line, re.I) and ref in "".join(lines[i:i + 3])
+                for i, line in enumerate(lines)), name)
 
 
 class Shadow(_Bundle):
