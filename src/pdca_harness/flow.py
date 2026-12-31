@@ -774,11 +774,33 @@ def _signoff_and_apply(
     """Single-issue: apply the decision the bundle already carries (issue #453); only when
     there is none — or when C6 refuses it, so the human genuinely must come back — run the
     interactive sign-off leaf and apply the decision it writes."""
-    applied = _apply_recorded_decision(cfg, d, by=by, today=today, apply_now=apply_now)
-    if applied not in (UNDECIDED, "blocked"):
-        return applied
-    leaves.run_signoff(d, cfg)
-    return _apply_decision(cfg, d, by=by, today=today, apply_now=apply_now)
+    # INSTANCE DELTA (eduralph/pdca-harness#1175), wyrd-pdca#335: the guard spans the session
+    # too, so no settlement changes the evidence while it is being judged.
+    try:
+        with settle.guard(d, cfg):
+            applied = _apply_recorded_decision(cfg, d, by=by, today=today,
+                                               apply_now=apply_now)
+            if applied not in (UNDECIDED, "blocked"):
+                return applied
+            leaves.run_signoff(d, cfg)
+            return _apply_decision(cfg, d, by=by, today=today, apply_now=apply_now)
+    except settle.SettlementRunning as exc:
+        print(f"flow: {exc}", file=sys.stderr)
+        return BUSY
+
+
+def _hold_for_signoff(held: contextlib.ExitStack, cfg: Config, d: Path) -> str | None:
+    """Take bundle ``d``'s :func:`settle.guard` for as long as ``held`` lives: a batch holds
+    each bundle's from before it reads a recorded decision until the session's is applied.
+    ``True`` once held, :data:`BUSY` when another writer has it.
+
+    INSTANCE DELTA (eduralph/pdca-harness#1175): wyrd-pdca#335."""
+    try:
+        held.enter_context(settle.guard(d, cfg))
+    except settle.SettlementRunning as exc:
+        print(f"flow: {exc}", file=sys.stderr)
+        return BUSY
+    return True
 
 
 def _auto_iterate_or_settle(
@@ -4391,33 +4413,42 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
         # RAISED is `_isolate`'s None — loudly skipped for this pass, like any other
         # per-bundle step that fails, rather than handed a session over an unread decision.
         needing_session: list[Path] = []
-        for d in pending:
-            applied = _isolate(d, "applying the recorded sign-off decision",
-                               lambda d=d: _apply_recorded_decision(
-                                   cfg, d, by=by, today=today, apply_now=False,
-                                   same_wave=same_wave))
-            if applied == BUSY:
-                busy.add(d.name)
-            elif applied in (UNDECIDED, "blocked"):
-                needing_session.append(d)
-        for chunk in _chunks(needing_session, SIGNOFF_BATCH_SIZE):
-            try:
-                leaves.run_signoff_batch(cfg, chunk)
-            except Exception as exc:  # noqa: BLE001 — a dropped session is not fatal
-                print(f"flow: sign-off session over {[b.name for b in chunk]} failed "
-                      f"({type(exc).__name__}: {exc}); applying decisions written so far",
-                      file=sys.stderr)
-            else:
-                # A session that ran is the one more a same-wave refusal is offered (#782); a
-                # dropped one is not, and is offered again. Counted before the apply below,
-                # so a new refusal it brings gets one more session of its own.
-                for d in chunk:
-                    _session_offered(d)
-            for d in chunk:
-                if _isolate(d, "sign-off", lambda d=d: _apply_decision(
-                        cfg, d, by=by, today=today, apply_now=False,
-                        same_wave=same_wave)) == BUSY:
+        # INSTANCE DELTA (eduralph/pdca-harness#1175), wyrd-pdca#335: held until the
+        # decisions are applied, so no settlement changes what a session is judging.
+        with contextlib.ExitStack() as held:
+            for d in pending:
+                locked = _isolate(d, "locking for sign-off",
+                                  lambda d=d: _hold_for_signoff(held, cfg, d))
+                if locked == BUSY:
                     busy.add(d.name)
+                if locked is not True:    # no guard, no session
+                    continue
+                applied = _isolate(d, "applying the recorded sign-off decision",
+                                   lambda d=d: _apply_recorded_decision(
+                                       cfg, d, by=by, today=today, apply_now=False,
+                                       same_wave=same_wave))
+                if applied == BUSY:
+                    busy.add(d.name)
+                elif applied in (UNDECIDED, "blocked"):
+                    needing_session.append(d)
+            for chunk in _chunks(needing_session, SIGNOFF_BATCH_SIZE):
+                try:
+                    leaves.run_signoff_batch(cfg, chunk)
+                except Exception as exc:  # noqa: BLE001 — a dropped session is not fatal
+                    print(f"flow: sign-off session over {[b.name for b in chunk]} failed "
+                          f"({type(exc).__name__}: {exc}); applying decisions written so far",
+                          file=sys.stderr)
+                else:
+                    # A session that ran is the one more a same-wave refusal is offered
+                    # (#782); a dropped one is not, and is offered again. Counted before the
+                    # apply below, so a new refusal it brings gets one more session.
+                    for d in chunk:
+                        _session_offered(d)
+                for d in chunk:
+                    if _isolate(d, "sign-off", lambda d=d: _apply_decision(
+                            cfg, d, by=by, today=today, apply_now=False,
+                            same_wave=same_wave)) == BUSY:
+                        busy.add(d.name)
         if all(state.state(d) in _TERMINAL or _settled(d) or d.name in busy for d in wave):
             _report_same_wave(wave)
             return used

@@ -252,11 +252,20 @@ def guard(d: Path, cfg: Config, *, wait: bool = False) -> Iterator[None]:
     fd = os.open(path, os.O_RDWR | os.O_CREAT)
     try:
         try:
-            _flock(fd, wait=wait)
+            try:
+                _flock(fd, wait=False)
+            except BlockingIOError:
+                if not wait:
+                    raise
+                # A sign-off session can hold it for hours: say why nothing moves.
+                print(f"{d.name}: waiting — another run holds this bundle (a sign-off "
+                      "session, or a settled round)…", file=sys.stderr, flush=True)
+                _flock(fd, wait=True)
         except BlockingIOError:
             raise SettlementRunning(
-                f"{d.name} is busy: a settled round, or another command changing this "
-                "attempt, is running. Nothing was changed; try again when it ends.") from None
+                f"{d.name} is busy: a settled round, a sign-off session, or another command "
+                "changing this attempt, is running. Nothing was changed; try again when it "
+                "ends.") from None
         held.add(name)
         try:
             yield

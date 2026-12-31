@@ -619,6 +619,40 @@ class NothingMovesUnderPassB(_Base):
 
         self._during_pass_b(cfg, d, act)
 
+    def _locked_elsewhere(self, cfg: Config, d: Path) -> bool:
+        """Is the bundle's guard refused to another thread (as to another process)?"""
+        refused: list[bool] = []
+
+        def attempt() -> None:
+            try:
+                with settle.guard(d, cfg):
+                    refused.append(False)
+            except settle.SettlementRunning:
+                refused.append(True)
+
+        other = threading.Thread(target=attempt)
+        other.start()
+        other.join(5)
+        return refused == [True]
+
+    def test_the_guard_spans_the_sign_off_session(self) -> None:
+        cfg, d = self._pass_a()
+        cfg.auto_iterate = False
+        during: list[bool] = []
+
+        def session(*_) -> None:
+            during.append(self._locked_elsewhere(cfg, d))
+
+        with mock.patch.object(leaves, "run_signoff", side_effect=session), \
+             mock.patch.object(leaves, "run_signoff_batch", side_effect=session), \
+             mock.patch.object(flow, "_build_all"), \
+             contextlib.redirect_stderr(io.StringIO()), \
+             contextlib.redirect_stdout(io.StringIO()):
+            flow._signoff_and_apply(cfg, d, by="h", today="d")
+            flow._drive_wave(cfg, [d], by="h", today="d", max_passes=1)
+        self.assertEqual(during, [True, True])
+        self.assertFalse(self._locked_elsewhere(cfg, d))   # and let go afterwards
+
     def test_a_crashed_pass_b_can_still_be_iterated(self) -> None:
         cfg, d = self._pass_a()
         with mock.patch.object(gates, "run_settled", side_effect=KeyboardInterrupt), \
