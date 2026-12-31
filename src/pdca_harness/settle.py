@@ -174,7 +174,7 @@ def settle(d: Path, cfg: Config) -> bool:
 
     Returns True iff anything ran. Callers re-read the bundle afterwards (state, §6): the
     SUMMARY on disk is the one assembled from the settled record."""
-    from . import assemble, driver, finding_triage, gates, leaves  # lazy: driver imports this
+    from . import assemble, driver, finding_triage, gates, leaves, signoff  # lazy: driver imports this
 
     ids = pending_ids(d)
     marker = d / MARKER
@@ -226,18 +226,20 @@ def settle(d: Path, cfg: Config) -> bool:
                     "settled round left to resume")
         return True
     # INSTANCE DELTA (eduralph/pdca-harness#1175): a sign-off made while Pass B ran (the
-    # rows can take hours) is never re-assembled over (wyrd-pdca#335).
-    if _human_acts(d) != before:
-        driver._say(f"→ {d.name}: a sign-off was recorded during the settled round; "
-                    "SUMMARY left as it is")
-        # The marker stays: final assembly has not happened, so a later run must still
-        # be able to settle (and a new attempt's marker is never this round's to remove).
-        return True
-    # `settling`: this assembly is the one that finishes the round, so the marker still on
-    # disk is ours, not an interruption — without it every finished round wrote the
-    # INTERRUPTED item into §6 (eduralph/pdca-harness#1120). The marker goes only after the
-    # SUMMARY is written, so a crash during assembly still resumes; one between the two
-    # leaves a finished SUMMARY and a stale marker, which the next `pdca run` clears.
-    assemble.assemble_summary(d, cfg, settling=True)
+    # rows can take hours) is never re-assembled over (wyrd-pdca#335). The lock holds one
+    # made during the assembly itself until the new SUMMARY is there to record into.
+    with signoff.summary_lock(d / "SUMMARY.md"):
+        if _human_acts(d) != before:
+            driver._say(f"→ {d.name}: a sign-off was recorded during the settled round; "
+                        "SUMMARY left as it is")
+            # The marker stays: final assembly has not happened, so a later run must still
+            # be able to settle (and a new attempt's marker is never this round's to remove).
+            return True
+        # `settling`: this assembly is the one that finishes the round, so the marker still on
+        # disk is ours, not an interruption — without it every finished round wrote the
+        # INTERRUPTED item into §6 (eduralph/pdca-harness#1120). The marker goes only after the
+        # SUMMARY is written, so a crash during assembly still resumes; one between the two
+        # leaves a finished SUMMARY and a stale marker, which the next `pdca run` clears.
+        assemble.assemble_summary(d, cfg, settling=True)
     marker.unlink(missing_ok=True)
     return True

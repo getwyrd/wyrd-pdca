@@ -8,7 +8,11 @@ reads the result via :mod:`pdca_harness.state`.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import os
 import re
+from collections.abc import Iterator
 from pathlib import Path
 
 # Canonical §9 outcome tokens written into SUMMARY.md. The token → bundle-state
@@ -288,7 +292,33 @@ def unrecordable(summary_path: Path) -> str:
     return ""
 
 
+@contextlib.contextmanager
+def summary_lock(summary_path: Path) -> Iterator[None]:
+    """Hold the bundle's SUMMARY against the other writer: :func:`record`, and Pass B's
+    final re-assembly (:func:`settle.settle`), which would otherwise write over a sign-off
+    recorded while it assembled. An advisory lock on the bundle directory, so no file is
+    added to it; an editor's save is not held by it. Not re-entrant.
+
+    INSTANCE DELTA (eduralph/pdca-harness#1175): wyrd-pdca#335."""
+    fd = os.open(summary_path.parent, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)   # releases the lock
+
+
 def record(summary_path: Path, *, action: str, by: str, date: str, delta: str = "") -> None:
+    """:func:`_record_locked` under :func:`summary_lock` (wyrd-pdca#335).
+
+    INSTANCE DELTA (eduralph/pdca-harness#1175)."""
+    if not summary_path.parent.is_dir():
+        return _record_locked(summary_path, action=action, by=by, date=date, delta=delta)
+    with summary_lock(summary_path):
+        _record_locked(summary_path, action=action, by=by, date=date, delta=delta)
+
+
+def _record_locked(summary_path: Path, *, action: str, by: str, date: str, delta: str = "") -> None:
     """Write the human's §9 decision into ``SUMMARY.md`` in place.
 
     ``action`` is one of ``accept`` / ``iterate-do`` / ``iterate-plan`` / ``discontinue``.

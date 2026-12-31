@@ -24,6 +24,7 @@ import io
 import json
 import shutil
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -419,6 +420,25 @@ class SignOffDuringPassB(_Base):
                 settle.settle(d, cfg)
             self.assertEqual(len(asked), calls, ticks)
             self.assertEqual(not (d / settle.MARKER).exists(), finished, ticks)
+
+    def test_a_sign_off_made_during_the_final_assembly_is_not_written_over(self) -> None:
+        cfg, d = self._pass_a()
+        real = assemble.assemble_summary
+        human = threading.Thread(target=signoff.record, args=(d / "SUMMARY.md",), kwargs={
+            "action": "iterate-do", "by": "h", "date": "d", "delta": "my reason"})
+
+        def meanwhile(*a, **kw):
+            human.start()
+            human.join(0.3)          # held by the lock; unheld, it would finish here
+            real(*a, **kw)
+
+        with mock.patch.object(assemble, "assemble_summary", side_effect=meanwhile), \
+             mock.patch("pdca_harness.driver._size_backstop"), \
+             contextlib.redirect_stderr(io.StringIO()), \
+             contextlib.redirect_stdout(io.StringIO()):
+            settle.settle(d, cfg)
+        human.join(5)
+        self.assertIn("my reason", (d / "SUMMARY.md").read_text(encoding="utf-8"))
 
     def test_no_accept_while_the_settlement_is_unfinished(self) -> None:
         cfg, d = self._pass_a()
