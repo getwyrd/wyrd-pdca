@@ -22,6 +22,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 from pdca_harness.config import Config  # noqa: E402  (the package is dependency-free)
 
 
+#: The floor pyproject.toml's `triage` extra declares; an older SDK imports but the call fails.
+MIN_SDK = (2, 20)
+
+
+def sdk_problem(python: str) -> str | None:
+    """Why the triage's SDK is unusable in ``python``: absent, or older than :data:`MIN_SDK`."""
+    probe = ("import anthropic; v = anthropic.__version__; print(v); "
+             f"raise SystemExit(0 if tuple(map(int, v.split('.')[:2])) >= {MIN_SDK} else 3)")
+    got = subprocess.run([python, "-c", probe], capture_output=True, text=True)
+    if not got.returncode:
+        return None
+    fix = "make install" if python == sys.executable else f"{python} -m pip install -e '.[triage]'"
+    if got.returncode == 3:
+        floor = ".".join(map(str, MIN_SDK))
+        return f"the `anthropic` SDK in {python} is {got.stdout.strip()}, older than {floor} (`{fix}`)"
+    return f"the `anthropic` SDK does not import in {python} (`{fix}`)"
+
+
 def driver_python(root: Path) -> str:
     """The interpreter the triage is imported in, which is the driver's own.
 
@@ -58,9 +76,9 @@ def key_problem(cfg: Config) -> str | None:
 def problems(cfg: Config, root: Path) -> list[str]:
     found = []
     python = driver_python(root)
-    if subprocess.run([python, "-c", "import anthropic"], capture_output=True).returncode:
-        fix = "make install" if python == sys.executable else f"{python} -m pip install -e '.[triage]'"
-        found.append(f"the `anthropic` SDK does not import in {python} (`{fix}`)")
+    no_sdk = sdk_problem(python)
+    if no_sdk:
+        found.append(no_sdk)
     no_key = key_problem(cfg)
     if no_key:
         found.append(no_key)

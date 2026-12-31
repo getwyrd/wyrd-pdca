@@ -77,6 +77,11 @@ class FdbClusterRows(unittest.TestCase):
         self.fake("docker", "exit 1")
         self.assertNotEqual(run_row("fdb cluster healthy", self.env), 0)
 
+    def test_unset_without_the_server_image_warns(self):
+        self.fake("docker", '[ "$1" != image ]')
+        self.assertNotEqual(run_row("fdb cluster healthy", self.env), 0)
+        self.assertIn("docker pull", row("fdb cluster healthy")["hint"])
+
     def test_a_missing_file_warns_and_says_to_unset(self):
         self.assertNotEqual(run_row("fdb cluster file", self.named(self.dir / "gone")), 0)
         self.assertIn("Unset it", row("fdb cluster file")["hint"])
@@ -174,6 +179,28 @@ class FindingTriageHost(unittest.TestCase):
         cfg = SimpleNamespace(root=self.root)   # probe reads nothing else
         cmd = f'test "$PDCA_DRIVER_PYTHON" = "{sys.executable}"'
         self.assertEqual(doctor.probe(cmd, cfg), 0)
+
+    def test_an_sdk_below_the_declared_floor_is_named(self):
+        package = self.root / "fake" / "anthropic"
+        package.mkdir(parents=True)
+        self.host(sdk=True, key=True)
+        self.env.update(PDCA_DRIVER_PYTHON=sys.executable, PYTHONPATH=str(package.parent))
+        for version, want in (("2.19.9", 1), ("2.20.0", 0), ("3.0.0", 0)):
+            (package / "__init__.py").write_text(f'__version__ = "{version}"\n', encoding="utf-8")
+            shutil.rmtree(package / "__pycache__", ignore_errors=True)
+            got = self.check()
+            self.assertEqual(got.returncode, want, f"{version}: {got.stdout}{got.stderr}")
+            self.assertEqual("older than 2.20" in got.stdout, bool(want), version)
+
+    def test_the_floor_matches_pyproject(self):
+        extra = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(extra["project"]["optional-dependencies"]["triage"], ["anthropic>=2.20"])
+        self.assertIn("MIN_SDK = (2, 20)", (ROOT / "scripts/checks/finding_triage_host.py")
+                      .read_text(encoding="utf-8"))
+
+    def test_the_doctor_row_starts_the_check_with_the_drivers_interpreter(self):
+        env = {**self.env, "PDCA_DRIVER_PYTHON": self.stub("driver-python", 7)}
+        self.assertEqual(run_row("finding-triage host", env), 7)
 
     def test_off_mode_needs_nothing(self):
         self.configure("off")
