@@ -220,6 +220,16 @@ reviewer's C5 symptom-guard smell-test, moved to where the error starts. Keep it
 category-gated; a category graduates to an unconditional gate only on evidence
 (`docs/principles.md` §8).
 
+## A protocol's rules live in its adapter (wyrd-pdca#295)
+
+Ask of every brief: **does it add a rule, check, wire answer or term that exists to serve one
+wire protocol** (e.g. an S3 limit or error name)? If so, `Protocol layer` places it in that
+protocol's adapter crate and cites why (wyrd `AGENTS.md`, *Architecture invariants*;
+ADR-0010, ADR-0046). Core and the seam stay protocol-neutral: nothing protocol-specific
+goes into them — not even passed in as a parameter or added as an enum variant — unless the
+human decides so explicitly, and the field records that decision. Ask it before handoff, of
+each child of a split too.
+
 ## Deferred gaps carry a marker in the code (Act 2026-12-10)
 
 When Scope puts out of scope a gap that the rubric would still flag in the code this slice

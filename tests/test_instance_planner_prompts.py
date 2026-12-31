@@ -28,5 +28,19 @@ class PriorArtRecord(unittest.TestCase):
             self.assertIn(part, field)
 
 
+class ProtocolLayer(unittest.TestCase):
+    """getwyrd/wyrd-pdca#295."""
+
+    def test_both_planner_prompts_ask_which_layer_owns_a_protocol_rule(self):
+        for rel in PROMPTS:
+            body = text(rel)
+            for part in ("exists to serve one wire protocol", "adapter crate",
+                         "core and the seam stay protocol-neutral"):
+                self.assertIn(part, body, f"{rel}: {part}")
+
+    def test_the_brief_template_has_the_field(self):
+        self.assertIn("- **protocol layer:**", text("templates/brief.md.tpl"))
+
+
 if __name__ == "__main__":
     unittest.main()

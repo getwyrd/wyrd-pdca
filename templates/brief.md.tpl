@@ -30,6 +30,10 @@
   framework docs / internal rule) per `docs/principles.md` §3–§6. SELF-TEST: could Do
   satisfy this by guarding a single module? If yes, it's the narrow symptom-sentence —
   widen it. Omit only for non-structural behavioural bug fixes (principles.md §1.1).>
+- **Protocol layer:** <only when the slice adds a rule, check, wire answer or term that exists for
+  one wire protocol (wyrd-pdca#295): the adapter that owns it, with the citation. Core and the
+  seam gain nothing protocol-specific without an explicit human decision, recorded here.
+  Delete the line otherwise>
 - **Repo + branch target:** <owner/repo> @ <branch>   (resolve here at Plan — do not leave to Do)
 - **Onto branch:** <remote>/<existing-pr-branch>   (optional — stack the fix as a commit onto an existing open PR's branch instead of opening a new PR; the fix is tested, committed, and pushed against THIS branch; docs 03)
 - **Depends on:** <id>[, <id>…]   (optional — ids only on the value line, any trailing note is ignored; the PRIMARY ordering field. A batch runs as dependency WAVES: this bundle lands in a later wave than its prereqs and builds on their accepted result — the wave driver folds each wave's accepted work onto the base the next builds on, so no human merge is needed between them; docs 09. Under `[driver] wave_mode = "none"` nothing is folded: this bundle is held until each prereq's PR has merged into this bundle's own target base — merge it, then re-run; docs 07)
