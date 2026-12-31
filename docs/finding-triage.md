@@ -50,7 +50,11 @@ the human whatever its priority.
 
 - **AI decides (DESIGN P2/P3):** the triage states the decision and its reason. It is written
   into the brief as a marked "AI-decided" note, the engine rebuilds, and §6 lists every AI
-  decision so the human can overrule one at sign-off.
+  decision so the human can overrule one at sign-off. The row and the brief carry the whole
+  decision. To keep a choice, tick its row. To overrule it, tick its row **and** record
+  iterate-plan with your choice: the tick retires that row, leaving other deferred findings
+  in place, so never accept with an overruled row. A DESIGN P2/P3 finding with no stated
+  decision is not an AI decision: it goes to the human like a HUMAN finding.
 - **Follow-up issue (IMPL P3):** the triage proposes a title; the item does not hold the round.
 
 ## Routing a round (deterministic code)
@@ -59,10 +63,11 @@ In this order:
 
 1. Any **DESIGN P0/P1** → stop for the human (rebuilding against a brief with an open
    P0/P1 design issue wastes a round).
-2. Any **IMPL P0–P2**, any **DESIGN P2/P3** (its AI decision goes into the brief), or a red
-   gating gate → the engine rebuilds. HUMAN findings beside it are held for the handover, as
-   today (#409).
-3. Any **HUMAN** finding → stop for the human.
+2. Any **IMPL P0–P2**, any **DESIGN P2/P3 with a decision** (it goes into the brief), or a
+   red gating gate → the engine rebuilds. HUMAN findings beside it (and undecided DESIGN
+   P2/P3) are held for the handover, as today (#409). One that is about a review or gate
+   that gave no verdict is not held: the next Check runs it again.
+3. Any **HUMAN** finding, or a **DESIGN P2/P3 with no decision** → stop for the human.
 4. Otherwise → ready for the human's accept, with the IMPL P3 follow-ups listed and every
    earlier AI decision in §6 for overrule. The engine never accepts on its own (C6).
 
@@ -71,10 +76,25 @@ choice the patch has not made (or made indefensibly) is listed, so it always mea
 
 `[driver].max_auto_iters` stays as a backstop on rebuilds, not as their trigger.
 
-Whenever the live route hands over instead of rebuilding (a stop, a rebuild the spent cap
-turned into a stop, the size backstop, an unreadable ledger), every DESIGN P0/P1 and HUMAN
-finding the triage raised is added to §6 as an open row, `<summary> at <path:line>
-(finding triage: <type> <priority>)`, unless the row is already there. The shared accept
-guard does the same before it reads §6, so an accept recorded in the bundle and `pdca
-signoff --accept` are held too. C6 then refuses an accept until the human has ticked each
-one, so a finding only the triage raised cannot be accepted past unseen (#349).
+In live mode every finding the triage leaves to the human (DESIGN P0/P1, undecided DESIGN
+P2/P3, HUMAN) is an open §6 row, `<summary> at <path:line> (finding triage: <type>
+<priority>)`, unless the row is already there. A path with capitals is followed by a short
+digest (`#1a2b3c4d`), so two locations differing only by case stay two rows. Assembly
+renders these rows, with or without auto-iterate; a hand-over and the shared accept guard
+(also `pdca signoff --accept`) add any that are missing. C6 then refuses an accept until
+the human has ticked each one, so a finding only the triage raised cannot be accepted past
+unseen (#343, #349, #358). Model text in §6, the ledger and the brief is escaped as in §5.
+
+A stored record missing a required field, or with one of the wrong type, is not used: it is
+neither a cache hit nor a live route.
+
+## Settled rows and the triage
+
+`pdca flow` runs the settled gate rows only on a round ready for acceptance. With the triage
+live, "implementation work left" means what the triage would rebuild for; otherwise the §6
+IMPL items. What the human has ticked in §6 counts as cleared. A settlement left unfinished
+is completed before anything else is decided, and no accept is recorded until it is. Ticks
+made while it runs are kept, and a sign-off made meanwhile is never written over.
+
+With `[finding_triage] gate_logs = true`, the gate-log limits (8 KB per log, 40 KB in all)
+apply to the escaped text sent, not to the raw log.

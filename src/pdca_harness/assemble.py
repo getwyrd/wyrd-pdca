@@ -615,6 +615,13 @@ def assemble_summary(d: Path, cfg: Config, *, settling: bool = False) -> None:
     # …plus every HUMAN finding an auto-iterate round deferred (#409), which lives only in
     # the ledger once its round's SUMMARY is archived.
     needs_human += _deferred_needs_human(d, needs_human)
+    # INSTANCE DELTA (eduralph/pdca-harness#1151): with the triage live, the findings it
+    # leaves to the human are §6 rows before any sign-off opens, whether or not
+    # auto-iterate is on (wyrd-pdca#343, #358). Shadow mode has no live record: unchanged.
+    if record := finding_triage.live_record(d, cfg):
+        seen = {_norm_text(t) for t in needs_human}
+        needs_human += [r for r in finding_triage.blocker_rows(record)
+                        if _norm_text(r) not in seen]
 
     advisory_block = "\n".join(
         f"\n### Advisory — {p.stem.removeprefix('check-advisory-')}\n\n{t.strip()}"
