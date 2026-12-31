@@ -129,6 +129,25 @@ class Budget(unittest.TestCase):
             if proc.poll() is None:
                 proc.kill()
 
+    def test_budget_expiry_stops_what_cargo_mutants_left_behind(self) -> None:
+        # #371: a child cargo-mutants is blocked on never sees the foreground timeout's signal.
+        # It ignores SIGINT here, holds stdout, and sits in a session of its own for good measure.
+        child_file = self.tmp / "child.pid"
+        self._install(f"setsid bash -c 'echo $$ > {child_file}; trap \"\" INT; exec sleep 40' &\n"
+                      "sleep 1; trap 'exit 130' INT; sleep 60 & wait")
+        started = time.monotonic()
+        try:
+            r = subprocess.run(["bash", str(SCRIPT)], env=self._env(), capture_output=True,
+                               text=True, timeout=240)
+            self.assertLess(time.monotonic() - started, 30, "the leftover child kept tee open")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("PARTIAL", r.stdout)
+            self.assertFalse(_pid_alive(int(child_file.read_text())), r.stderr)
+        finally:
+            if child_file.is_file():
+                with contextlib.suppress(ProcessLookupError, ValueError):
+                    os.kill(int(child_file.read_text()), signal.SIGKILL)
+
     def test_a_capped_run_with_no_survivors_passes_marked_partial(self) -> None:
         r = self._run(missed=False, hang=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
