@@ -754,15 +754,13 @@ def _no_verdict(d: Path, items: list, f: dict) -> bool:
         (silent if quiet else spoke).append(("advisory", leaf))
     known = ([(k, _words(n), True) for k, n in silent]
              + [(k, _words(n), False) for k, n in spoke])
-    # The first reading that names a known source decides. A gate and a leaf may share a
-    # name: unless the source says which it is, both must have been silent, and anything
-    # else is held (the safe side).
+    # The first reading that names a known source decides, and the wording is then not asked.
+    # A gate and a leaf may share a name: unless the source says which it is, both must have
+    # been silent, and anything else is held (the safe side).
     for kind, name in _source_forms(f.get("source")):
         found = [quiet for k, n, quiet in known if name and n == name and kind in ("", k)]
         if found:
-            if all(found):
-                return True
-            break
+            return all(found)
     return any(autoiterate._same_finding(f["summary"], t) for t in rows)
 
 

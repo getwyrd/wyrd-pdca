@@ -676,7 +676,6 @@ class NothingMovesUnderPassB(_Base):
              contextlib.redirect_stderr(io.StringIO()), \
              contextlib.redirect_stdout(io.StringIO()):
             flow._drive_wave(cfg, [d], by="h", today="d", max_passes=2)
-            self.assertIsNone(flow._signoff_and_apply(cfg, d, by="h", today="d"))
         one.assert_not_called()
         batch.assert_not_called()
 

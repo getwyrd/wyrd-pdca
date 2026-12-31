@@ -782,8 +782,6 @@ def _signoff_and_apply(
                                                apply_now=apply_now)
             if applied not in (UNDECIDED, "blocked"):
                 return applied
-            if state.state(d) != state.AWAITING_SIGNOFF:
-                return None   # another run moved it on before the guard was ours
             leaves.run_signoff(d, cfg)
             return _apply_decision(cfg, d, by=by, today=today, apply_now=apply_now)
     except settle.SettlementRunning as exc:

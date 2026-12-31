@@ -1000,6 +1000,17 @@ class LiveFollowUps(_LiveBase):
             self.assertFalse(ft._no_verdict(self.d, items, {
                 "summary": "accept the risk of the new API?", "source": source}), source)
 
+    def test_a_reporting_source_is_not_matched_on_wording(self) -> None:  # #342, #350
+        items = [mock.Mock(no_verdict=True,
+                           text="Integration tests unverifiable — missing Docker")]
+        (self.d / "check-gates.json").write_text(json.dumps({"rows": [
+            {"check": "it", "rule_id": "it", "result": "unverifiable"}]}), encoding="utf-8")
+        (self.d / "check-review.md").write_text("a finding\n", encoding="utf-8")
+        finding = {"summary": "Integration tests unverifiable — missing Docker; require an "
+                              "alternate oracle"}
+        self.assertFalse(ft._no_verdict(self.d, items, {**finding, "source": "reviewer"}))
+        self.assertTrue(ft._no_verdict(self.d, items, {**finding, "source": "somewhere"}))
+
     def test_assembly_puts_the_blockers_in_section_6_without_auto_iterate(self) -> None:
         from pdca_harness import signoff                                   # #343, #358
         self.cfg.auto_iterate = False
