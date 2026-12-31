@@ -10,12 +10,14 @@
 #   * GREEN  with the fix applied, and
 #   * RED    with the production change reverted (the added test kept) — i.e. the
 #     test really catches the bug the fix resolves.
-# Passes iff green-with-fix AND red-without-fix.
+# Passes (exit 0) iff green-with-fix AND red-without-fix. A run that could only do the GREEN
+# leg is never a pass (#297): it is UNVERIFIABLE (below), so the record does not claim a red
+# that never ran and the run does not count toward the row's `promote_after`.
 #
 # Co-located test (the test lives INSIDE a modified production file, so the patch
 # adds no separate `*/tests/*.rs`): the fix and test can't be split, so the gate
-# runs GREEN-ONLY with a warning and passes on green — the whole-tree C4-ci still
-# gates it. Ship the test as its own file (crates/<c>/tests/<t>.rs) to earn the
+# runs GREEN-ONLY and reports `PDCA-UNVERIFIABLE: green-only: …` on green — the whole-tree
+# C4-ci still gates it. Ship the test as its own file (crates/<c>/tests/<t>.rs) to earn the
 # full red->green.
 #
 # Cfg-gated test targets (#104): a test whose crate root is `#![cfg(NAME)]` compiles to
@@ -64,6 +66,8 @@
 #
 # UNVERIFIABLE (exit 77 -> §6 NEEDS-HUMAN, non-gating): the gate could not MEASURE the
 # bundle. Not a verdict on the fix — the absence of one.
+#   * Green-only (#297): a co-located test, or a test in a crate the patch creates. The GREEN
+#     leg passed, but there was nothing to run a RED leg against.
 #   * Zero tests ran (#114). `cargo test` exits 0 on a target that compiled to nothing, so an
 #     exit-status check reads an empty binary as a pass. Scoring that green is a false green in
 #     the very gate meant to prove the fix is real; scoring it red accuses a correct bundle of a
@@ -519,14 +523,16 @@ fi
 # --- RED: revert the production change, keep the added test, the test must fail ----
 if [ "${#ADDED_TESTS[@]}" -eq 0 ] || [ "$GREEN_ONLY" = 1 ]; then
   if [ "$GREEN_ONLY" = 1 ]; then
-    echo "run-verify.sh: PASS (green-only) — the test lives in a crate this patch CREATES, so it has" >&2
+    echo "run-verify.sh: GREEN-ONLY — the test lives in a crate this patch CREATES, so it has" >&2
     echo "               no pre-patch state to isolate a RED against; C4-ci gates the whole tree (#88)." >&2
+    echo "PDCA-UNVERIFIABLE: green-only: passed with the fix, no RED ran (the test's crate is new in this patch)" >&2
   else
-    echo "run-verify.sh: PASS (green-only) — test is co-located with the fix (no separate */tests/*.rs)," >&2
+    echo "run-verify.sh: GREEN-ONLY — test is co-located with the fix (no separate test target)," >&2
     echo "               so the per-fix RED can't be isolated; C4-ci gates the whole tree. Ship the test" >&2
     echo "               as its own file to earn the full red->green." >&2
+    echo "PDCA-UNVERIFIABLE: green-only: passed with the fix, no RED ran (the patch adds no separate test target)" >&2
   fi
-  exit 0
+  exit 77
 fi
 
 git -C "$VERIFY" reset -q --hard "$BASE_REF"

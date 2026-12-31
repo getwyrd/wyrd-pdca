@@ -363,4 +363,16 @@ declares "RED leg ran 0 tests (#278)" "with production reverted the target ran 0
 runv one RED_N=0 STUB_RED_RC=101
 declares "RED leg did not build (#278)" "cargo exited 101 on the reverted base before running a test"
 
+# 13. green-only is not a red->green pass (#297): exit 77 and a `green-only:` reason, so the
+#     harness records `unverifiable` and `promote_after` does not count the run.
+mkpatch colocated
+runv colocated
+declares "co-located test (#297)" "green-only: passed with the fix, no RED ran (the patch adds no separate test target)"
+check "co-located test: only the GREEN leg ran" "1" "$(printf '%s\n' "$LOG" | grep -c .)"
+printf 'diff --git a/crates/n/Cargo.toml b/crates/n/Cargo.toml\nnew file mode 100644\n--- /dev/null\n+++ b/crates/n/Cargo.toml\n@@ -0,0 +1,2 @@\n+[package]\n+name = "n"\n' > "$TMP/newc"
+mkpatch newcrate-run crates/n/tests/t.rs
+cat "$TMP/newc" >> "$TMP/newcrate-run/patch.diff"
+runv newcrate-run
+declares "test in a new crate (#297)" "green-only: passed with the fix, no RED ran (the test's crate is new in this patch)"
+
 [ "$fail" -eq 0 ] && { echo "test_run_verify.sh: all passed"; exit 0; } || { echo "test_run_verify.sh: FAILURES"; exit 1; }
