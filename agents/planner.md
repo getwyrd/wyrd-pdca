@@ -223,6 +223,23 @@ gating T4 batch review blocks on a gap the brief already deferred, and the human
 `review-rejected.md` row has to clear it by hand (668: 5 blocking findings, two deferred
 classes, no marker; 1192 round 1: blocked on the deadline deferred to #1191).
 
+## Record the prior-art search in the brief (wyrd-pdca#399)
+
+**INSTANCE DELTA** (eduralph/pdca-harness#1286: merged, ships in 0.61.0 — drop this section
+at that upgrade). The reviewer cannot search the project's history, so it has only what the
+brief shows. `Prior-art check` therefore records, for **every file in scope** — each one the
+patch may change, tests and `xtask` included:
+
+- the base commit you searched at;
+- **merged history**: `git -C <checkout> log --oneline <base> -- <path>`;
+- **open PRs, and closed or rejected ones**: `gh pr list --repo <owner/repo> --state all
+  --limit 2000 --json number,state,title,files --jq '.[] | select(.state != "MERGED" and
+  any(.files[]; .path == "<path>")) | "#\(.number) \(.state) \(.title)"'`;
+- **what came back**, per file. "Nothing" is a result: write it.
+
+A file that enters scope later is searched before handoff. In a split, each child's brief
+carries the record for its own files.
+
 ## If the slice is too big, split it HERE — the whole split happens in this beat
 
 A split produces briefs, and authoring briefs is your beat. Nobody downstream can do it:

@@ -130,7 +130,9 @@
   globally-wrong call — an empty local redb where the peer resolves TiKV, a positional id
   where the peer uses the registered domain — is avoided. Cite it precisely; anything not
   cited stays out of Do's input.
-- **Prior-art check (triage cycles):** <searched by file path — merged history / open PRs / closed PRs — result>
+- **Prior-art check:** <INSTANCE DELTA (eduralph/pdca-harness#1286, ships in 0.61.0; wyrd-pdca#399):
+  for EVERY file in scope — the base commit searched at, what was searched (merged history /
+  open PRs / closed and rejected PRs) and what each returned ("nothing" included)>
 - **Disposition hint:** <one triage flag — drives the driver's Do path. FIX (full
   Do+Check band): `likely-fix`, `POSSIBLY-FIXED → verify first` (needs verification, so
   NOT close). CLOSE / no-fix (FAST-PATHED — builder + reviewer leaves skipped, routed
