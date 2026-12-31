@@ -273,6 +273,11 @@ def accept_blockers(d: Path, cfg: Config | None = None) -> list[str]:
     ``## 6. NEEDS-HUMAN`` block a leaf quoted into §5 (``signoff._needs_human_section``).
     Read from the quote, a block of ticked rows passed an accept over open rows below it.
 
+    INSTANCE DELTA (eduralph/pdca-harness#1175): an unfinished settled round refuses the
+    accept whatever §6 says, since a SUMMARY assembled before it does not show what its rows
+    found (wyrd-pdca#335).
+
+    INSTANCE DELTA (eduralph/pdca-harness#1151): the finding triage.
     With the finding triage live (``cfg`` given), the blockers of this round's triage record
     are put into §6 too (``finding_triage.hand_over``), so neither an accept already recorded
     in the bundle, which never reaches ``_triage_iterate``, nor ``pdca signoff --accept``
@@ -286,7 +291,13 @@ def accept_blockers(d: Path, cfg: Config | None = None) -> list[str]:
     if record is not None and (added := finding_triage.hand_over(d, record)):
         print(f"{d.name} — finding triage: added {added} finding(s) for the human to §6 "
               "NEEDS-HUMAN", file=sys.stderr)
-    return signoff.open_needs_human(d / "SUMMARY.md")
+    blockers = signoff.open_needs_human(d / "SUMMARY.md")
+    if (d / settle.MARKER).is_file():
+        unfinished = (f"- settled round not finished (running or interrupted) — `pdca run "
+                      f"{d.name.removeprefix('issue_')}` completes it")
+        print(f"{d.name} — {unfinished[2:]}", file=sys.stderr)
+        blockers = [*blockers, unfinished]
+    return blockers
 
 
 def _same_wave_refused(cfg: Config, d: Path, same_wave: _SameWave) -> bool:
@@ -741,6 +752,16 @@ def _auto_iterate_or_settle(
     Returns True iff the bundle was routed to ITERATE_DO. A rebuild never pays for the
     settled rows; a hand-over always has them (#302). The second decision is what keeps a
     gating settled row gating: its hard fail is an IMPL item, so it rebuilds as before."""
+    # INSTANCE DELTA (eduralph/pdca-harness#1175): a settlement an earlier run left
+    # unfinished is completed before anything is decided. Deciding first could rebuild on
+    # the live triage's record and archive the attempt unsettled (wyrd-pdca#346, #354).
+    if (d / settle.MARKER).is_file() and state.state(d) == state.AWAITING_SIGNOFF:
+        settle.settle(d, cfg)
+        if (d / settle.MARKER).exists():
+            print(f"flow: {d.name} — settled round not finished; not auto-iterating",
+                  file=sys.stderr)
+            return False
+        return _maybe_auto_iterate(cfg, d, by=by, today=today, apply_now=apply_now)
     if _maybe_auto_iterate(cfg, d, by=by, today=today, apply_now=apply_now):
         return True
     if state.state(d) != state.AWAITING_SIGNOFF:

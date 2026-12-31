@@ -28,7 +28,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from pdca_harness import assemble, driver, flow, gates, settle, state
+from pdca_harness import (assemble, driver, finding_triage, flow, gates, settle, signoff,
+                          state)
 from pdca_harness.config import Config, LeafConfig
 
 
@@ -283,8 +284,8 @@ class FlowDecision(unittest.TestCase):
         self.assertEqual(self._decide([False], settled=False), (False, 1, 1))
 
 
-class OnlyWhenAcceptable(unittest.TestCase):
-    """Pass B runs the settled rows only on a round that could be accepted as it stands."""
+class _Pending(unittest.TestCase):
+    """A bundle with one pending advisory row."""
 
     def setUp(self) -> None:
         import tempfile
@@ -298,6 +299,10 @@ class OnlyWhenAcceptable(unittest.TestCase):
     def tearDown(self) -> None:
         import shutil
         shutil.rmtree(self.d.parent, ignore_errors=True)
+
+
+class OnlyWhenAcceptable(_Pending):
+    """Pass B runs the settled rows only on a round that could be accepted as it stands."""
 
     def _decide(self, impl: list[str]) -> int:
         with mock.patch.object(flow, "_maybe_auto_iterate", return_value=False), \
@@ -338,6 +343,121 @@ class OnlyWhenAcceptable(unittest.TestCase):
             self.assertEqual(settle.open_impl(self.d, mock.Mock()), ["fix x"])
         with mock.patch.object(assemble, "collect_needs_human", side_effect=OSError("x")):
             self.assertEqual(settle.open_impl(self.d, mock.Mock()), [])
+
+
+class SignOffDuringPassB(_Base):
+    """wyrd-pdca#335: nothing a human records while Pass B runs is lost."""
+
+    def _pass_a(self) -> tuple[Config, Path]:
+        cfg = _cfg(self.tmp, [_row("slow", "true", rounds="settled")])
+        cfg.defer_settled_rows = True
+        d = self._bundle(cfg)
+        (d / "check-review.md").write_text("# Review\n\n- NEEDS-HUMAN — pick a name\n",
+                                           encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()):
+            gates.run_gates(d, cfg)
+            assemble.assemble_summary(d, cfg)
+        return cfg, d
+
+    def _settle(self, cfg: Config, d: Path, human) -> None:
+        real = gates.run_settled
+
+        def meanwhile(*a, **kw):
+            human(d / "SUMMARY.md")
+            return real(*a, **kw)
+
+        with mock.patch.object(gates, "run_settled", side_effect=meanwhile), \
+             mock.patch("pdca_harness.driver._size_backstop"), \
+             contextlib.redirect_stderr(io.StringIO()), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(settle.settle(d, cfg))
+
+    def test_a_tick_made_during_pass_b_is_kept(self) -> None:
+        cfg, d = self._pass_a()
+
+        def tick(summary: Path) -> None:
+            text = summary.read_text(encoding="utf-8").replace("- [ ] ", "- [x] ")
+            text = text.replace("## 7.", "- [x] a row the human added\n\n## 7.")
+            summary.write_text(text, encoding="utf-8")
+
+        self._settle(cfg, d, tick)
+        summary = d / "SUMMARY.md"
+        ticked = " | ".join(signoff.cleared_needs_human(summary))
+        self.assertIn("pick a name", ticked)
+        self.assertIn("a row the human added", ticked)
+        self.assertNotIn("NEVER RAN", ticked)
+        self.assertEqual(signoff.open_needs_human(summary), [])
+        self.assertFalse((d / settle.MARKER).exists())
+
+    def test_a_sign_off_made_during_pass_b_is_not_written_over(self) -> None:
+        cfg, d = self._pass_a()
+        self._settle(cfg, d, lambda s: signoff.record(s, action="iterate-do", by="h",
+                                                      date="d", delta="my reason"))
+        self.assertIn("my reason", (d / "SUMMARY.md").read_text(encoding="utf-8"))
+        self.assertTrue((d / settle.MARKER).exists())
+
+    def test_no_accept_while_the_settlement_is_unfinished(self) -> None:
+        cfg, d = self._pass_a()
+        summary = d / "SUMMARY.md"
+        summary.write_text(summary.read_text(encoding="utf-8").replace("- [ ]", "- [x]"),
+                           encoding="utf-8")
+        self.assertEqual(flow.accept_blockers(d, cfg), [])
+        (d / settle.MARKER).write_text('{"ids": ["slow"]}\n', encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(flow.accept_blockers(d, cfg))
+
+
+class ResumeBeforeDeciding(_Pending):
+    """wyrd-pdca#346, #354: an unfinished settlement is completed before any decision."""
+
+    def test_the_marker_is_settled_before_the_first_decision(self) -> None:
+        (self.d / settle.MARKER).write_text('{"ids": ["C5-mutants"]}\n', encoding="utf-8")
+        order: list[str] = []
+
+        def run(d, cfg):
+            order.append("settle")
+            (d / settle.MARKER).unlink()
+            return True
+
+        with mock.patch.object(flow, "_maybe_auto_iterate",
+                               side_effect=lambda *a, **k: order.append("decide") or False), \
+             mock.patch.object(flow.settle, "settle", side_effect=run), \
+             mock.patch.object(flow.state, "state", return_value=state.AWAITING_SIGNOFF):
+            flow._auto_iterate_or_settle(mock.Mock(), self.d, by="b", today="t",
+                                         apply_now=True)
+        self.assertEqual(order, ["settle", "decide"])
+
+
+class ClearedFindings(unittest.TestCase):
+    """wyrd-pdca#360, #362, #364: what decides whether Pass B is worth running."""
+
+    def setUp(self) -> None:
+        self.d = Path(tempfile.mkdtemp())
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def _open(self, section: str, record: dict | None = None,
+              items: tuple[str, ...] = ("fix the parser", "fix the retry loop")) -> list[str]:
+        (self.d / "SUMMARY.md").write_text(f"## 6. NEEDS-HUMAN\n{section}", encoding="utf-8")
+        found = [assemble.NeedsHumanItem(t, assemble.IMPL) for t in items]
+        with mock.patch.object(assemble, "collect_needs_human", return_value=found), \
+             mock.patch.object(finding_triage, "live_record", return_value=record):
+            return settle.open_impl(self.d, mock.Mock())
+
+    def test_ticked_impl_items_are_cleared(self) -> None:
+        self.assertEqual(self._open("- [x] fix the parser\n- [ ] fix the retry loop\n"),
+                         ["fix the retry loop"])
+        self.assertEqual(self._open("- [x] fix the parser\n- [x] fix the retry loop\n"), [])
+
+    def test_the_live_triage_decides_what_is_implementation_work(self) -> None:
+        finding = {"summary": "the test gap", "path_line": "a.rs:3"}
+        record = {"routing": {"rebuild_for": [finding], "ai_decided": [], "gating_red": []}}
+        self.assertEqual(self._open("- [ ] untagged gap\n", record, items=()),
+                         ["the test gap"])
+        none = {"routing": {"rebuild_for": [], "ai_decided": [], "gating_red": []}}
+        self.assertEqual(self._open("- [ ] fix the parser\n", none), [])
+        self.assertEqual(self._open("- [x] gap at a.rs:3\n- [ ] other\n", record), [])
 
 
 class RunIssueSafetyNet(unittest.TestCase):

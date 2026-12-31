@@ -106,15 +106,54 @@ def needs_settle(d: Path) -> bool:
 
 
 def open_impl(d: Path, cfg: Config) -> list[str]:
-    """The implementation-level (IMPL) findings in this round's §6: work a rebuild still has
-    to do, so the round is not ready for acceptance. A red gating row is one of them. If §6
-    cannot be read, nothing is reported: the settled rows then run (more evidence, never
-    less)."""
-    from . import assemble  # lazy: assemble imports this module
+    """The implementation-level work a rebuild still has to do on this round, so it is not
+    ready for acceptance: the §6 IMPL findings (a red gating row is one), or, with the
+    finding triage live and its record usable, what the triage would rebuild for. What the
+    human has ticked in §6 is cleared (wyrd-pdca#360, #362); with every §6 row ticked,
+    nothing is left. If this cannot be read, nothing is reported: the settled rows then run
+    (more evidence, never less).
+
+    INSTANCE DELTA (eduralph/pdca-harness#1175): the ticks.
+    INSTANCE DELTA (eduralph/pdca-harness#1151): the live triage (wyrd-pdca#364)."""
+    from . import assemble, autoiterate, finding_triage, signoff  # lazy: import cycles
     try:
-        return [i.text for i in assemble.collect_needs_human(d, cfg) if i.kind == assemble.IMPL]
+        summary = d / "SUMMARY.md"
+        ticked = [autoiterate._row_text(x) for x in signoff.cleared_needs_human(summary)]
+        still_open = {autoiterate._row_text(x) for x in signoff.open_needs_human(summary)}
+        if ticked and not still_open:
+            return []
+
+        def cleared(text: str, where: str = "") -> bool:
+            key = autoiterate._norm(text)
+            if key in still_open:
+                return False
+            where = autoiterate._norm(where)
+            return any(key in row or autoiterate._same_finding(key, row)
+                       or bool(where) and where in row for row in ticked)
+
+        record = finding_triage.live_record(d, cfg)
+        if record is None:
+            return [i.text for i in assemble.collect_needs_human(d, cfg)
+                    if i.kind == assemble.IMPL and not cleared(i.text)]
+        r = record["routing"]
+        return ([f["summary"] for f in r["rebuild_for"] + r["ai_decided"]
+                 if not cleared(f["summary"], f["path_line"])]
+                + [g for g in r["gating_red"] if not cleared(g)])
     except Exception:  # noqa: BLE001 — unreadable §6: fall back to running the rows
         return []
+
+
+def _human_acts(d: Path) -> tuple:
+    """What a sign-off changes: the recorded decision, §9, and the attempt (an iterate
+    applied). §6 ticks are not here: assembly carries them over.
+
+    INSTANCE DELTA (eduralph/pdca-harness#1175): wyrd-pdca#335."""
+    from . import finding_triage, signoff
+    try:
+        decision = (d / "signoff-decision").read_bytes()
+    except OSError:
+        decision = None
+    return (decision, signoff.outcome_token(d / "SUMMARY.md"), finding_triage._attempt(d))
 
 
 def _review_predates_gates(d: Path) -> bool:
@@ -139,6 +178,7 @@ def settle(d: Path, cfg: Config) -> bool:
 
     ids = pending_ids(d)
     marker = d / MARKER
+    before = _human_acts(d)  # INSTANCE DELTA (eduralph/pdca-harness#1175), wyrd-pdca#335
     resumed = False
     if ids:
         marker.write_text(json.dumps({"ids": sorted(ids)}) + "\n", encoding="utf-8")
@@ -171,13 +211,12 @@ def settle(d: Path, cfg: Config) -> bool:
         leaves.run_review(d, cfg)
     driver._size_backstop(d, cfg)
     # Pass B changed the evidence (settled rows, maybe a re-review): triage it again so the
-    # shadow triage describes the round actually handed over or rebuilt (#331 review).
-    before = finding_triage.fingerprint(d)
+    # triage describes the round actually handed over or rebuilt (#331 review).
     finding_triage.run(d, cfg)
-    if finding_triage.fingerprint(d) != before:
-        # A sign-off landed while the model was asked (up to 120 s): never re-assemble
-        # over it (the wider Pass B window predates the triage: wyrd-pdca#335).
-        driver._say(f"→ {d.name}: a sign-off was recorded during the triage; "
+    # INSTANCE DELTA (eduralph/pdca-harness#1175): a sign-off made while Pass B ran (the
+    # rows can take hours) is never re-assembled over (wyrd-pdca#335).
+    if _human_acts(d) != before:
+        driver._say(f"→ {d.name}: a sign-off was recorded during the settled round; "
                     "SUMMARY left as it is")
         # The marker stays: final assembly has not happened, so a later run must still
         # be able to settle (and a new attempt's marker is never this round's to remove).
