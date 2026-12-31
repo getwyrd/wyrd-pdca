@@ -1025,13 +1025,29 @@ class LiveFollowUps(_LiveBase):
 
     def test_retirement_is_told_about_the_triage_rows(self) -> None:  # #412
         from pdca_harness import autoiterate, driver
-        record = {"routing": {"for_human": [_f("HUMAN", "P1", summary="pick the format")]}}
-        with mock.patch.object(autoiterate, "deferred", return_value=["held"]), \
-                mock.patch.object(assemble, "collect_needs_human", return_value=[]), \
-                mock.patch.object(ft, "live_record", return_value=record), \
-                mock.patch.object(autoiterate, "retire_cleared") as retire:
-            driver._retire_cleared_deferrals(self.d, self.cfg)
-        self.assertEqual(retire.call_args.kwargs["fresh"], ft.blocker_rows(record))
+        self.cfg.finding_triage_route = "live"
+        (self.d / "check-gates.json").write_text(json.dumps({"rows": [   # something to carry
+            {"check": "lint", "rule_id": "lint", "result": "fail", "gating": True}]}),
+            encoding="utf-8")
+        self._triage([_f("HUMAN", "P1", summary="pick the format")])
+        rows = ft.blocker_rows(ft.live_record(self.d, self.cfg))
+        (self.d / "signoff-decision").write_text("iterate-do\nfix the parser\n", encoding="utf-8")
+        (self.d / "SUMMARY.md").write_text(
+            "## 6. NEEDS-HUMAN\n\n## 9. Check sign-off\n- Outcome: iterate-do\n"
+            "- Rationale: fix the parser\n", encoding="utf-8")
+        for target in (driver.state.ITERATE_DO, driver.state.ITERATE_PLAN):
+            brief_before = (self.d / "brief.md").read_text(encoding="utf-8")
+            with mock.patch.object(driver.state, "state", return_value=target), \
+                    mock.patch.object(driver, "_archive_iteration"), \
+                    mock.patch.object(autoiterate, "deferred", return_value=["held"]), \
+                    mock.patch.object(autoiterate, "retire_cleared") as retire, \
+                    contextlib.redirect_stderr(io.StringIO()), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                driver.advance(self.d, self.cfg)
+            # The transition edited the brief, so the record no longer reads as current.
+            self.assertNotEqual((self.d / "brief.md").read_text(encoding="utf-8"), brief_before)
+            self.assertLessEqual(set(rows), set(retire.call_args.kwargs["fresh"]), target)
+            (self.d / "brief.md").write_text(brief_before, encoding="utf-8")
 
     def test_an_empty_gate_log_adds_no_document(self) -> None:  # #417
         self.cfg.finding_triage_gate_logs = True

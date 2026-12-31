@@ -154,15 +154,17 @@ def _advance(d: Path, cfg: Config) -> None:
     elif s == state.ITERATE_DO:
         n = _next_iteration_no(d)
         _say(f"→ {d.name}: iterate-to-Do — archiving the attempt to iteration-v{n}/, rebuilding…")
+        blockers = _live_blockers(d, cfg)  # before the brief changes under the triage
         _carry_forward_into_brief(d, n)  # fold prior insight into the surviving brief
-        _retire_cleared_deferrals(d, cfg)  # read the human's §6 ticks before SUMMARY moves
+        _retire_cleared_deferrals(d, cfg, blockers)  # read §6 ticks before SUMMARY moves
         _carry_plan_advisory_ticks(d)      # …and the plan-advisory ones, which stay (#603)
         _archive_iteration(d, n, include_brief=False)  # rebuild against the annotated brief
     elif s == state.ITERATE_PLAN:
         n = _next_iteration_no(d)
         _say(f"→ {d.name}: iterate-to-Plan — archiving the attempt to iteration-v{n}/, re-planning…")
+        blockers = _live_blockers(d, cfg)  # before the brief changes under the triage
         _carry_forward_into_brief(d, n)  # appended to the brief, archived with it
-        _retire_cleared_deferrals(d, cfg)  # read the human's §6 ticks before SUMMARY moves
+        _retire_cleared_deferrals(d, cfg, blockers)  # read §6 ticks before SUMMARY moves
         _archive_iteration(d, n, include_brief=True)  # brief archived too → UNPLANNED
     # UNPLANNED / AWAITING_SIGNOFF / COMPLETE / DISCONTINUED: nothing for the driver to do.
 
@@ -349,7 +351,18 @@ def _size_backstop(d: Path, cfg: Config) -> None:
              "Raising a §6 NEEDS-HUMAN item; auto-iterate will decline.")
 
 
-def _retire_cleared_deferrals(d: Path, cfg: Config) -> None:
+def _live_blockers(d: Path, cfg: Config) -> list[str]:
+    """The §6 rows assembly rendered for the live triage's blockers. Read before the
+    carry-forward: it edits ``brief.md``, a triage input, after which the record no longer
+    reads as this round's.
+
+    INSTANCE DELTA (eduralph/pdca-harness#1151): wyrd-pdca#412."""
+    from . import finding_triage
+    record = finding_triage.live_record(d, cfg)
+    return finding_triage.blocker_rows(record) if record else []
+
+
+def _retire_cleared_deferrals(d: Path, cfg: Config, blockers: list[str] | tuple = ()) -> None:
     """Retire the deferred findings (#409) the human ticked in this SUMMARY's §6 (#335).
 
     Runs at the iterate transition, after the carry-forward and before
@@ -367,11 +380,7 @@ def _retire_cleared_deferrals(d: Path, cfg: Config) -> None:
         if not autoiterate.deferred(d):
             return                    # nothing deferred, so nothing to retire
         fresh = [item.text for item in assemble.collect_needs_human(d, cfg)]
-        # INSTANCE DELTA (eduralph/pdca-harness#1151), wyrd-pdca#412: with the triage live,
-        # assembly rendered its blockers too.
-        from . import finding_triage
-        if record := finding_triage.live_record(d, cfg):
-            fresh += finding_triage.blocker_rows(record)
+        fresh += blockers   # assembly rendered these too (wyrd-pdca#412)
         autoiterate.retire_cleared(d, d / "SUMMARY.md", fresh=fresh)
     except autoiterate.DeferredLedgerUnreadable:
         return                        # left as it is: §6 already carries a row for it
