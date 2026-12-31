@@ -496,6 +496,57 @@ class SignOffDuringPassB(_Base):
         run.assert_not_called()
         self.assertFalse((d / settle.MARKER).exists())
 
+    def test_no_accept_while_a_gating_row_is_unrun(self) -> None:
+        cfg = _cfg(self.tmp, [_row("must", "true", rounds="settled", gating=True)])
+        cfg.defer_settled_rows = True
+        d = self._bundle(cfg)
+        with contextlib.redirect_stderr(io.StringIO()):
+            gates.run_gates(d, cfg)
+        (d / "SUMMARY.md").write_text("## 6. NEEDS-HUMAN\n- [x] must NEVER RAN\n",
+                                      encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()):
+            blockers = flow.accept_blockers(d, cfg)
+        self.assertTrue(any("must" in b for b in blockers), blockers)
+
+    def test_two_runs_never_settle_the_same_round_at_once(self) -> None:
+        cfg, d = self._pass_a()
+        real, running, release = gates.run_settled, threading.Event(), threading.Event()
+        runs: list[int] = []
+
+        def slow(*a, **kw):
+            runs.append(1)
+            running.set()
+            release.wait(5)
+            return real(*a, **kw)
+
+        with mock.patch.object(gates, "run_settled", side_effect=slow), \
+             mock.patch("pdca_harness.driver._size_backstop"), \
+             contextlib.redirect_stderr(io.StringIO()), \
+             contextlib.redirect_stdout(io.StringIO()):
+            first = threading.Thread(target=settle.settle, args=(d, cfg))
+            second = threading.Thread(target=settle.settle, args=(d, cfg))
+            first.start()
+            self.assertTrue(running.wait(5))
+            second.start()
+            second.join(0.3)
+            waited = second.is_alive()
+            release.set()
+            first.join(5)
+            second.join(5)
+        self.assertTrue(waited)
+        self.assertEqual(len(runs), 1)
+
+    def test_a_placeholder_outcome_is_no_sign_off(self) -> None:
+        cfg, d = self._pass_a()
+        summary = d / "SUMMARY.md"
+        summary.write_text(summary.read_text(encoding="utf-8").replace(
+            "- Outcome:\n- Iteration", "- Outcome: (pending)\n- Iteration"), encoding="utf-8")
+        with mock.patch("pdca_harness.driver._size_backstop"), \
+             contextlib.redirect_stderr(io.StringIO()), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(settle.settle(d, cfg))
+        self.assertEqual(settle.pending_ids(d), frozenset())
+
     def test_no_accept_while_the_settlement_is_unfinished(self) -> None:
         cfg, d = self._pass_a()
         summary = d / "SUMMARY.md"

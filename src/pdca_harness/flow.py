@@ -304,6 +304,13 @@ def accept_blockers(d: Path, cfg: Config | None = None) -> list[str]:
                       f"{d.name.removeprefix('issue_')}` completes it")
         print(f"{d.name} — {unfinished[2:]}", file=sys.stderr)
         blockers = [*blockers, unfinished]
+    # Nor may a gating row still be unrun, ticked notice or not: before Pass B starts there
+    # is no marker yet, and an accept recorded then would stop it from ever running.
+    if pending := settle.pending_gating_ids(d):
+        unrun = (f"- gating row(s) not run yet on this patch ({', '.join(sorted(pending))}) "
+                 f"— `pdca run {d.name.removeprefix('issue_')}` runs them")
+        print(f"{d.name} — {unrun[2:]}", file=sys.stderr)
+        blockers = [*blockers, unrun]
     return blockers
 
 

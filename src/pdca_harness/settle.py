@@ -28,9 +28,14 @@ verdict on it buys nothing unless it changes the decision. issue_1083 paid C5-mu
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
+import os
 import re
 import sys
+import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 
 from .config import Config
@@ -197,7 +202,41 @@ def _review_predates_gates(d: Path) -> bool:
         return True
 
 
+@contextlib.contextmanager
+def _run_lock(d: Path) -> Iterator[None]:
+    """One Pass B of a bundle at a time, held for all of it (the rows can take hours). A
+    second caller waits, then finds nothing left to do, or resumes what an interrupted one
+    left. Without it two runs gate the same rows, and the first to finish removes the marker
+    an accept is refused on while the other still replaces evidence. Held by the process, so
+    an interrupted run never leaves it behind. Not the SUMMARY lock (:func:`signoff.summary_lock`),
+    which a sign-off takes and which Pass B holds only briefly: this one is on ``brief.md``,
+    which Check never rewrites.
+
+    INSTANCE DELTA (eduralph/pdca-harness#1175): wyrd-pdca#335."""
+    from . import signoff
+    brief = d / "brief.md"
+    if os.name == "nt" or not brief.is_file():  # pragma: no branch — Windows locks bytes
+        name = hashlib.sha256(str(d.resolve()).encode("utf-8", "surrogateescape")).hexdigest()
+        fd = os.open(Path(tempfile.gettempdir()) / f"pdca-settle-{name[:16]}.lock",
+                     os.O_RDWR | os.O_CREAT)
+    else:
+        fd = os.open(brief, os.O_RDONLY)
+    try:
+        signoff._flock(fd)
+        yield
+    finally:
+        os.close(fd)   # releases the lock
+
+
 def settle(d: Path, cfg: Config) -> bool:
+    """:func:`_settle` under :func:`_run_lock`.
+
+    INSTANCE DELTA (eduralph/pdca-harness#1175): wyrd-pdca#335."""
+    with _run_lock(d):
+        return _settle(d, cfg)
+
+
+def _settle(d: Path, cfg: Config) -> bool:
     """Pass B: run the bundle's pending rows, re-review on a non-pass, re-assemble.
 
     Resumable: a marker (:data:`MARKER`) spans the whole of Pass B, so an interrupted
@@ -214,7 +253,7 @@ def settle(d: Path, cfg: Config) -> bool:
     # not signed off meanwhile. So an accept either lands first, and nothing runs, or sees
     # the marker and is refused.
     with signoff.summary_lock(d / "SUMMARY.md"):
-        if signoff.outcome_token(d / "SUMMARY.md"):
+        if signoff.is_set(d / "SUMMARY.md"):   # as ``state`` reads a sign-off
             return False
         before = _human_acts(d)
         ids = pending_ids(d)
