@@ -973,6 +973,23 @@ class LiveFollowUps(_LiveBase):
         (self.d / "check-advisory-lint.md").unlink()
         self.assertTrue(held_back("lint"))
 
+    def test_a_gate_with_a_similar_name_is_not_the_silent_one(self) -> None:  # #342, #350
+        items = [mock.Mock(no_verdict=True, text="lint unverifiable — no tool")]
+        (self.d / "check-gates.json").write_text(json.dumps({"rows": [
+            {"check": "lint", "rule_id": "lint", "result": "unverifiable"},
+            {"check": "lint-check", "rule_id": "lint-check", "result": "fail"}]}),
+            encoding="utf-8")
+        (self.d / "check-review.md").write_text("fine\n", encoding="utf-8")
+
+        def held_back(source: str) -> bool:
+            return ft._no_verdict(self.d, items, {"summary": "accept the risk of the new API?",
+                                                  "source": source})
+
+        for source in ("lint-check", "gate lint-check", "lint check", "lint-gate-check"):
+            self.assertFalse(held_back(source), source)
+        for source in ("lint", "gate lint", "lint gate"):
+            self.assertTrue(held_back(source), source)
+
     def test_assembly_puts_the_blockers_in_section_6_without_auto_iterate(self) -> None:
         from pdca_harness import signoff                                   # #343, #358
         self.cfg.auto_iterate = False

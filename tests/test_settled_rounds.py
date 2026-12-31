@@ -313,7 +313,7 @@ class OnlyWhenAcceptable(_Pending):
              mock.patch.object(flow.settle, "settle", return_value=False) as st, \
              mock.patch.object(flow.state, "state", return_value=state.AWAITING_SIGNOFF), \
              contextlib.redirect_stderr(io.StringIO()):
-            flow._auto_iterate_or_settle(mock.Mock(), self.d, by="b", today="t",
+            flow._auto_iterate_or_settle(mock.Mock(process_dir=self.d.parent), self.d, by="b", today="t",
                                          apply_now=True)
         return st.call_count
 
@@ -653,6 +653,28 @@ class NothingMovesUnderPassB(_Base):
         self.assertEqual(during, [True, True])
         self.assertFalse(self._locked_elsewhere(cfg, d))   # and let go afterwards
 
+    def test_routing_leaves_a_held_bundle_instead_of_waiting_on_it(self) -> None:
+        cfg, d = self._pass_a()
+        holding, release = threading.Event(), threading.Event()
+
+        def hold() -> None:
+            with settle.guard(d, cfg):
+                holding.set()
+                release.wait(10)
+
+        other = threading.Thread(target=hold)
+        other.start()
+        try:
+            self.assertTrue(holding.wait(5))
+            with mock.patch.object(settle, "settle") as pass_b, \
+                 contextlib.redirect_stderr(io.StringIO()):
+                self.assertFalse(flow._auto_iterate_or_settle(cfg, d, by="h", today="d",
+                                                              apply_now=False))
+            pass_b.assert_not_called()
+        finally:
+            release.set()
+            other.join(10)
+
     def test_a_crashed_pass_b_can_still_be_iterated(self) -> None:
         cfg, d = self._pass_a()
         with mock.patch.object(gates, "run_settled", side_effect=KeyboardInterrupt), \
@@ -686,7 +708,7 @@ class ResumeBeforeDeciding(_Pending):
                                side_effect=lambda *a, **k: order.append("decide") or False), \
              mock.patch.object(flow.settle, "settle", side_effect=run), \
              mock.patch.object(flow.state, "state", return_value=state.AWAITING_SIGNOFF):
-            flow._auto_iterate_or_settle(mock.Mock(), self.d, by="b", today="t",
+            flow._auto_iterate_or_settle(mock.Mock(process_dir=self.d.parent), self.d, by="b", today="t",
                                          apply_now=True)
         self.assertEqual(order, ["settle", "decide"])
 

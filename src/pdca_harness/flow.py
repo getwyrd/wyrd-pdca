@@ -811,7 +811,24 @@ def _auto_iterate_or_settle(
 
     Returns True iff the bundle was routed to ITERATE_DO. A rebuild never pays for the
     settled rows; a hand-over always has them (#302). The second decision is what keeps a
-    gating settled row gating: its hard fail is an IMPL item, so it rebuilds as before."""
+    gating settled row gating: its hard fail is an IMPL item, so it rebuilds as before.
+
+    A bundle another run holds is left alone (False), never waited on: its sign-off then
+    finds it busy, and the rest of the wave goes on."""
+    # INSTANCE DELTA (eduralph/pdca-harness#1175), wyrd-pdca#335: under the guard throughout,
+    # so ``settle.settle`` below never has to wait for another holder.
+    try:
+        with settle.guard(d, cfg):
+            return _auto_iterate_or_settle_held(cfg, d, by=by, today=today,
+                                                apply_now=apply_now)
+    except settle.SettlementRunning as exc:
+        print(f"flow: not auto-iterating — {exc}", file=sys.stderr)
+        return False
+
+
+def _auto_iterate_or_settle_held(
+    cfg: Config, d: Path, *, by: str, today: str, apply_now: bool
+) -> bool:
     # INSTANCE DELTA (eduralph/pdca-harness#1175): a settlement an earlier run left
     # unfinished is completed before anything is decided. Deciding first could rebuild on
     # the live triage's record and archive the attempt unsettled (wyrd-pdca#346, #354).
