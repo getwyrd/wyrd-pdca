@@ -396,6 +396,30 @@ class SignOffDuringPassB(_Base):
         self.assertIn("my reason", (d / "SUMMARY.md").read_text(encoding="utf-8"))
         self.assertTrue((d / settle.MARKER).exists())
 
+    def test_a_tick_during_the_triage_call_does_not_finish_on_a_stale_record(self) -> None:
+        for ticks, calls, finished in ((1, 2, True), (9, 2, False)):
+            shutil.rmtree(self.tmp / "results", ignore_errors=True)
+            cfg, d = self._pass_a()
+            cfg.finding_triage_mode = "api"
+            (cfg.root / "docs").mkdir(exist_ok=True)
+            (cfg.root / finding_triage.RUBRIC).write_text("# rubric\n", encoding="utf-8")
+            asked = []
+
+            def ask(_cfg, _request):
+                asked.append(1)
+                if len(asked) <= ticks:          # the human edits SUMMARY meanwhile
+                    with (d / "SUMMARY.md").open("a", encoding="utf-8") as fh:
+                        fh.write("\n")
+                return {"findings": [], "criterion_met": True, "notes": ""}
+
+            with mock.patch.object(finding_triage, "_ask_model", side_effect=ask), \
+                 mock.patch("pdca_harness.driver._size_backstop"), \
+                 contextlib.redirect_stderr(io.StringIO()), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                settle.settle(d, cfg)
+            self.assertEqual(len(asked), calls, ticks)
+            self.assertEqual(not (d / settle.MARKER).exists(), finished, ticks)
+
     def test_no_accept_while_the_settlement_is_unfinished(self) -> None:
         cfg, d = self._pass_a()
         summary = d / "SUMMARY.md"

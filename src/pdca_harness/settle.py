@@ -212,7 +212,19 @@ def settle(d: Path, cfg: Config) -> bool:
     driver._size_backstop(d, cfg)
     # Pass B changed the evidence (settled rows, maybe a re-review): triage it again so the
     # triage describes the round actually handed over or rebuilt (#331 review).
-    finding_triage.run(d, cfg)
+    # INSTANCE DELTA (eduralph/pdca-harness#1175): a §6 tick made while the model was asked
+    # makes the triage discard its result. Ask again rather than finish the round on Pass
+    # A's stale record; if it keeps changing, the marker stays for a later resume.
+    for _ in range(2):
+        asked = finding_triage.fingerprint(d)
+        finding_triage.run(d, cfg)
+        if (not finding_triage.enabled(cfg) or _human_acts(d) != before
+                or finding_triage.fingerprint(d) == asked):
+            break
+    else:
+        driver._say(f"→ {d.name}: the bundle kept changing during the finding triage; "
+                    "settled round left to resume")
+        return True
     # INSTANCE DELTA (eduralph/pdca-harness#1175): a sign-off made while Pass B ran (the
     # rows can take hours) is never re-assembled over (wyrd-pdca#335).
     if _human_acts(d) != before:
