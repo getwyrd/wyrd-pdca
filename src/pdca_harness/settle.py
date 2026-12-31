@@ -29,6 +29,7 @@ verdict on it buys nothing unless it changes the decision. issue_1083 paid C5-mu
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -105,6 +106,16 @@ def needs_settle(d: Path) -> bool:
     return bool(pending_ids(d)) or (d / MARKER).is_file()
 
 
+#: A ``path:line`` in a §6 row.
+_LOCATION = re.compile(r"[\w./-]+\.\w+:\d+")
+
+
+def _mentions(row: str, token: str) -> bool:
+    """``token`` stands in ``row`` whole: ``a.rs:3`` is not part of ``a.rs:30``,
+    ``x/a.rs:3`` or ``a.rs:3-9``, nor ``lint`` of ``lint-extra``."""
+    return re.search(rf"(?<![\w./-]){re.escape(token)}(?![\w-]|[./]\w|:\d)", row) is not None
+
+
 def open_impl(d: Path, cfg: Config) -> list[str]:
     """The implementation-level work a rebuild still has to do on this round, so it is not
     ready for acceptance: the §6 IMPL findings (a red gating row is one), or, with the
@@ -118,18 +129,38 @@ def open_impl(d: Path, cfg: Config) -> list[str]:
     from . import assemble, autoiterate, finding_triage, signoff  # lazy: import cycles
     try:
         summary = d / "SUMMARY.md"
-        ticked = [autoiterate._row_text(x) for x in signoff.cleared_needs_human(summary)]
-        still_open = {autoiterate._row_text(x) for x in signoff.open_needs_human(summary)}
+
+        def rows(lines: list[str]) -> list[str]:   # case kept: locations are case-sensitive
+            return [" ".join(x.strip()[len("- [ ]"):].split()) for x in lines]
+
+        ticked = rows(signoff.cleared_needs_human(summary))
+        still_open = rows(signoff.open_needs_human(summary))
         if ticked and not still_open:
             return []
 
-        def cleared(text: str, where: str = "") -> bool:
-            key = autoiterate._norm(text)
-            if key in still_open:
+        def cleared(text: str, where: str = "", gate: bool = False) -> bool:
+            key, where = autoiterate._norm(text), " ".join(where.split())
+            if not key:
                 return False
-            where = autoiterate._norm(where)
-            return any(key in row or autoiterate._same_finding(key, row)
-                       or bool(where) and where in row for row in ticked)
+
+            def exact(row: str) -> bool:
+                return autoiterate._norm(row) == key
+
+            def about(row: str) -> bool:
+                row_text = autoiterate._norm(row)
+                if gate:   # the row assembly renders for this gate, not a longer name's
+                    return row_text.startswith(f"{key} failed (gating)")
+                if where and _mentions(row, where):
+                    return True
+                # The wording, unless the row places it somewhere else.
+                return _mentions(row_text, key) and not (where and _LOCATION.search(row))
+
+            # An open row wins over a ticked one; an exact row over a looser match.
+            if any(map(exact, still_open)):
+                return False
+            if any(map(exact, ticked)):
+                return True
+            return not any(map(about, still_open)) and any(map(about, ticked))
 
         record = finding_triage.live_record(d, cfg)
         if record is None:
@@ -138,7 +169,7 @@ def open_impl(d: Path, cfg: Config) -> list[str]:
         r = record["routing"]
         return ([f["summary"] for f in r["rebuild_for"] + r["ai_decided"]
                  if not cleared(f["summary"], f["path_line"])]
-                + [g for g in r["gating_red"] if not cleared(g)])
+                + [g for g in r["gating_red"] if not cleared(g, gate=True)])
     except Exception:  # noqa: BLE001 — unreadable §6: fall back to running the rows
         return []
 
@@ -176,12 +207,20 @@ def settle(d: Path, cfg: Config) -> bool:
     SUMMARY on disk is the one assembled from the settled record."""
     from . import assemble, driver, finding_triage, gates, leaves, signoff  # lazy: driver imports this
 
-    ids = pending_ids(d)
     marker = d / MARKER
-    before = _human_acts(d)  # INSTANCE DELTA (eduralph/pdca-harness#1175), wyrd-pdca#335
     resumed = False
+    # INSTANCE DELTA (eduralph/pdca-harness#1175), wyrd-pdca#335: the marker is written
+    # under the lock an accept holds from its C6 read to its write, and only on a bundle
+    # not signed off meanwhile. So an accept either lands first, and nothing runs, or sees
+    # the marker and is refused.
+    with signoff.summary_lock(d / "SUMMARY.md"):
+        if signoff.outcome_token(d / "SUMMARY.md"):
+            return False
+        before = _human_acts(d)
+        ids = pending_ids(d)
+        if ids:
+            marker.write_text(json.dumps({"ids": sorted(ids)}) + "\n", encoding="utf-8")
     if ids:
-        marker.write_text(json.dumps({"ids": sorted(ids)}) + "\n", encoding="utf-8")
         driver._say(f"→ {d.name}: Check — settled round, running {len(ids)} deferred "
                     f"row(s): {', '.join(sorted(ids))}…")
         gates.run_settled(d, cfg, ids)

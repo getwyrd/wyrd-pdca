@@ -942,6 +942,19 @@ class LiveFollowUps(_LiveBase):
         self.assertNotIn("nobody reviewed this", ledger)
         self.assertNotIn("docker was missing", ledger)
 
+    def test_a_decorrelation_notice_is_not_held(self) -> None:  # #342, #350
+        from pdca_harness import autoiterate
+        (self.d / "check-advisory-decorrelation.md").write_text(
+            "# Advisory review — decorrelation\n\n- NEEDS-HUMAN — no other vendor to ask\n",
+            encoding="utf-8")
+        items = assemble.collect_needs_human(self.d, self.cfg)
+        self._triage([_f("IMPL", "P1"), dict(
+            _f("HUMAN", "P1", summary="the same model family judged itself"),
+            source="check-advisory-decorrelation.md")])
+        self.cfg.finding_triage_route = "live"
+        self.assertTrue(self._iterate(items)[0])
+        self.assertFalse(any("model family" in x for x in autoiterate.deferred(self.d)))
+
     def test_assembly_puts_the_blockers_in_section_6_without_auto_iterate(self) -> None:
         from pdca_harness import signoff                                   # #343, #358
         self.cfg.auto_iterate = False

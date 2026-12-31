@@ -723,7 +723,9 @@ def _no_verdict(d: Path, items: list, f: dict) -> bool:
     for p in d.glob("check-advisory-*.md"):
         leaf = p.stem.removeprefix("check-advisory-")
         mark = assemble.ADVISORY_UNAVAILABLE_FINDING.split(" ({")[0].format(leaf=leaf)
-        if any(mark in t for t in rows):
+        # The decorrelation note is about this Check's own selection, whatever its text
+        # (``assemble.collect_needs_human`` keys it on the artifact too).
+        if leaf == "decorrelation" or any(mark in t for t in rows):
             silent.append(leaf)
     source = _source_name(f.get("source"))
     return (bool(source) and source in {_source_name(s) for s in silent}

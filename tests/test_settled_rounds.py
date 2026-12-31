@@ -475,6 +475,27 @@ class SignOffDuringPassB(_Base):
             cli._signoff(cfg, args)
         self.assertEqual(free, [False])
 
+    def test_an_accept_under_way_when_pass_b_starts_is_not_overtaken(self) -> None:
+        cfg, d = self._pass_a()
+        summary = d / "SUMMARY.md"
+        summary.write_text(summary.read_text(encoding="utf-8").replace("- [ ]", "- [x]"),
+                           encoding="utf-8")
+        ran: list[bool] = []
+        with mock.patch.object(gates, "run_settled") as run, \
+             contextlib.redirect_stderr(io.StringIO()), \
+             contextlib.redirect_stdout(io.StringIO()):
+            other = threading.Thread(target=lambda: ran.append(settle.settle(d, cfg)))
+            with signoff.summary_lock(summary):       # an accept: C6 read … write
+                self.assertEqual(flow.accept_blockers(d, cfg), [])
+                other.start()
+                other.join(0.3)
+                self.assertFalse((d / settle.MARKER).exists())
+                signoff.record(summary, action="accept", by="h", date="d")
+            other.join(5)
+        self.assertEqual(ran, [False])
+        run.assert_not_called()
+        self.assertFalse((d / settle.MARKER).exists())
+
     def test_no_accept_while_the_settlement_is_unfinished(self) -> None:
         cfg, d = self._pass_a()
         summary = d / "SUMMARY.md"
@@ -537,6 +558,18 @@ class ClearedFindings(unittest.TestCase):
         none = {"routing": {"rebuild_for": [], "ai_decided": [], "gating_red": []}}
         self.assertEqual(self._open("- [ ] fix the parser\n", none), [])
         self.assertEqual(self._open("- [x] gap at a.rs:3\n- [ ] other\n", record), [])
+
+    def test_only_a_complete_location_or_gate_name_is_cleared(self) -> None:
+        record = {"routing": {"rebuild_for": [{"summary": "the test gap", "path_line": "a.rs:3"}],
+                              "ai_decided": [], "gating_red": ["lint"]}}
+        both = ["the test gap", "lint"]
+        for tick in ("gap at a.rs:30", "gap at x/a.rs:3", "gap at A.rs:3",
+                     "lint-extra FAILED (gating) — x", "the test gap at b.rs:9"):
+            self.assertEqual(self._open(f"- [x] {tick}\n- [ ] other\n", record), both, tick)
+        # An open row at the same place wins over a ticked one.
+        self.assertEqual(self._open("- [x] gap at a.rs:3\n- [ ] no test for `a.rs:3`\n"
+                                    "- [x] lint FAILED (gating) — x\n", record),
+                         ["the test gap"])
 
 
 class RunIssueSafetyNet(unittest.TestCase):
