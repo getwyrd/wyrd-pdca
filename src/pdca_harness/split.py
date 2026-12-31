@@ -824,12 +824,12 @@ def _rollback(created: list[Path]) -> None:
                    "will refuse them as existing bundles.")
 
 
-def _parent_plan(parent: Path, cfg) -> tuple[str, str, str] | None:
+def _parent_plan(parent: Path, cfg) -> tuple[str, str, str, str] | None:
     """What :func:`accept` rebuilds a briefless parent's Plan artifact from (issue #481).
 
     ``None`` when the parent has its own ``brief.md``: accept never opens it. Otherwise
     ``(the archived brief's path relative to the parent, its Slug, its Repo + branch
-    target)``.
+    target, its track)`` — the track ``""`` when the instance declares none.
 
     A split parent is terminal, and a terminal bundle must have a Plan artifact:
     `state.state` reads the close marker as "past Do". The realistic briefless parent is one
@@ -875,7 +875,11 @@ def _parent_plan(parent: Path, cfg) -> tuple[str, str, str] | None:
         raise SplitError(
             f"{parent.name} has no brief.md, and {rel}, the brief it would be rebuilt "
             f"from, is incomplete: {'; '.join(problems)} — refusing to split. {remedy}")
-    return rel, slug, target
+    # INSTANCE DELTA (eduralph/pdca-harness#594): the rebuilt parent brief names the same
+    # intake track its children inherit (wyrd-pdca#327).
+    from . import tracks as _tracks
+    track = _parent_track(parent, cfg) if _tracks.settings(cfg.root).enforced else ""
+    return rel, slug, target, track
 
 
 def _field(label: str, value: str) -> str:
@@ -886,7 +890,7 @@ def _field(label: str, value: str) -> str:
         f"  {line}\n" if line.strip() else "\n" for line in rest)
 
 
-def _split_parent_brief(parent: Path, plan: tuple[str, str, str],
+def _split_parent_brief(parent: Path, plan: tuple[str, str, str, str],
                         children: list[str]) -> str:
     """The Plan artifact :func:`accept` writes for a parent that has none (issue #481).
 
@@ -898,7 +902,7 @@ def _split_parent_brief(parent: Path, plan: tuple[str, str, str],
     is read by SUMMARY §2 alone — routing follows the close marker
     (`driver._close_class`), and `split` is deliberately not a close class (config.py).
     """
-    rel, slug, target = plan
+    rel, slug, target, track = plan
     title = slug.split("\n")[0]
     kids = ", ".join(children)
     return (
@@ -907,6 +911,8 @@ def _split_parent_brief(parent: Path, plan: tuple[str, str, str],
         "> this bundle had no brief.md when its split was accepted — an iterate-to-Plan\n"
         f"> had archived it to `{rel}`.\n\n"
         + _field("Slug", slug)
+        # INSTANCE DELTA (eduralph/pdca-harness#594): see `_parent_plan`.
+        + (_field("Track", track) if track else "")
         + _field("Defect", (
             "decomposed instead of built as one cycle: the slice was judged to be more\n"
             f"than one shippable outcome. The seams are set out in `{PROPOSAL}`; the\n"

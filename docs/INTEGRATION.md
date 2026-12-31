@@ -541,7 +541,8 @@ never weaken one — as running cycles surface them.
   list read by everything (`src/pdca_harness/tracks.py`): `plan-cap` refuses an unopened
   `--track` (exit 2) instead of giving it a fresh budget; `/handoff` refuses a brief whose
   Track is missing, a placeholder, or not open; and `pdca split --accept` writes the
-  parent's track into every child and refuses a child naming another. **Instance delta**
+  parent's track into every child (and into the brief it rebuilds for a briefless parent)
+  and refuses a child naming another. **Instance delta**
   (eduralph/pdca-harness#594) in `handoff.check_planner`, `split` and `tracks.py`; it goes
   away when #594 lands. Which milestones may run as tracks, and which wait (M6.2+, M7, M8 —
   they edit the code Alpha is changing, or need M5 first), is the 2026-10-01 Act entry's
