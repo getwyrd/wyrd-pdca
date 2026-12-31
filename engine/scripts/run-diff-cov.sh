@@ -26,6 +26,9 @@
 #     modified — `run-verify.sh --is-test` decides, so there is one spelling of that rule.
 #     (cargo-llvm-cov's own --ignore-filename-regex already drops tests/, examples/ and
 #     benches/; this is the belt to that braces, and it also drops non-.rs files.)
+#   * Excludes `tests.rs` and `*_tests.rs` (the out-of-line `#[cfg(test)] mod tests;` shape):
+#     cargo-llvm-cov's default filter never reports them, so they cannot be measured (#402).
+#     A patch that changes nothing else passes as n/a.
 #   * Excludes any changed line with NO lcov `DA:` record — a comment, a `use`, a bare `}`,
 #     a blank. The compiler generated no coverage region there, so it is not a line a test
 #     could execute, and counting it would be a false red (the `false-red` class, same Act
@@ -52,7 +55,7 @@
 #     three clean cycles cannot retire that — it is a property of the measurement, not of the
 #     streak. The row informs sign-off; it is not a candidate to block.
 #   * Measures under the patch's OWN test where there is one — the same `-p <pkg> --test <name>`
-#     C4-verify computes — PLUS `-p <pkg>` (the existing suite) for every other changed crate.
+#     C4-verify computes, plus the test targets the patch CHANGES in that crate (#402) — PLUS `-p <pkg>` (the existing suite) for every other changed crate.
 #     Not only the test-owning crate: the denominator spans every changed crate, so a run that
 #     built one of them and dropped the rest reports part of a patch as though it were all of
 #     it. That was a real false green here — a two-crate patch scored 100% (5/5) while the
@@ -272,11 +275,15 @@ _unmapped_production_rs() { # <patch> -> `<path>` per unmappable production Rust
     prev="$path"
     case "$path" in *.rs) ;; *) continue ;; esac
     [ "$("$RV" --is-test "$path")" = "no" ] || continue
+    ! _never_reported "$path" || continue
     [ -n "$("$RV" --crate-dir "$path")" ] && continue
     printf '%s\n' "$path"
   done < <(_line_records "$1")
   return 0
 }
+
+# Test-only files cargo-llvm-cov's default filename filter drops from every report (#402).
+_never_reported() { case "$1" in */tests.rs | *_tests.rs) return 0 ;; *) return 1 ;; esac; }
 
 # The scored subset: production Rust under a cargo package. The two predicates come from
 # run-verify.sh so there is one spelling of each; they are asked once per FILE, not per line.
@@ -289,6 +296,7 @@ _changed_lines() { # <patch> -> `path:line` for every scored line
       prev="$path"; keep=0
       case "$path" in *.rs) ;; *) continue ;; esac
       [ "$("$RV" --is-test "$path")" = "no" ] || continue
+      ! _never_reported "$path" || continue
       [ -n "$("$RV" --crate-dir "$path")" ] || continue
       keep=1
     fi
@@ -738,16 +746,17 @@ _pkg_name() { # <crate dir> -> the cargo package name, "" if unresolved
   return 0
 }
 
-ADDED_TESTS=(); CRATES=()
+ADDED_TESTS=(); CHANGED_TESTS=(); CRATES=()
 while IFS= read -r line; do
   case "$line" in
     "ADDED_TEST "*) ADDED_TESTS+=("${line#ADDED_TEST }") ;;
+    "CHANGED_TEST "*) CHANGED_TESTS+=("${line#CHANGED_TEST }") ;;
     "CRATE "*)      CRATES+=("${line#CRATE }") ;;
   esac
 done < <("$RV" --classify "$PATCH")
 
-# One RUN SPEC per cargo invocation, as `<pkg>\t<test target>` (empty target = the package's
-# whole suite). Deliberately NOT one combined arg list: `--test <name>` filters test targets
+# One RUN SPEC per cargo invocation, as `<pkg>\t<test target>\t<crate dir>[\tchanged]` (empty
+# target = the package's whole suite). Deliberately NOT one combined arg list: `--test <name>` filters test targets
 # across EVERY selected package, so `-p a --test t -p b` runs nothing at all for b and llvm-cov
 # reports not one line of it. That is precisely how the false green survived the first fix
 # attempt — the arg list looked right and measured one crate. cargo-llvm-cov's documented
@@ -757,15 +766,15 @@ RUN_SPECS=(); PKGS=()
 for t in "${ADDED_TESTS[@]+"${ADDED_TESTS[@]}"}"; do
   c="$("$RV" --crate-dir "$t")"; [ -n "$c" ] || continue
   pkg="$(_pkg_name "$c")"; [ -n "$pkg" ] || continue
-  # Only `<crate>/tests/<name>.rs` is an auto-discovered integration-test TARGET. `_is_test_file`
-  # deliberately matches deeper paths too (`tests/dserver/helper.rs` is still test code, and must
-  # stay out of the coverage denominator), but naming one with `--test helper` asks cargo for a
-  # target it does not have — and since every spec now shares one verdict, that error would take
-  # the whole measurement UNVERIFIABLE rather than just its own run.
-  case "$t" in
-    "$c"/tests/*/*) continue ;;
-  esac
-  RUN_SPECS+=("$pkg"$'\t'"$(basename "$t" .rs)"$'\t'"$c"); SEEN_PKG["$pkg"]=1; PKGS+=("$pkg")
+  # --classify lists only cargo test targets (#282), so the name is one cargo knows.
+  RUN_SPECS+=("$pkg"$'\t'"$("$RV" --test-name "$t")"$'\t'"$c"); SEEN_PKG["$pkg"]=1; PKGS+=("$pkg")
+done
+# Test targets the patch CHANGES run too (#402), but only beside an added one: a crate with no
+# added test runs its whole suite below, which already includes them.
+for t in "${CHANGED_TESTS[@]+"${CHANGED_TESTS[@]}"}"; do
+  c="$("$RV" --crate-dir "$t")"; [ -n "$c" ] || continue
+  pkg="$(_pkg_name "$c")"; [ -n "$pkg" ] && [ -n "${SEEN_PKG[$pkg]:-}" ] || continue
+  RUN_SPECS+=("$pkg"$'\t'"$("$RV" --test-name "$t")"$'\t'"$c"$'\t'"changed")
 done
 # EVERY changed crate joins the run, not only the one that ships a test. The denominator spans
 # all of them, so the numerator has to as well — and a package that is never built produces no
@@ -806,7 +815,7 @@ fi
 _spec_env() { # <test target|""> <crate dir> -> zero or more KEY=VALUE lines
   local tn="$1" c="$2" srcs=() f cfgs=() rf
   if [ -n "$tn" ]; then
-    srcs+=("$COV/$c/tests/$tn.rs")
+    srcs+=("$COV/$c/tests/$tn.rs" "$COV/$c/tests/$tn/main.rs")
   else
     for f in "$COV/$c"/tests/*.rs; do [ -f "$f" ] && srcs+=("$f"); done
   fi
@@ -853,7 +862,8 @@ for spec in "${RUN_SPECS[@]}"; do
   # whitespace IFS into one delimiter — so a whole-suite spec's empty middle field disappeared
   # and its crate dir was handed to cargo as `--test crates/telemetry`.
   _pkg="${spec%%$'\t'*}"; _rest="${spec#*$'\t'}"
-  _tn="${_rest%%$'\t'*}"; _crate="${_rest#*$'\t'}"
+  _tn="${_rest%%$'\t'*}"; _rest="${_rest#*$'\t'}"
+  _crate="${_rest%%$'\t'*}"; _kind="${_rest#"$_crate"}"
   _args=("-p" "$_pkg"); [ -n "$_tn" ] && _args+=("--test" "$_tn")
   TEST_ARGS+=("${_args[@]}")
   mapfile -t _env < <(_spec_env "$_tn" "$_crate")
@@ -884,7 +894,10 @@ for spec in "${RUN_SPECS[@]}"; do
   TESTS_RAN=$((TESTS_RAN + _ran))
   # An `if`, not `[ … ] && echo … && echo …`: only the FIRST echo of such a chain is guarded,
   # so the rest print unconditionally — a shape that already shipped one wrong message here.
-  if [ "$_ran" -eq 0 ] && [ -n "$_tn" ]; then
+  if [ "$_ran" -eq 0 ] && [ -n "$_kind" ]; then
+    # A changed target is not the patch's named discriminator; the added one carries that.
+    echo "run-diff-cov.sh: NOTE — changed test target \`${_args[*]}\` executed 0 tests here." >&2
+  elif [ "$_ran" -eq 0 ] && [ -n "$_tn" ]; then
     # An EXPLICIT test target that executed nothing is the #104 shape, and it is missing
     # evidence rather than a finding: the patch named this test as its discriminator and the
     # test did not run. Cargo still instruments the package library, so the crate DOES appear
@@ -904,7 +917,7 @@ for spec in "${RUN_SPECS[@]}"; do
     echo "PDCA-UNVERIFIABLE: the ${_args[*]} target executed 0 tests, so diff coverage was not measured" >&2
     exit 77
   fi
-  if [ "$_ran" -eq 0 ]; then
+  if [ "$_ran" -eq 0 ] && [ -z "$_tn" ]; then
     # A WHOLE-SUITE spec is the opposite case and must not escalate: the crate simply has no
     # tests, it is still built and instrumented, and "nothing executes these changed lines" is a
     # true and useful finding — refusing to give it would let a test-less crate escape the row.

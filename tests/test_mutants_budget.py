@@ -15,6 +15,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "mutants-in-diff"
 
@@ -100,6 +101,20 @@ class Budget(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertNotIn("PARTIAL", r.stdout)
 
+    def test_the_leftover_cleanup_is_not_counted_against_the_budget(self) -> None:
+        # #369 again: a kill before the budget must not read as the deadline because the
+        # cleanup after it (#371) was slow. The cleanup's /proc search is slowed past the budget.
+        self._install("kill -KILL $$")
+        grep = self.tmp / "bin" / "grep"
+        grep.write_text("#!/usr/bin/env bash\n"
+                        'case "$*" in *PDCA_MUTANTS_RUN*) sleep 3 ;; esac\n'
+                        f'exec {shutil.which("grep")} "$@"\n', encoding="utf-8")
+        grep.chmod(0o755)
+        r = subprocess.run(["bash", str(SCRIPT)], env=self._env("2"), capture_output=True,
+                           text=True, timeout=240)
+        self.assertEqual(r.returncode, 137, r.stdout + r.stderr)
+        self.assertNotIn("PARTIAL", r.stdout)
+
     def test_the_driver_cleanup_reaches_the_mutation_run(self) -> None:
         # #370: the driver starts a gate in its own session and kills that process group on
         # cancel or timeout_secs (progress.py). A non-foreground `timeout` moved itself and
@@ -109,12 +124,14 @@ class Budget(unittest.TestCase):
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 start_new_session=True)
         pid_file = self.tmp / "fake.pid"
+        group = None  # the fake's process group: proc's own, unless the run escaped it
         try:
             for _ in range(200):
                 if pid_file.is_file() and pid_file.read_text().strip():
                     break
                 time.sleep(0.05)
             fake = int(pid_file.read_text())
+            group = os.getpgid(fake)
             os.killpg(proc.pid, signal.SIGKILL)
             proc.wait(timeout=10)
             for _ in range(100):
@@ -122,12 +139,66 @@ class Budget(unittest.TestCase):
                     break
                 time.sleep(0.05)
             else:
-                with contextlib.suppress(ProcessLookupError):
-                    os.kill(fake, signal.SIGKILL)
                 self.fail("the mutation run survived the driver's process-group kill")
         finally:
             if proc.poll() is None:
                 proc.kill()
+            # A failing run escaped into timeout's group: take timeout and the fake's children
+            # with it, not the fake shell alone (#372).
+            if group is not None and group != os.getpgrp():
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(group, signal.SIGKILL)
+
+    @unittest.skipUnless(Path("/proc/self/environ").exists(), "needs Linux /proc")
+    def test_a_failing_cleanup_test_leaves_no_process_behind(self) -> None:
+        # #372: put the #370 regression back (no --foreground), let the test above fail, and
+        # look for anything of that run that is still alive.
+        regressed = self.tmp / "mutants-in-diff"
+        regressed.write_text(SCRIPT.read_text(encoding="utf-8").replace(
+            "timeout --foreground ", "timeout "), encoding="utf-8")
+        inner = Budget("test_the_driver_cleanup_reaches_the_mutation_run")
+        result = unittest.TestResult()
+        with mock.patch(f"{__name__}.SCRIPT", regressed):
+            inner.run(result)
+        self.assertEqual(len(result.failures), 1, result.errors)
+        marker = f"FAKE_PID={inner.tmp / 'fake.pid'}".encode()
+
+        def survivors() -> list[int]:
+            found = []
+            for env in Path("/proc").glob("[0-9]*/environ"):
+                with contextlib.suppress(OSError):
+                    if marker in env.read_bytes().split(b"\0") and _pid_alive(int(env.parent.name)):
+                        found.append(int(env.parent.name))
+            return found
+
+        for _ in range(100):
+            if not survivors():
+                break
+            time.sleep(0.05)
+        left = survivors()
+        for pid in left:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        self.assertEqual(left, [])
+
+    def test_budget_expiry_stops_what_cargo_mutants_left_behind(self) -> None:
+        # #371: a child cargo-mutants is blocked on never sees the foreground timeout's signal.
+        # It ignores SIGINT here, holds stdout, and sits in a session of its own for good measure.
+        child_file = self.tmp / "child.pid"
+        self._install(f"setsid bash -c 'echo $$ > {child_file}; trap \"\" INT; exec sleep 40' &\n"
+                      "sleep 1; trap 'exit 130' INT; sleep 60 & wait")
+        started = time.monotonic()
+        try:
+            r = subprocess.run(["bash", str(SCRIPT)], env=self._env(), capture_output=True,
+                               text=True, timeout=240)
+            self.assertLess(time.monotonic() - started, 30, "the leftover child kept tee open")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("PARTIAL", r.stdout)
+            self.assertFalse(_pid_alive(int(child_file.read_text())), r.stderr)
+        finally:
+            if child_file.is_file():
+                with contextlib.suppress(ProcessLookupError, ValueError):
+                    os.kill(int(child_file.read_text()), signal.SIGKILL)
 
     def test_a_capped_run_with_no_survivors_passes_marked_partial(self) -> None:
         r = self._run(missed=False, hang=True)

@@ -10,12 +10,14 @@
 #   * GREEN  with the fix applied, and
 #   * RED    with the production change reverted (the added test kept) — i.e. the
 #     test really catches the bug the fix resolves.
-# Passes iff green-with-fix AND red-without-fix.
+# Passes (exit 0) iff green-with-fix AND red-without-fix. A run that could only do the GREEN
+# leg is never a pass (#297): it is UNVERIFIABLE (below), so the record does not claim a red
+# that never ran and the run does not count toward the row's `promote_after`.
 #
 # Co-located test (the test lives INSIDE a modified production file, so the patch
 # adds no separate `*/tests/*.rs`): the fix and test can't be split, so the gate
-# runs GREEN-ONLY with a warning and passes on green — the whole-tree C4-ci still
-# gates it. Ship the test as its own file (crates/<c>/tests/<t>.rs) to earn the
+# runs GREEN-ONLY and reports `PDCA-UNVERIFIABLE: green-only: …` on green — the whole-tree
+# C4-ci still gates it. Ship the test as its own file (crates/<c>/tests/<t>.rs) to earn the
 # full red->green.
 #
 # Cfg-gated test targets (#104): a test whose crate root is `#![cfg(NAME)]` compiles to
@@ -64,6 +66,8 @@
 #
 # UNVERIFIABLE (exit 77 -> §6 NEEDS-HUMAN, non-gating): the gate could not MEASURE the
 # bundle. Not a verdict on the fix — the absence of one.
+#   * Green-only (#297): a co-located test, or a test in a crate the patch creates. The GREEN
+#     leg passed, but there was nothing to run a RED leg against.
 #   * Zero tests ran (#114). `cargo test` exits 0 on a target that compiled to nothing, so an
 #     exit-status check reads an empty binary as a pass. Scoring that green is a false green in
 #     the very gate meant to prove the fix is real; scoring it red accuses a correct bundle of a
@@ -117,6 +121,7 @@
 #   run-verify.sh --print-isolation      # print the lane-scoped VERIFY dir + branch (test hook)
 #   run-verify.sh --is-test <path>       # yes/no: is that a discriminator test file (#197)
 #   run-verify.sh --crate-dir <path>     # the crate dir that file belongs to (#197)
+#   run-verify.sh --test-name <path>     # its cargo `--test` name, empty if no target (#282)
 set -euo pipefail
 
 case "${1:-}" in
@@ -146,6 +151,22 @@ _is_test_file() { case "$1" in */tests/*.rs | tests/*.rs) return 0 ;; *) return 
 # (empty for root-level docs/CI files) maps to its cargo package.
 _crate_dir()    { case "$1" in crates/*/*) echo "crates/$(echo "$1" | cut -d/ -f2)" ;; xtask/*) echo "xtask" ;; *) echo "" ;; esac; }
 _in()           { local x="$1"; shift; local e; for e in "$@"; do [ "$e" = "$x" ] && return 0; done; return 1; }
+
+# Test CODE (`_is_test_file`) is not the same as a test TARGET (#282): cargo discovers only
+# `tests/<name>.rs` and `tests/<name>/main.rs` under a package. Anything else under tests/ (a
+# shared `support/mod.rs`) is a module of some target, and `--test mod` names none. Prints the
+# target name, or nothing.
+_test_name() { # <path> -> the `--test` name, "" if the file is no target
+  local c rel="$1"
+  c="$(_crate_dir "$1")"
+  [ -n "$c" ] && rel="${1#"$c"/}"
+  case "$rel" in
+    tests/*/*/*) ;;
+    tests/*/main.rs) basename "$(dirname "$rel")" ;;
+    tests/*/*) ;;
+    tests/*.rs) basename "$rel" .rs ;;
+  esac
+}
 
 # --- cfg-gated test targets (#104) ------------------------------------------------
 # A test file whose CRATE ROOT is `#![cfg(NAME)]` compiles to NOTHING without `--cfg NAME`:
@@ -281,16 +302,21 @@ _resolve_base_ref() {
   printf 'origin/main'
 }
 
-# --classify <patch>: emit `ADDED_TEST <f>` per discriminator test and `CRATE <dir>`
-# per affected crate dir (deduped, in order). No worktree, no cargo — for engine/tests.
+# --classify <patch>: emit `ADDED_TEST <f>` per discriminator test, `CRATE <dir>`
+# per affected crate dir (deduped, in order) and `CHANGED_TEST <f>` per modified test target. No worktree, no cargo — for engine/tests.
 if [ "${1:-}" = "--classify" ]; then
   cp="${2:?--classify needs a patch path}"
-  while IFS= read -r f; do [ -n "$f" ] && _is_test_file "$f" && echo "ADDED_TEST $f"; done < <(_added_files "$cp")
+  while IFS= read -r f; do [ -n "$f" ] && [ -n "$(_test_name "$f")" ] && echo "ADDED_TEST $f"; done < <(_added_files "$cp")
   declare -A _seen=()
   while IFS= read -r f; do
     c="$(_crate_dir "$f")"; [ -n "$c" ] || continue
     [ -n "${_seen[$c]:-}" ] && continue
     echo "CRATE $c"; _seen["$c"]=1
+  done < <(_all_files "$cp")
+  # Test targets the patch CHANGES rather than adds — run-diff-cov.sh runs them too (#402).
+  mapfile -t _new < <(_added_files "$cp")
+  while IFS= read -r f; do
+    [ -n "$f" ] && ! _in "$f" "${_new[@]:-}" && [ -n "$(_test_name "$f")" ] && echo "CHANGED_TEST $f"
   done < <(_all_files "$cp")
   exit 0
 fi
@@ -302,6 +328,13 @@ fi
 # parse. No worktree, no cargo — for engine/tests and engine/scripts/run-diff-cov.sh (#197).
 if [ "${1:-}" = "--is-test" ]; then
   if _is_test_file "${2:?--is-test needs a path}"; then echo "yes"; else echo "no"; fi
+  exit 0
+fi
+
+# --test-name <path>: the cargo `--test` target name of that file, empty if it is no target
+# (#282). No worktree, no cargo — for engine/tests and run-diff-cov.sh.
+if [ "${1:-}" = "--test-name" ]; then
+  _test_name "${2:?--test-name needs a path}"
   exit 0
 fi
 
@@ -409,8 +442,13 @@ _pkg_name() {
 
 mapfile -t ALL   < <(_all_files "$PATCH" | sort -u)
 mapfile -t ADDED < <(_added_files "$PATCH" | sort -u)
-ADDED_TESTS=()
-for f in "${ADDED[@]:-}"; do [ -n "$f" ] && _is_test_file "$f" && ADDED_TESTS+=("$f"); done
+ADDED_TESTS=()     # added test TARGETS: what runs
+ADDED_TEST_CODE=() # every added test file, support modules included: what the RED leg keeps
+for f in "${ADDED[@]:-}"; do
+  [ -n "$f" ] && _is_test_file "$f" || continue
+  ADDED_TEST_CODE+=("$f")
+  [ -z "$(_test_name "$f")" ] || ADDED_TESTS+=("$f")
+done
 
 # --- map changed files -> the cargo test targets to run --------------------------
 # Alongside the cargo args, record the test SOURCES this invocation will compile, so the
@@ -426,7 +464,7 @@ if [ "${#ADDED_TESTS[@]}" -gt 0 ]; then
   for t in "${ADDED_TESTS[@]}"; do
     c="$(_crate_dir "$t")"; [ -n "$c" ] || continue
     pkg="$(_pkg_name "$c")"; [ -n "$pkg" ] || continue
-    TEST_ARGS+=("-p" "$pkg" "--test" "$(basename "$t" .rs)"); SEEN_PKG["$pkg"]=1
+    TEST_ARGS+=("-p" "$pkg" "--test" "$(_test_name "$t")"); SEEN_PKG["$pkg"]=1
     TEST_SRC_FILES+=("$t")
     # A crate the patch itself CREATES has no pre-patch state, so its test is born green —
     # there is no per-fix RED to isolate (like a co-located test). Run green-only (#88).
@@ -512,27 +550,30 @@ if [ "$TESTS_RAN" -eq 0 ]; then
   echo "               leg asserted nothing (\`cargo test\` exits 0 on an empty target). The test is" >&2
   echo "               compiled out: a cfg the gate does not set (#104), a feature it does not" >&2
   echo "               enable, every test #[ignore]d, or a filter that matches nothing." >&2
+  echo "PDCA-UNVERIFIABLE: with the fix applied the target ran 0 tests (cargo status 0), so no GREEN was established" >&2
   exit 77
 fi
 
 # --- RED: revert the production change, keep the added test, the test must fail ----
 if [ "${#ADDED_TESTS[@]}" -eq 0 ] || [ "$GREEN_ONLY" = 1 ]; then
   if [ "$GREEN_ONLY" = 1 ]; then
-    echo "run-verify.sh: PASS (green-only) — the test lives in a crate this patch CREATES, so it has" >&2
+    echo "run-verify.sh: GREEN-ONLY — the test lives in a crate this patch CREATES, so it has" >&2
     echo "               no pre-patch state to isolate a RED against; C4-ci gates the whole tree (#88)." >&2
+    echo "PDCA-UNVERIFIABLE: green-only: passed with the fix, no RED ran (the test's crate is new in this patch)" >&2
   else
-    echo "run-verify.sh: PASS (green-only) — test is co-located with the fix (no separate */tests/*.rs)," >&2
+    echo "run-verify.sh: GREEN-ONLY — test is co-located with the fix (no separate test target)," >&2
     echo "               so the per-fix RED can't be isolated; C4-ci gates the whole tree. Ship the test" >&2
     echo "               as its own file to earn the full red->green." >&2
+    echo "PDCA-UNVERIFIABLE: green-only: passed with the fix, no RED ran (the patch adds no separate test target)" >&2
   fi
-  exit 0
+  exit 77
 fi
 
 git -C "$VERIFY" reset -q --hard "$BASE_REF"
 git -C "$VERIFY" clean -fdq
 git -C "$VERIFY" apply "$PATCH"
 for f in "${ALL[@]}"; do
-  _in "$f" "${ADDED_TESTS[@]}" && continue          # keep the discriminator test(s)
+  _in "$f" "${ADDED_TEST_CODE[@]}" && continue      # keep the added test code
   if _in "$f" "${ADDED[@]}"; then
     rm -f "$VERIFY/$f"                               # added non-test file -> remove
   else
@@ -553,6 +594,7 @@ case "$(_red_verdict "$RED_RC" "$TESTS_RAN")" in
       echo "               test never ran. It is compiled out: a cfg the gate does not set (#104), a" >&2
       echo "               feature it does not enable, every test #[ignore]d, or a filter matching" >&2
       echo "               nothing." >&2
+      echo "PDCA-UNVERIFIABLE: with production reverted the target ran 0 tests (cargo status 0), so no RED was established" >&2
     else
       echo "run-verify.sh: UNVERIFIABLE — the RED leg's cargo run failed (status $RED_RC) WITHOUT" >&2
       echo "               running a test, so no RED was established. This is NOT 'red without the" >&2
@@ -561,6 +603,7 @@ case "$(_red_verdict "$RED_RC" "$TESTS_RAN")" in
       echo "               adds, so reverting the fix removes the symbol it needs. Split the test so" >&2
       echo "               it exercises the behaviour through pre-existing API, or record at sign-off" >&2
       echo "               why this slice has no isolable red (the cargo output is above)." >&2
+      echo "PDCA-UNVERIFIABLE: cargo exited $RED_RC on the reverted base before running a test (usually: it uses API this patch adds)" >&2
     fi
     exit 77
     ;;
