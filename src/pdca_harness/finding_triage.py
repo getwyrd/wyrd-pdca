@@ -692,10 +692,13 @@ def hand_over(d: Path, t: dict) -> int:
     return sum(signoff.ensure_needs_human_item(d / "SUMMARY.md", row) for row in blocker_rows(t))
 
 
-def _source_name(text: object) -> tuple[str, ...]:
-    """A gate / reviewer name reduced for comparison: ``check-advisory-x.md`` is ``x``."""
+def _source_name(text: object) -> tuple[str, tuple[str, ...]]:
+    """A source as ``(kind, words)``: the kind it names itself (``gate``, ``advisory``, or
+    "" for neither) and its name, ``check-advisory-x.md`` being ``x``."""
     words = re.findall(r"[a-z0-9]+", str(text or "").casefold())
-    return tuple(w for w in words if w not in ("check", "advisory", "gate", "leaf", "md"))
+    kind = "advisory" if "advisory" in words else "gate" if "gate" in words else ""
+    return kind, tuple(w for w in words
+                       if w not in ("check", "advisory", "gate", "leaf", "md"))
 
 
 def _no_verdict(d: Path, items: list, f: dict) -> bool:
@@ -709,27 +712,36 @@ def _no_verdict(d: Path, items: list, f: dict) -> bool:
     rows = [i.text for i in items if i.no_verdict]
     if not rows:
         return False
-    silent: list[str] = []
+    silent: list[tuple[str, object]] = []   # (kind, name) of each source with no verdict
     try:
         gate_rows = json.loads((d / "check-gates.json").read_text(encoding="utf-8"))["rows"]
     except (OSError, ValueError, KeyError, TypeError):
         gate_rows = []
-    silent += [r.get(k) for r in gate_rows
-               if isinstance(r, dict) and r.get("result") == "unverifiable"
+    gate_rows = [r for r in gate_rows if isinstance(r, dict)]
+    silent += [("gate", r.get(k)) for r in gate_rows if r.get("result") == "unverifiable"
                for k in ("check", "rule_id")]
     if (not (d / "check-review.md").exists()
             or any(assemble.REVIEW_UNAVAILABLE_FINDING in t for t in rows)):
-        silent += ["reviewer", "review"]
-    for p in d.glob("check-advisory-*.md"):
-        leaf = p.stem.removeprefix("check-advisory-")
+        silent += [("", "reviewer"), ("", "review")]
+    leaves = [p.stem.removeprefix("check-advisory-") for p in d.glob("check-advisory-*.md")]
+    for leaf in leaves:
         mark = assemble.ADVISORY_UNAVAILABLE_FINDING.split(" ({")[0].format(leaf=leaf)
         # The decorrelation note is about this Check's own selection, whatever its text
         # (``assemble.collect_needs_human`` keys it on the artifact too).
         if leaf == "decorrelation" or any(mark in t for t in rows):
-            silent.append(leaf)
-    source = _source_name(f.get("source"))
-    return (bool(source) and source in {_source_name(s) for s in silent}
-            or any(autoiterate._same_finding(f["summary"], t) for t in rows))
+            silent.append(("advisory", leaf))
+    kind, name = _source_name(f.get("source"))
+    # A gate and a leaf may share a name: a source that does not say which it is matches
+    # only if no source of the other kind has that name (holding it is the safe side).
+    known = ([("gate", r.get(k)) for r in gate_rows for k in ("check", "rule_id")]
+             + [("advisory", leaf) for leaf in leaves])
+    for silent_kind, silent_name in silent:
+        if not name or name != _source_name(silent_name)[1]:
+            continue
+        if kind == silent_kind or not kind and not any(
+                k != silent_kind and _source_name(n)[1] == name for k, n in known):
+            return True
+    return any(autoiterate._same_finding(f["summary"], t) for t in rows)
 
 
 def write_live_decision(d: Path, items: list, t: dict) -> None:

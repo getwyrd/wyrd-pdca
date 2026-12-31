@@ -955,6 +955,24 @@ class LiveFollowUps(_LiveBase):
         self.assertTrue(self._iterate(items)[0])
         self.assertFalse(any("model family" in x for x in autoiterate.deferred(self.d)))
 
+    def test_a_gate_and_a_leaf_of_one_name_are_told_apart(self) -> None:  # #342, #350
+        items = [mock.Mock(no_verdict=True, text="lint unverifiable — no tool")]
+        (self.d / "check-gates.json").write_text(json.dumps({"rows": [
+            {"check": "lint", "rule_id": "lint", "result": "unverifiable"}]}), encoding="utf-8")
+        (self.d / "check-review.md").write_text("fine\n", encoding="utf-8")
+        (self.d / "check-advisory-lint.md").write_text("a finding\n", encoding="utf-8")
+
+        def held_back(source: str) -> bool:
+            return ft._no_verdict(self.d, items, {"summary": "accept the risk of the new API?",
+                                                  "source": source})
+
+        self.assertTrue(held_back("gate lint"))
+        self.assertFalse(held_back("check-advisory-lint.md"))
+        self.assertFalse(held_back("advisory lint"))
+        self.assertFalse(held_back("lint"))           # which of the two: hold it
+        (self.d / "check-advisory-lint.md").unlink()
+        self.assertTrue(held_back("lint"))
+
     def test_assembly_puts_the_blockers_in_section_6_without_auto_iterate(self) -> None:
         from pdca_harness import signoff                                   # #343, #358
         self.cfg.auto_iterate = False
