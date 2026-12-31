@@ -38,5 +38,58 @@ class DevProfileRow(unittest.TestCase):
             self.assertEqual(self.status(f"[profile.dev]\ndebug = {value}\n"), 0, value)
 
 
+class FdbClusterRows(unittest.TestCase):
+    """getwyrd/wyrd-pdca#315: only a cluster file the operator named is checked."""
+
+    ROWS = ("fdb cluster file", "fdb cluster healthy")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.env = {k: v for k, v in os.environ.items() if k != "WYRD_FDB_CLUSTER_FILE"}
+        self.env["PATH"] = f"{self.dir}{os.pathsep}{self.env['PATH']}"
+        self.fake("docker", "exit 0")
+
+    def fake(self, name: str, body: str) -> None:
+        cli = self.dir / name
+        cli.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        cli.chmod(0o755)
+
+    def fake_fdbcli(self, says: str) -> None:
+        # Like the real one, it exits 0 whether or not the cluster answers.
+        self.fake("fdbcli", f"echo '{says}'")
+
+    def named(self, path: Path) -> dict:
+        return {**self.env, "WYRD_FDB_CLUSTER_FILE": str(path)}
+
+    def test_unset_variable_is_ok(self):
+        self.fake_fdbcli("The coordinator(s) have no record")
+        for row_id in self.ROWS:
+            self.assertEqual(run_row(row_id, self.env), 0, row_id)
+
+    def test_unset_still_warns_when_no_cluster_can_be_started(self):
+        self.fake("docker", "exit 1")
+        self.assertNotEqual(run_row("fdb cluster healthy", self.env), 0)
+
+    def test_a_missing_file_warns_and_says_to_unset(self):
+        self.assertNotEqual(run_row("fdb cluster file", self.named(self.dir / "gone")), 0)
+        self.assertIn("Unset it", row("fdb cluster file")["hint"])
+
+    def test_a_down_cluster_warns_and_says_to_unset(self):
+        self.fake_fdbcli("The database is unavailable")
+        cluster = self.dir / "fdb.cluster"
+        cluster.write_text("x:y@127.0.0.1:4500\n", encoding="utf-8")
+        self.assertNotEqual(run_row("fdb cluster healthy", self.named(cluster)), 0)
+        self.assertIn("Unset it", row("fdb cluster healthy")["hint"])
+
+    def test_a_live_cluster_passes(self):
+        self.fake_fdbcli("The database is available.")
+        cluster = self.dir / "fdb.cluster"
+        cluster.write_text("x:y@127.0.0.1:4500\n", encoding="utf-8")
+        for row_id in self.ROWS:
+            self.assertEqual(run_row(row_id, self.named(cluster)), 0, row_id)
+
+
 if __name__ == "__main__":
     unittest.main()
