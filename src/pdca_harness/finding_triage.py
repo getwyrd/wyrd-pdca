@@ -743,6 +743,8 @@ def _no_verdict(d: Path, items: list, f: dict) -> bool:
     if (not (d / "check-review.md").exists()
             or any(assemble.REVIEW_UNAVAILABLE_FINDING in t for t in rows)):
         silent += [("", "reviewer"), ("", "review")]
+    else:   # so a gate of either name cannot pass for the reviewer that did report
+        spoke += [("", "reviewer"), ("", "review")]
     leaves = [p.stem.removeprefix("check-advisory-") for p in d.glob("check-advisory-*.md")]
     for leaf in leaves:
         mark = assemble.ADVISORY_UNAVAILABLE_FINDING.split(" ({")[0].format(leaf=leaf)

@@ -242,9 +242,13 @@ def guard(d: Path, cfg: Config, *, wait: bool = False) -> Iterator[None]:
     INSTANCE DELTA (eduralph/pdca-harness#1175): wyrd-pdca#335."""
     from . import drive_claim
 
-    name = f"settle-{d.name[:100]}-{drive_claim._digest(d)}.lock"
+    if not d.is_dir():   # no bundle, nothing to guard
+        yield
+        return
+    # Named for the resolved bundle, as the drive claim is, so two paths to it share a lock.
+    name = f"settle-{drive_claim._claim_file(cfg, d).name}"
     held = _HELD.__dict__.setdefault("names", set())
-    if name in held or not d.is_dir():   # no bundle, nothing to guard
+    if name in held:
         yield
         return
     path = Path(cfg.process_dir) / drive_claim.CLAIMS_DIR / name

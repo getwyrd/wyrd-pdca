@@ -782,6 +782,8 @@ def _signoff_and_apply(
                                                apply_now=apply_now)
             if applied not in (UNDECIDED, "blocked"):
                 return applied
+            if state.state(d) != state.AWAITING_SIGNOFF:
+                return None   # another run moved it on before the guard was ours
             leaves.run_signoff(d, cfg)
             return _apply_decision(cfg, d, by=by, today=today, apply_now=apply_now)
     except settle.SettlementRunning as exc:
@@ -4446,7 +4448,10 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
                                        same_wave=same_wave))
                 if applied == BUSY:
                     busy.add(d.name)
-                elif applied in (UNDECIDED, "blocked"):
+                elif (applied in (UNDECIDED, "blocked")
+                      # Queued before the guard was ours: another run may have moved it on.
+                      and _isolate(d, "reading its state",
+                                   lambda d=d: state.state(d)) == state.AWAITING_SIGNOFF):
                     needing_session.append(d)
             for chunk in _chunks(needing_session, SIGNOFF_BATCH_SIZE):
                 try:

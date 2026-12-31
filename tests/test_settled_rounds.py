@@ -653,6 +653,33 @@ class NothingMovesUnderPassB(_Base):
         self.assertEqual(during, [True, True])
         self.assertFalse(self._locked_elsewhere(cfg, d))   # and let go afterwards
 
+    def test_two_paths_to_one_bundle_share_the_guard(self) -> None:
+        cfg, d = self._pass_a()
+        link = d.parent / "issue_LINKED"
+        link.symlink_to(d, target_is_directory=True)
+        with settle.guard(d, cfg):
+            self.assertTrue(self._locked_elsewhere(cfg, link))
+
+    def test_a_bundle_moved_on_since_it_was_queued_gets_no_session(self) -> None:
+        cfg, d = self._pass_a()
+        cfg.auto_iterate = False
+        real = flow._hold_for_signoff
+
+        def signed_off_first(held, cfg, d):
+            signoff.record(d / "SUMMARY.md", action="discontinue", by="other", date="d")
+            return real(held, cfg, d)
+
+        with mock.patch.object(flow, "_hold_for_signoff", side_effect=signed_off_first), \
+             mock.patch.object(leaves, "run_signoff") as one, \
+             mock.patch.object(leaves, "run_signoff_batch") as batch, \
+             mock.patch.object(flow, "_build_all"), \
+             contextlib.redirect_stderr(io.StringIO()), \
+             contextlib.redirect_stdout(io.StringIO()):
+            flow._drive_wave(cfg, [d], by="h", today="d", max_passes=2)
+            self.assertIsNone(flow._signoff_and_apply(cfg, d, by="h", today="d"))
+        one.assert_not_called()
+        batch.assert_not_called()
+
     def test_routing_leaves_a_held_bundle_instead_of_waiting_on_it(self) -> None:
         cfg, d = self._pass_a()
         holding, release = threading.Event(), threading.Event()
