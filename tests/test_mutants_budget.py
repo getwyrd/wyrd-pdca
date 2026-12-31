@@ -15,6 +15,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "mutants-in-diff"
 
@@ -109,12 +110,14 @@ class Budget(unittest.TestCase):
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 start_new_session=True)
         pid_file = self.tmp / "fake.pid"
+        group = None  # the fake's process group: proc's own, unless the run escaped it
         try:
             for _ in range(200):
                 if pid_file.is_file() and pid_file.read_text().strip():
                     break
                 time.sleep(0.05)
             fake = int(pid_file.read_text())
+            group = os.getpgid(fake)
             os.killpg(proc.pid, signal.SIGKILL)
             proc.wait(timeout=10)
             for _ in range(100):
@@ -122,12 +125,47 @@ class Budget(unittest.TestCase):
                     break
                 time.sleep(0.05)
             else:
-                with contextlib.suppress(ProcessLookupError):
-                    os.kill(fake, signal.SIGKILL)
                 self.fail("the mutation run survived the driver's process-group kill")
         finally:
             if proc.poll() is None:
                 proc.kill()
+            # A failing run escaped into timeout's group: take timeout and the fake's children
+            # with it, not the fake shell alone (#372).
+            if group is not None and group != os.getpgrp():
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(group, signal.SIGKILL)
+
+    @unittest.skipUnless(Path("/proc/self/environ").exists(), "needs Linux /proc")
+    def test_a_failing_cleanup_test_leaves_no_process_behind(self) -> None:
+        # #372: put the #370 regression back (no --foreground), let the test above fail, and
+        # look for anything of that run that is still alive.
+        regressed = self.tmp / "mutants-in-diff"
+        regressed.write_text(SCRIPT.read_text(encoding="utf-8").replace(
+            "timeout --foreground ", "timeout "), encoding="utf-8")
+        inner = Budget("test_the_driver_cleanup_reaches_the_mutation_run")
+        result = unittest.TestResult()
+        with mock.patch(f"{__name__}.SCRIPT", regressed):
+            inner.run(result)
+        self.assertEqual(len(result.failures), 1, result.errors)
+        marker = f"FAKE_PID={inner.tmp / 'fake.pid'}".encode()
+
+        def survivors() -> list[int]:
+            found = []
+            for env in Path("/proc").glob("[0-9]*/environ"):
+                with contextlib.suppress(OSError):
+                    if marker in env.read_bytes().split(b"\0") and _pid_alive(int(env.parent.name)):
+                        found.append(int(env.parent.name))
+            return found
+
+        for _ in range(100):
+            if not survivors():
+                break
+            time.sleep(0.05)
+        left = survivors()
+        for pid in left:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        self.assertEqual(left, [])
 
     def test_budget_expiry_stops_what_cargo_mutants_left_behind(self) -> None:
         # #371: a child cargo-mutants is blocked on never sees the foreground timeout's signal.
