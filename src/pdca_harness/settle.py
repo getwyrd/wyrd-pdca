@@ -241,5 +241,5 @@ def settle(d: Path, cfg: Config) -> bool:
         # SUMMARY is written, so a crash during assembly still resumes; one between the two
         # leaves a finished SUMMARY and a stale marker, which the next `pdca run` clears.
         assemble.assemble_summary(d, cfg, settling=True)
-    marker.unlink(missing_ok=True)
+        marker.unlink(missing_ok=True)   # under the lock: an accept reads both as one
     return True

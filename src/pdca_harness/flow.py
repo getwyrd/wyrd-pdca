@@ -219,8 +219,15 @@ def _apply_decision(
     # §9's "Iteration delta" is a single line, so flatten a multi-line rationale.
     rationale = " ".join(leaves.signoff_rationale(d).split())
     try:
-        signoff.record(d / "SUMMARY.md", action=action, by=by or cfg.author or "unknown",
-                       date=today, delta=rationale)
+        # INSTANCE DELTA (eduralph/pdca-harness#1175): C6 read again and recorded as one
+        # step, so Pass B cannot re-assemble §6 in between (wyrd-pdca#335).
+        with signoff.summary_lock(d / "SUMMARY.md"):
+            if action == "accept" and accept_blockers(d, cfg):
+                print(f"flow: {d.name} — cannot accept, §6 NEEDS-HUMAN still open (C6)",
+                      file=sys.stderr)
+                return "blocked"
+            signoff.record(d / "SUMMARY.md", action=action, by=by or cfg.author or "unknown",
+                           date=today, delta=rationale)
     except ValueError as exc:
         # The `unrecordable` pre-check above catches the ordinary shapes; this stays as the
         # backstop for the ones only the write can detect (a duplicated §9 body, where the

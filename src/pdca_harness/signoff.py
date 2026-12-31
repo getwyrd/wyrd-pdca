@@ -9,9 +9,11 @@ reads the result via :mod:`pdca_harness.state`.
 from __future__ import annotations
 
 import contextlib
-import fcntl
+import hashlib
 import os
 import re
+import tempfile
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -292,18 +294,55 @@ def unrecordable(summary_path: Path) -> str:
     return ""
 
 
+_HELD = threading.local()   # the bundles whose SUMMARY lock this thread holds
+
+# ``fcntl`` is Unix-only and cli.py imports this module at load time, so a hard import would
+# break every command on Windows (as in :mod:`act` and :mod:`worktree`). This lock has its
+# own primitive: theirs guard other things, and a bundle claim must not stand in for it.
+if os.name == "nt":  # pragma: no cover — exercised only on Windows
+    import msvcrt
+
+    def _flock(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        while True:      # LK_LOCK gives up after ten tries; flock waits
+            try:
+                return msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            except OSError:
+                continue
+else:
+    import fcntl
+
+    def _flock(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+
 @contextlib.contextmanager
 def summary_lock(summary_path: Path) -> Iterator[None]:
-    """Hold the bundle's SUMMARY against the other writer: :func:`record`, and Pass B's
-    final re-assembly (:func:`settle.settle`), which would otherwise write over a sign-off
-    recorded while it assembled. An advisory lock on the bundle directory, so no file is
-    added to it; an editor's save is not held by it. Not re-entrant.
+    """Hold the bundle's SUMMARY against the other writer: a sign-off (its C6 read and
+    :func:`record`, as one step) and Pass B's final re-assembly (:func:`settle.settle`),
+    which would otherwise write over a sign-off recorded while it assembled, or change §6
+    between an accept's C6 read and its write. Advisory, re-entrant in one thread, and
+    adds no file to the bundle; an editor's save is not held by it.
 
     INSTANCE DELTA (eduralph/pdca-harness#1175): wyrd-pdca#335."""
-    fd = os.open(summary_path.parent, os.O_RDONLY)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    where = summary_path.parent.resolve()
+    held = _HELD.__dict__.setdefault("dirs", set())
+    if where in held:
         yield
+        return
+    if os.name == "nt":  # pragma: no cover — a directory cannot be opened on Windows
+        name = hashlib.sha256(str(where).encode("utf-8", "surrogateescape")).hexdigest()[:16]
+        fd = os.open(Path(tempfile.gettempdir()) / f"pdca-summary-{name}.lock",
+                     os.O_RDWR | os.O_CREAT)
+    else:
+        fd = os.open(where, os.O_RDONLY)
+    try:
+        _flock(fd)
+        held.add(where)
+        try:
+            yield
+        finally:
+            held.discard(where)
     finally:
         os.close(fd)   # releases the lock
 

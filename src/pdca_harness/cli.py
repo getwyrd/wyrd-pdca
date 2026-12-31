@@ -1627,6 +1627,16 @@ def _act_resolve(cfg: Config, args: argparse.Namespace) -> int:
 
 
 def _signoff(cfg: Config, args: argparse.Namespace) -> int:
+    # INSTANCE DELTA (eduralph/pdca-harness#1175): the C6 read and the §9 write are one step
+    # against Pass B's re-assembly (wyrd-pdca#335).
+    d = cfg.bundle(args.issue_id)
+    if not d.is_dir():
+        return _signoff_locked(cfg, args)
+    with signoff.summary_lock(d / "SUMMARY.md"):
+        return _signoff_locked(cfg, args)
+
+
+def _signoff_locked(cfg: Config, args: argparse.Namespace) -> int:
     d = cfg.bundle(args.issue_id)
     summary = d / "SUMMARY.md"
     if not summary.exists():

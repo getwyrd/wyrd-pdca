@@ -19,6 +19,7 @@ project root: PYTHONPATH=src python -m unittest discover -s tests
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import io
 import json
@@ -29,7 +30,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from pdca_harness import (assemble, driver, finding_triage, flow, gates, settle, signoff,
+from pdca_harness import (assemble, cli, driver, finding_triage, flow, gates, settle, signoff,
                           state)
 from pdca_harness.config import Config, LeafConfig
 
@@ -439,6 +440,40 @@ class SignOffDuringPassB(_Base):
             settle.settle(d, cfg)
         human.join(5)
         self.assertIn("my reason", (d / "SUMMARY.md").read_text(encoding="utf-8"))
+
+    def test_a_tick_is_not_carried_to_a_row_differing_only_by_case(self) -> None:
+        summary = self.tmp / "SUMMARY.md"
+        summary.write_text("## 6. NEEDS-HUMAN\n- [x] bad bound in src/A.rs:1\n",
+                           encoding="utf-8")
+        block = assemble._keep_ticks(summary, "- [ ] bad bound in src/a.rs:1")
+        self.assertIn("- [ ] bad bound in src/a.rs:1", block)
+        self.assertIn("- [x] bad bound in src/A.rs:1", block)
+
+    def test_the_c6_read_and_the_accept_are_one_locked_step(self) -> None:
+        cfg, d = self._pass_a()
+        summary = d / "SUMMARY.md"
+        summary.write_text(summary.read_text(encoding="utf-8").replace("- [ ]", "- [x]"),
+                           encoding="utf-8")
+        free: list[bool] = []
+        real = flow.accept_blockers
+
+        def probe() -> None:
+            with signoff.summary_lock(summary):
+                pass
+
+        def read(*a):
+            other = threading.Thread(target=probe, daemon=True)
+            other.start()
+            other.join(0.2)
+            free.append(not other.is_alive())
+            return real(*a)
+
+        args = argparse.Namespace(issue_id="7", accept=True, by="h", delta="")
+        with mock.patch.object(flow, "accept_blockers", side_effect=read), \
+             contextlib.redirect_stderr(io.StringIO()), \
+             contextlib.redirect_stdout(io.StringIO()):
+            cli._signoff(cfg, args)
+        self.assertEqual(free, [False])
 
     def test_no_accept_while_the_settlement_is_unfinished(self) -> None:
         cfg, d = self._pass_a()

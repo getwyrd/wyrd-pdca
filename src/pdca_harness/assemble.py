@@ -709,14 +709,18 @@ def _keep_ticks(summary_path: Path, block: str) -> str:
     dropped once they no longer apply.
 
     INSTANCE DELTA (eduralph/pdca-harness#1175): wyrd-pdca#335."""
-    from . import autoiterate, signoff
+    from . import signoff
 
-    ticked = {autoiterate._row_text(x): x for x in signoff.cleared_needs_human(summary_path)}
+    def key(row: str) -> str:
+        # Case kept: a tick on ``src/A.rs`` is no clearance of ``src/a.rs``.
+        return " ".join(row.strip()[len("- [ ]"):].split())
+
+    ticked = {key(x): x for x in signoff.cleared_needs_human(summary_path)}
     if not ticked:
         return block
     lines = block.splitlines()
     for i, line in enumerate(lines):
-        if line.startswith("- [ ]") and ticked.pop(autoiterate._row_text(line), None):
+        if line.startswith("- [ ]") and ticked.pop(key(line), None):
             lines[i] = "- [x]" + line[len("- [ ]"):]
     kept = [x for x in ticked.values()
             if "NEVER RAN — deferred to the settled round" not in x
