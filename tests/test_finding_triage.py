@@ -1027,7 +1027,7 @@ class LiveFollowUps(_LiveBase):
         from pdca_harness import autoiterate, driver
         self.cfg.finding_triage_route = "live"
         (self.d / "check-gates.json").write_text(json.dumps({"rows": [   # something to carry
-            {"check": "lint", "rule_id": "lint", "result": "fail", "gating": True}]}),
+            {"check": "lint", "rule_id": "lint", "result": "fail", "gating": True, "path_line": "x"}]}),
             encoding="utf-8")
         self._triage([_f("HUMAN", "P1", summary="pick the format")])
         rows = ft.blocker_rows(ft.live_record(self.d, self.cfg))
