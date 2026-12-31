@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from pdca_harness import handoff, split, tracks
+from pdca_harness import driver, handoff, split, tracks
 from pdca_harness.config import Config, LeafConfig
 
 TEMPLATES = Path(__file__).resolve().parents[1] / "templates"
@@ -131,6 +131,16 @@ class SplitChildren(Base):
         staged = split.materialise(children, ["601", "602"], self.cfg, self.tmp / "stage",
                                    parent=self.parent)
         self.assertEqual([tracks.of(d / "brief.md") for d in staged], ["blackbox", "blackbox"])
+
+    def test_a_rebuilt_parent_brief_keeps_its_track(self) -> None:
+        # getwyrd/wyrd-pdca#327: a parent whose brief an iterate-to-Plan archived.
+        (self.parent / "brief.md").write_text(
+            BRIEF.format(track="- **Track:** blackbox\n"), encoding="utf-8")
+        driver._archive_iteration(self.parent, 1, include_brief=True)
+        self.propose(BRIEF.format(track=""), BRIEF.format(track=""))
+        split.accept(self.parent, ["601", "602"], self.cfg)
+        self.assertEqual(tracks.of(self.parent / "brief.md"), "blackbox")
+        self.assertEqual(handoff.check_planner(self.parent, self.cfg, dependencies=False), [])
 
     def test_a_child_in_another_track_is_refused_before_filing(self) -> None:
         children = self.propose("- **Slug:** a\n- **Track:** m5\n")

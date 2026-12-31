@@ -452,6 +452,20 @@ declared with the rest of the executable ruleset in `pdca.toml` `[gates] checks`
 | Reviewer role prompt | `agents/reviewer.md` (canonical body; inlined for codex, `.claude/agents/reviewer.md` is the Claude packaging) | (model leaf) | [built — contract; wire command mode] |
 | Builder role prompt | `agents/builder.md` (canonical body); `.claude/agents/builder.md` (Claude wrapper) + `.claude/hooks/builder_guard.py` | (model leaf) | [built — ready-mark blocked] |
 
+**Cleaning the gate worktrees by hand (getwyrd/wyrd-pdca#289).** `C4-verify` and
+`C4-diff-cov` build in `../wyrd-verify[-l<slot>]` and `../wyrd-cov[-l<slot>]`. `pdca sweep`
+does not touch them, so their `target/` dirs only grow. When disk runs low, and **only while
+no flow or gate run is active**, drop the build output and keep the checkouts:
+
+```sh
+for d in ../wyrd-verify* ../wyrd-cov*; do [ -d "$d/target" ] && (cd "$d" && cargo clean); done
+```
+
+The next gate run rebuilds from cold. Once eduralph/pdca-harness#530 is released and pulled
+in, declare the trees to `pdca sweep` (`[driver] engine_worktrees`) and drop this step.
+The `wyrd dev profile debug` doctor row warns while Wyrd's dev profile still emits full
+debug info, the main source of the growth.
+
 ## 10. Maintainer and governance
 - **Who reviews:** Eduard Ralph (founding maintainer during bootstrap, per
   `../wyrd/docs/governance/GOVERNANCE.md`). ADR/spec/proposal acceptance is the
@@ -507,7 +521,10 @@ never weaken one — as running cycles surface them.
   `pdca split --accept`, no split or reslicing proposal** (a proposal is intake with the
   filing deferred). A count of 6 leaves room for none. Counted states are PLANNED, BUILT,
   CHECKED, AWAITING_SIGNOFF, ITERATE_DO and ITERATE_PLAN, exactly as `pdca status` prints
-  them; UNPLANNED, COMPLETE, DISCONTINUED and RESOLVED are not intake.
+  them; UNPLANNED, COMPLETE, DISCONTINUED and RESOLVED are not intake. Nor is a close
+  bundle (a `close-disposition` marker, most often a split parent) that is BUILT, CHECKED
+  or AWAITING_SIGNOFF (getwyrd/wyrd-pdca#299): it holds no build work, and each child of a
+  split spends its own slot.
   `scripts/plan-cap --need N` prints the count and the room and exits non-zero when N does
   not fit — the planner runs it before a batch and after each brief, the splitter before
   drafting, and the human reads the same line. An explicit per-id override by the human,
@@ -524,7 +541,8 @@ never weaken one — as running cycles surface them.
   list read by everything (`src/pdca_harness/tracks.py`): `plan-cap` refuses an unopened
   `--track` (exit 2) instead of giving it a fresh budget; `/handoff` refuses a brief whose
   Track is missing, a placeholder, or not open; and `pdca split --accept` writes the
-  parent's track into every child and refuses a child naming another. **Instance delta**
+  parent's track into every child (and into the brief it rebuilds for a briefless parent)
+  and refuses a child naming another. **Instance delta**
   (eduralph/pdca-harness#594) in `handoff.check_planner`, `split` and `tracks.py`; it goes
   away when #594 lands. Which milestones may run as tracks, and which wait (M6.2+, M7, M8 —
   they edit the code Alpha is changing, or need M5 first), is the 2026-10-01 Act entry's

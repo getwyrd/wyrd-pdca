@@ -99,6 +99,16 @@ if [ "$CHECK_ONLY" = 0 ]; then
   fi
 fi
 
+# INSTANCE DELTA (eduralph/pdca-harness#1151): --check also says when the finding triage in
+# "api" mode cannot run here (SDK or key missing). A warning, never a required miss.
+if [ "$CHECK_ONLY" = 1 ] && [ -f "$ROOT/scripts/checks/finding_triage_host.py" ]; then
+  if triage="$("$PYTHON" "$ROOT/scripts/checks/finding_triage_host.py" 2>&1)"; then
+    [ -z "$triage" ] || say OK "finding triage" "$triage"
+  else
+    say WARN "finding triage" "$triage"; miss 0
+  fi
+fi
+
 # PATH link: expose the console script on PATH. Gate rows spawn the CLI by bare name
 # via /bin/sh (e.g. the T4 contribcheck row), so without this last hop a fresh render
 # + `make install` fails command-not-found. Idempotently symlink .venv/bin/<cli> →

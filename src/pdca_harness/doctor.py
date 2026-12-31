@@ -580,7 +580,10 @@ def probe(cmd: str, cfg) -> int:
     consumer shares (:func:`run`, the Plan-exit guard's :func:`failing_dependencies`
     (#340), the Do-exit adjudication in :mod:`~pdca_harness.dependency_halt` (#341)),
     so "what it means to probe a row" cannot drift apart."""
-    return subprocess.run(cmd, shell=True, capture_output=True, cwd=cfg.root).returncode
+    # INSTANCE DELTA (eduralph/pdca-harness#1151): the finding-triage host row has to probe
+    # the interpreter the triage is imported in, and a row's shell cannot tell which that is.
+    env = {**os.environ, "PDCA_DRIVER_PYTHON": sys.executable}
+    return subprocess.run(cmd, shell=True, capture_output=True, cwd=cfg.root, env=env).returncode
 
 
 def registered_ids(cfg: Config) -> set[str]:

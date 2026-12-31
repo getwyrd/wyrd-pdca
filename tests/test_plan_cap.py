@@ -133,6 +133,18 @@ class PlanCapTest(unittest.TestCase):
         self.assertEqual(r.stdout, "")
         self.assertIn("'m7' is not open", r.stderr)
 
+    def test_a_close_bundle_waiting_for_check_is_not_counted(self):
+        # getwyrd/wyrd-pdca#299: a split parent holds no build work; its children are counted.
+        for iid in ("682", "selftest", "508"):          # BUILT, AWAITING_SIGNOFF, PLANNED
+            d = self.root / f"issue_{iid}"
+            d.mkdir()
+            (d / "close-disposition").write_text("split\n", encoding="utf-8")
+        r = self.run_cap("--cap", "10")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # 682 and selftest drop out; 508 is still PLANNED (not yet waiting for Check).
+        self.assertIn("planned 3/10", r.stdout)
+        self.assertNotIn("682", r.stdout)
+
     def test_bad_need_is_a_usage_error(self):
         self.assertEqual(self.run_cap("--need", "0").returncode, 2)
 

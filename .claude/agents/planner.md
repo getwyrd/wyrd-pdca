@@ -97,7 +97,8 @@ The human may overrule the ladder; that is their call.
 
 The cap is a **budget, not a gate you pass once.** Bundles past Plan and not yet signed
 off may never number more than 6, so the room you have is `6 − count`, and every brief
-you author and every child a split files spends one of it.
+you author and every child a split files spends one of it. A close bundle (e.g. a split
+parent) waiting for its Check is not counted.
 
 - **The cap is per track** (since 2026-10-01). Every brief names its track in
   `- **Track:**` — the milestone stream it belongs to, one of the OPEN tracks in
@@ -219,6 +220,16 @@ reviewer's C5 symptom-guard smell-test, moved to where the error starts. Keep it
 category-gated; a category graduates to an unconditional gate only on evidence
 (`docs/principles.md` §8).
 
+## A protocol's rules live in its adapter (wyrd-pdca#295)
+
+Ask of every brief: **does it add a rule, check, wire answer or term that exists to serve one
+wire protocol** (e.g. an S3 limit or error name)? If so, `Protocol layer` places it in that
+protocol's adapter crate and cites why (wyrd `AGENTS.md`, *Architecture invariants*;
+ADR-0010, ADR-0046). Core and the seam stay protocol-neutral: nothing protocol-specific
+goes into them — not even passed in as a parameter or added as an enum variant — unless the
+human decides so explicitly, and the field records that decision. Ask it before handoff, of
+each child of a split too.
+
 ## Deferred gaps carry a marker in the code (Act 2026-12-10)
 
 When Scope puts out of scope a gap that the rubric would still flag in the code this slice
@@ -232,6 +243,27 @@ The rubric treats a marker as settled (`AGENTS.md`, "Deferrals are settled"). Wi
 gating T4 batch review blocks on a gap the brief already deferred, and the human or a
 `review-rejected.md` row has to clear it by hand (668: 5 blocking findings, two deferred
 classes, no marker; 1192 round 1: blocked on the deadline deferred to #1191).
+
+## Record the prior-art search in the brief (wyrd-pdca#399)
+
+**INSTANCE DELTA** (eduralph/pdca-harness#1286: merged, ships in 0.61.0 — drop this section
+at that upgrade). The reviewer cannot search the project's history, so it has only what the
+brief shows. `Prior-art check` therefore records, for **every file in scope** — each one the
+patch may change, tests and `xtask` included:
+
+- the base commit you searched at;
+- **merged history**: `git -C <checkout> log --oneline <base> -- <path>`;
+- **open PRs, and closed or rejected ones**: `gh pr list --repo <owner/repo> --state all
+  --limit 100000 --json number,state,title,files,changedFiles --jq '.[] | select(.state !=
+  "MERGED" and (any(.files[]; .path == "<path>") or .changedFiles > (.files | length))) |
+  "#\(.number) \(.state) \(.changedFiles) files: \(.title)"'`. The list holds at most 100
+  files per PR, so for a hit with more than that, check
+  `gh api --paginate repos/<owner/repo>/pulls/<n>/files --jq '.[].filename'`. That stops at
+  3,000 files: if it returns fewer than the PR changed, record the search as incomplete;
+- **what came back**, per file. "Nothing" is a result: write it.
+
+A file that enters scope later is searched before handoff. In a split, each child's brief
+carries the record for its own files.
 
 ## If the slice is too big, split it HERE — the whole split happens in this beat
 
