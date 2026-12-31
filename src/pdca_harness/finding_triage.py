@@ -1,5 +1,8 @@
 """Finding triage — shadow mode (getwyrd/wyrd-pdca prototype, upstream eduralph/pdca-harness#1151).
 
+INSTANCE DELTA (eduralph/pdca-harness#1151): this module and every hook that calls it are
+local until upstream ships finding-based routing.
+
 After Check and before SUMMARY assembly, a model sorts every open finding of the round by
 type (IMPL / DESIGN / HUMAN) and priority (P0-P3), using ``docs/finding-triage.md`` word for
 word as its rubric. Fixed code (:func:`route`) then decides what the round would do under

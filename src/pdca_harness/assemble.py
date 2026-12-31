@@ -15,6 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
+# INSTANCE DELTA (eduralph/pdca-harness#1151): `finding_triage`, and its §5 block below.
 from . import brief, doctor, finding_triage, settle, size_signal, state
 from .config import Config
 from .gates import canonical_elements

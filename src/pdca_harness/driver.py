@@ -132,6 +132,7 @@ def advance(d: Path, cfg: Config) -> None:
         # settled rows pending this triages Pass A's provisional evidence and Pass B
         # triages again: a handed-over settled round pays twice (~$0.18), the price of
         # keeping the triage out of auto-iterate's decide-and-archive window.
+        # INSTANCE DELTA (eduralph/pdca-harness#1151): the triage and its guard.
         before = finding_triage.fingerprint(d)
         finding_triage.run(d, cfg)
         if finding_triage.enabled(cfg) and finding_triage.fingerprint(d) != before:

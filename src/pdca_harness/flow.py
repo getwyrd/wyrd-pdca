@@ -816,6 +816,7 @@ def _maybe_auto_iterate(
         print(f"flow: {d.name} — cannot classify Check findings ({type(exc).__name__}: {exc}); "
               f"not auto-iterating", file=sys.stderr)
         return False
+    # INSTANCE DELTA (eduralph/pdca-harness#1151): live finding triage routes the round.
     if finding_triage.live(cfg):
         record = finding_triage.live_record(d, cfg)
         if record is not None:
@@ -864,6 +865,7 @@ def _maybe_auto_iterate(
                            apply_now=apply_now) == "iterate-do"
 
 
+# INSTANCE DELTA (eduralph/pdca-harness#1151): the live finding triage's router.
 def _triage_iterate(cfg: Config, d: Path, items: list, record: dict, *, by: str, today: str,
                     apply_now: bool) -> bool:
     """Live finding triage (docs/finding-triage.md): rebuild iff the stored triage routes
