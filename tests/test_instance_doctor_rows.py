@@ -7,8 +7,11 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+from pdca_harness import doctor  # noqa: E402
 
 
 def row(row_id: str) -> dict:
@@ -109,7 +112,7 @@ class FindingTriageHost(unittest.TestCase):
         self.configure("api")
         self.env = {k: v for k, v in os.environ.items()
                     if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
-                                 "PDCA_LEAVES_MODE")}
+                                 "PDCA_LEAVES_MODE", "PDCA_DRIVER_PYTHON", "PDCA_PYTHON")}
 
     def configure(self, mode: str) -> None:
         (self.root / "pdca.toml").write_text(
@@ -120,6 +123,7 @@ class FindingTriageHost(unittest.TestCase):
         python.parent.mkdir(parents=True, exist_ok=True)
         python.write_text(f"#!/bin/sh\nexit {0 if sdk else 1}\n", encoding="utf-8")
         python.chmod(0o755)
+        (python.parent / "wyrd-pdca").write_text("", encoding="utf-8")
         if key:
             self.key.write_text("k\n", encoding="utf-8")
         else:
@@ -139,6 +143,37 @@ class FindingTriageHost(unittest.TestCase):
             got = self.check()
             self.assertEqual(got.returncode, 1, word)
             self.assertIn(word, got.stdout)
+
+    def stub(self, name: str, rc: int) -> str:
+        path = self.root / name
+        path.write_text(f"#!/bin/sh\nexit {rc}\n", encoding="utf-8")
+        path.chmod(0o755)
+        return str(path)
+
+    def test_the_drivers_interpreter_is_probed_over_the_venv(self):
+        for venv_has_sdk, driver_rc, want in ((True, 1, 1), (False, 0, 0)):
+            self.host(sdk=venv_has_sdk, key=True)
+            self.env["PDCA_DRIVER_PYTHON"] = self.stub("driver-python", driver_rc)
+            self.assertEqual(self.check().returncode, want, venv_has_sdk)
+
+    def test_a_venv_without_the_console_script_is_not_the_driver(self):
+        self.host(sdk=True, key=True)
+        (self.root / ".venv" / "bin" / "wyrd-pdca").unlink()
+        self.env["PDCA_PYTHON"] = self.stub("source-python", 1)
+        self.assertEqual(self.check().returncode, 1)
+
+    def test_a_blank_or_unreadable_key_file_is_no_key(self):
+        self.host(sdk=True, key=True)
+        for content in (b" \n\t\n", b"\xff\xfe"):
+            self.key.write_bytes(content)
+            got = self.check()
+            self.assertEqual(got.returncode, 1, content)
+            self.assertIn("API key", got.stdout)
+
+    def test_doctor_names_its_own_interpreter_to_a_row(self):
+        cfg = SimpleNamespace(root=self.root)   # probe reads nothing else
+        cmd = f'test "$PDCA_DRIVER_PYTHON" = "{sys.executable}"'
+        self.assertEqual(doctor.probe(cmd, cfg), 0)
 
     def test_off_mode_needs_nothing(self):
         self.configure("off")

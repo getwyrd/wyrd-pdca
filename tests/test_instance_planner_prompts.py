@@ -21,6 +21,13 @@ class PriorArtRecord(unittest.TestCase):
                          "open prs, and closed or rejected ones", "what came back"):
                 self.assertIn(part, body, f"{rel}: {part}")
 
+    def test_the_search_does_not_stop_at_ghs_list_limits(self):
+        for rel in PROMPTS:
+            body = text(rel)
+            for part in ("changedfiles > (.files | length)", "gh api --paginate",
+                         "--limit 100000"):
+                self.assertIn(part, body, f"{rel}: {part}")
+
     def test_the_brief_field_asks_for_it(self):
         body = text("templates/brief.md.tpl")
         field = body[body.index("- **prior-art check"):body.index("- **disposition hint")]

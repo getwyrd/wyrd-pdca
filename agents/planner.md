@@ -243,8 +243,11 @@ patch may change, tests and `xtask` included:
 - the base commit you searched at;
 - **merged history**: `git -C <checkout> log --oneline <base> -- <path>`;
 - **open PRs, and closed or rejected ones**: `gh pr list --repo <owner/repo> --state all
-  --limit 2000 --json number,state,title,files --jq '.[] | select(.state != "MERGED" and
-  any(.files[]; .path == "<path>")) | "#\(.number) \(.state) \(.title)"'`;
+  --limit 100000 --json number,state,title,files,changedFiles --jq '.[] | select(.state !=
+  "MERGED" and (any(.files[]; .path == "<path>") or .changedFiles > (.files | length))) |
+  "#\(.number) \(.state) \(.changedFiles) files: \(.title)"'`. The list holds at most 100
+  files per PR, so for a hit with more than that, check
+  `gh api --paginate repos/<owner/repo>/pulls/<n>/files --jq '.[].filename'`;
 - **what came back**, per file. "Nothing" is a result: write it.
 
 A file that enters scope later is searched before handoff. In a split, each child's brief

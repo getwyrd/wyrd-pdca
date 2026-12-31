@@ -23,11 +23,36 @@ from pdca_harness.config import Config  # noqa: E402  (the package is dependency
 
 
 def driver_python(root: Path) -> str:
-    """The interpreter a run uses: the project venv when there is one, else this one."""
-    for rel in (".venv/bin/python", ".venv/Scripts/python.exe"):
-        if (root / rel).is_file():
-            return str(root / rel)
-    return sys.executable
+    """The interpreter the triage is imported in, which is the driver's own.
+
+    `pdca doctor` names it in $PDCA_DRIVER_PYTHON. `make install-check` has no driver running,
+    so this mirrors how `scripts/pdca` would start one: the venv install, else a source run.
+    """
+    if os.environ.get("PDCA_DRIVER_PYTHON"):
+        return os.environ["PDCA_DRIVER_PYTHON"]
+    for script, python in ((".venv/bin/wyrd-pdca", ".venv/bin/python"),
+                           (".venv/Scripts/wyrd-pdca.exe", ".venv/Scripts/python.exe")):
+        if (root / script).is_file():
+            return str(root / python)
+    return os.environ.get("PDCA_PYTHON") or sys.executable
+
+
+def key_problem(cfg: Config) -> str | None:
+    """Why the triage would have no usable credential, reading the key file the way it does
+    (`finding_triage._key`: stripped, and an unreadable file fails the call)."""
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        return None
+    path = Path(cfg.finding_triage_key_file).expanduser()
+    key = ""
+    if path.is_file():
+        try:
+            key = path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            return f"no API key: {cfg.finding_triage_key_file} cannot be read"
+    if key or os.environ.get("ANTHROPIC_AUTH_TOKEN"):
+        return None
+    return (f"no API key: {cfg.finding_triage_key_file} is missing or blank and "
+            "ANTHROPIC_API_KEY is unset")
 
 
 def problems(cfg: Config, root: Path) -> list[str]:
@@ -36,11 +61,9 @@ def problems(cfg: Config, root: Path) -> list[str]:
     if subprocess.run([python, "-c", "import anthropic"], capture_output=True).returncode:
         fix = "make install" if python == sys.executable else f"{python} -m pip install -e '.[triage]'"
         found.append(f"the `anthropic` SDK does not import in {python} (`{fix}`)")
-    key = Path(cfg.finding_triage_key_file).expanduser()
-    if not (os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")
-            or (key.is_file() and key.stat().st_size)):
-        found.append(f"no API key: {cfg.finding_triage_key_file} is missing or empty and "
-                     "ANTHROPIC_API_KEY is unset")
+    no_key = key_problem(cfg)
+    if no_key:
+        found.append(no_key)
     return found
 
 
