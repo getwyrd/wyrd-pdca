@@ -297,4 +297,70 @@ check "RED: a different non-zero status with a test run -> still PASS" \
 check "RED: a different non-zero status with nothing run -> still UNVERIFIABLE" \
   "UNVERIFIABLE" "$("$RV" --red-verdict 134 0)"
 
+# 12. whole runs, against a scratch target repo and a stub `cargo` — nothing is built. The stub
+#     tells the legs apart by the tree it runs in: the fix line present = GREEN, absent = RED.
+mkdir -p "$TMP/bin" "$TMP/repo/crates/c/src"
+cat > "$TMP/bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$STUB_LOG"
+if grep -q fixed crates/c/src/lib.rs; then
+  n="${GREEN_N:-1}" failed=0 rc=0
+else
+  n="${RED_N:-1}" rc="${STUB_RED_RC:-101}" failed="${RED_N:-1}"
+fi
+echo "test result: ok. $((n - failed)) passed; $failed failed; 0 ignored;"
+exit "$rc"
+EOF
+chmod +x "$TMP/bin/cargo"
+printf '[workspace]\n' > "$TMP/repo/Cargo.toml"
+printf '[package]\nname = "c"\n' > "$TMP/repo/crates/c/Cargo.toml"
+printf 'old\n' > "$TMP/repo/crates/c/src/lib.rs"
+git -C "$TMP/repo" init -q -b main
+git -C "$TMP/repo" add -A
+git -C "$TMP/repo" -c user.name=t -c user.email=t@t commit -q -m base
+
+mkpatch() { # <bundle> <added-file>... -> a patch with the fix line plus those new files
+  local name="$1" f; shift
+  mkdir -p "$TMP/$name"
+  {
+    printf 'diff --git a/crates/c/src/lib.rs b/crates/c/src/lib.rs\n'
+    printf -- '--- a/crates/c/src/lib.rs\n+++ b/crates/c/src/lib.rs\n@@ -1 +1 @@\n-old\n+fixed\n'
+    for f; do
+      printf 'diff --git a/%s b/%s\nnew file mode 100644\n' "$f" "$f"
+      printf -- '--- /dev/null\n+++ b/%s\n@@ -0,0 +1 @@\n+// t\n' "$f"
+    done
+  } > "$TMP/$name/patch.diff"
+}
+runv() { # <bundle> [KEY=VALUE]... -> runs the gate; sets $RC, $ERR and $LOG (the cargo calls)
+  local b="$1"; shift
+  : > "$TMP/cargo.log"; RC=0
+  ERR="$(env PATH="$TMP/bin:$PATH" STUB_LOG="$TMP/cargo.log" PDCA_BUNDLE="$TMP/$b" PDCA_BASE=main \
+             PDCA_LANE='' WYRD_REPO="$TMP/repo" WYRD_VERIFY="$TMP/verify" "$@" "$RV" 2>&1)" || RC=$?
+  LOG="$(cat "$TMP/cargo.log")"
+}
+declares() { # <name> <cause> — exit 77, exactly one marker line, naming its cause, short
+             # enough that the harness's 120-char evidence line keeps the whole sentence.
+  local d
+  d="$(printf '%s\n' "$ERR" | grep '^PDCA-UNVERIFIABLE:' || true)"
+  check "$1: exit 77" "77" "$RC"
+  check "$1: exactly one PDCA-UNVERIFIABLE line" "1" "$(printf '%s\n' "$d" | grep -c . || true)"
+  d="${d#PDCA-UNVERIFIABLE: }"
+  case "$d" in
+    *"$2"*) echo "ok   - $1: names its cause" ;;
+    *) echo "FAIL - $1: [$d] lacks [$2]"; fail=1 ;;
+  esac
+  check "$1: the reason fits the evidence line" "yes" \
+    "$([ "${#d}" -le 120 ] && echo yes || echo "no (${#d})")"
+}
+
+mkpatch one crates/c/tests/t.rs
+runv one
+check "stub run: red without the fix, green with it -> pass" "0" "$RC"
+runv one GREEN_N=0
+declares "GREEN leg ran 0 tests (#278)" "with the fix applied the target ran 0 tests (cargo status 0)"
+runv one RED_N=0 STUB_RED_RC=0
+declares "RED leg ran 0 tests (#278)" "with production reverted the target ran 0 tests (cargo status 0)"
+runv one RED_N=0 STUB_RED_RC=101
+declares "RED leg did not build (#278)" "cargo exited 101 on the reverted base before running a test"
+
 [ "$fail" -eq 0 ] && { echo "test_run_verify.sh: all passed"; exit 0; } || { echo "test_run_verify.sh: FAILURES"; exit 1; }

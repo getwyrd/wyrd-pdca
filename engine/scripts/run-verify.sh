@@ -512,6 +512,7 @@ if [ "$TESTS_RAN" -eq 0 ]; then
   echo "               leg asserted nothing (\`cargo test\` exits 0 on an empty target). The test is" >&2
   echo "               compiled out: a cfg the gate does not set (#104), a feature it does not" >&2
   echo "               enable, every test #[ignore]d, or a filter that matches nothing." >&2
+  echo "PDCA-UNVERIFIABLE: with the fix applied the target ran 0 tests (cargo status 0), so no GREEN was established" >&2
   exit 77
 fi
 
@@ -553,6 +554,7 @@ case "$(_red_verdict "$RED_RC" "$TESTS_RAN")" in
       echo "               test never ran. It is compiled out: a cfg the gate does not set (#104), a" >&2
       echo "               feature it does not enable, every test #[ignore]d, or a filter matching" >&2
       echo "               nothing." >&2
+      echo "PDCA-UNVERIFIABLE: with production reverted the target ran 0 tests (cargo status 0), so no RED was established" >&2
     else
       echo "run-verify.sh: UNVERIFIABLE — the RED leg's cargo run failed (status $RED_RC) WITHOUT" >&2
       echo "               running a test, so no RED was established. This is NOT 'red without the" >&2
@@ -561,6 +563,7 @@ case "$(_red_verdict "$RED_RC" "$TESTS_RAN")" in
       echo "               adds, so reverting the fix removes the symbol it needs. Split the test so" >&2
       echo "               it exercises the behaviour through pre-existing API, or record at sign-off" >&2
       echo "               why this slice has no isolable red (the cargo output is above)." >&2
+      echo "PDCA-UNVERIFIABLE: cargo exited $RED_RC on the reverted base before running a test (usually: it uses API this patch adds)" >&2
     fi
     exit 77
     ;;
