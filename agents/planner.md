@@ -247,7 +247,8 @@ patch may change, tests and `xtask` included:
   "MERGED" and (any(.files[]; .path == "<path>") or .changedFiles > (.files | length))) |
   "#\(.number) \(.state) \(.changedFiles) files: \(.title)"'`. The list holds at most 100
   files per PR, so for a hit with more than that, check
-  `gh api --paginate repos/<owner/repo>/pulls/<n>/files --jq '.[].filename'`;
+  `gh api --paginate repos/<owner/repo>/pulls/<n>/files --jq '.[].filename'`. That stops at
+  3,000 files: if it returns fewer than the PR changed, record the search as incomplete;
 - **what came back**, per file. "Nothing" is a result: write it.
 
 A file that enters scope later is searched before handoff. In a split, each child's brief

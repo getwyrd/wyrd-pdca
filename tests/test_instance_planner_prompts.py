@@ -25,7 +25,8 @@ class PriorArtRecord(unittest.TestCase):
         for rel in PROMPTS:
             body = text(rel)
             for part in ("changedfiles > (.files | length)", "gh api --paginate",
-                         "--limit 100000"):
+                         "--limit 100000",
+                         "record the search as incomplete"):
                 self.assertIn(part, body, f"{rel}: {part}")
 
     def test_the_brief_field_asks_for_it(self):

@@ -117,7 +117,7 @@ class FindingTriageHost(unittest.TestCase):
         self.configure("api")
         self.env = {k: v for k, v in os.environ.items()
                     if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
-                                 "PDCA_LEAVES_MODE", "PDCA_DRIVER_PYTHON", "PDCA_PYTHON")}
+                                 "PDCA_LEAVES_MODE", "PDCA_DRIVER_PYTHON", "PDCA_PYTHON", "PDCA_CLI")}
 
     def configure(self, mode: str) -> None:
         (self.root / "pdca.toml").write_text(
@@ -166,6 +166,15 @@ class FindingTriageHost(unittest.TestCase):
         (self.root / ".venv" / "bin" / "wyrd-pdca").unlink()
         self.env["PDCA_PYTHON"] = self.stub("source-python", 1)
         self.assertEqual(self.check().returncode, 1)
+
+    def test_a_cli_override_is_not_vouched_for_by_the_venv(self):
+        self.host(sdk=True, key=True)
+        self.env["PDCA_CLI"] = "/elsewhere/wyrd-pdca"
+        got = self.check()
+        self.assertEqual(got.returncode, 1)
+        self.assertIn("cannot be checked", got.stdout)
+        self.env["PDCA_DRIVER_PYTHON"] = self.stub("driver-python", 0)   # `pdca doctor` knows
+        self.assertEqual(self.check().returncode, 0)
 
     def test_a_blank_or_unreadable_key_file_is_no_key(self):
         self.host(sdk=True, key=True)

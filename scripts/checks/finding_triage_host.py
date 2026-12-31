@@ -40,14 +40,17 @@ def sdk_problem(python: str) -> str | None:
     return f"the `anthropic` SDK does not import in {python} (`{fix}`)"
 
 
-def driver_python(root: Path) -> str:
+def driver_python(root: Path) -> str | None:
     """The interpreter the triage is imported in, which is the driver's own.
 
     `pdca doctor` names it in $PDCA_DRIVER_PYTHON. `make install-check` has no driver running,
     so this mirrors how `scripts/pdca` would start one: the venv install, else a source run.
+    None when $PDCA_CLI overrides that: a command line does not say which interpreter it uses.
     """
     if os.environ.get("PDCA_DRIVER_PYTHON"):
         return os.environ["PDCA_DRIVER_PYTHON"]
+    if os.environ.get("PDCA_CLI"):
+        return None
     for script, python in ((".venv/bin/wyrd-pdca", ".venv/bin/python"),
                            (".venv/Scripts/wyrd-pdca.exe", ".venv/Scripts/python.exe")):
         if (root / script).is_file():
@@ -76,7 +79,9 @@ def key_problem(cfg: Config) -> str | None:
 def problems(cfg: Config, root: Path) -> list[str]:
     found = []
     python = driver_python(root)
-    no_sdk = sdk_problem(python)
+    no_sdk = sdk_problem(python) if python else (
+        "PDCA_CLI selects the driver, so its `anthropic` SDK cannot be checked here "
+        "(`pdca doctor` checks it from inside the driver)")
     if no_sdk:
         found.append(no_sdk)
     no_key = key_problem(cfg)
