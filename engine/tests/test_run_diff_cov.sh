@@ -552,4 +552,56 @@ check "act-line: a nearly-covered crate reports a small uncovered share, not a l
   "C4-diff-cov: uncovered changed lines in crate wyrd-core — 2 of 33 not executed by the patch tests (6.1% uncovered)" \
   "$("$DC" --act-line wyrd-core 31 33)"
 
+# ---------------------------------------------------------------------------------------
+# 16. whole runs (#402), against a scratch target repo with stub `cargo` / `rustup` — nothing
+#     is built. The report stub marks every line of crates/c/src/lib.rs as executed.
+mkdir -p "$TMP/bin" "$TMP/repo/crates/c/src" "$TMP/repo/crates/c/tests"
+cat > "$TMP/bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  "llvm-cov test "*)
+    echo "$*" >> "$STUB_LOG"
+    echo "test result: ok. 1 passed; 0 failed; 0 ignored;" ;;
+  "llvm-cov report "*)
+    printf 'SF:%s/crates/c/src/lib.rs\nDA:1,1\nend_of_record\n' "$PWD" > "${!#}" ;;
+esac
+EOF
+printf '#!/bin/sh\necho llvm-tools\n' > "$TMP/bin/rustup"
+chmod +x "$TMP/bin/cargo" "$TMP/bin/rustup"
+printf '[workspace]\n' > "$TMP/repo/Cargo.toml"
+printf '[package]\nname = "c"\n' > "$TMP/repo/crates/c/Cargo.toml"
+printf 'old\n' > "$TMP/repo/crates/c/src/lib.rs"
+printf 'old\n' > "$TMP/repo/crates/c/tests/smoke.rs"
+printf 'old\n' > "$TMP/repo/crates/c/src/tests.rs"
+git -C "$TMP/repo" init -q -b main
+git -C "$TMP/repo" add -A
+git -C "$TMP/repo" -c user.name=t -c user.email=t@t commit -q -m base
+modify() { printf 'diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n@@ -1 +1 @@\n-old\n+new\n' "$1" "$1" "$1" "$1"; }
+rundc() { # <bundle> -> sets $RC, $ERR and $LOG (the measured cargo invocations)
+  : > "$TMP/cargo.log"; RC=0
+  ERR="$(env PATH="$TMP/bin:$PATH" STUB_LOG="$TMP/cargo.log" PDCA_BUNDLE="$TMP/$1" PDCA_BASE=main \
+             PDCA_LANE='' WYRD_REPO="$TMP/repo" WYRD_COV="$TMP/cov" "$DC" 2>&1)" || RC=$?
+  LOG="$(cat "$TMP/cargo.log")"
+}
+
+mkdir -p "$TMP/changedtest" "$TMP/testsmod"
+{
+  modify crates/c/src/lib.rs
+  modify crates/c/tests/smoke.rs
+  printf 'diff --git a/crates/c/tests/added.rs b/crates/c/tests/added.rs\nnew file mode 100644\n'
+  printf -- '--- /dev/null\n+++ b/crates/c/tests/added.rs\n@@ -0,0 +1 @@\n+// t\n'
+} > "$TMP/changedtest/patch.diff"
+rundc changedtest
+check "a changed test file runs beside the added one (#402)" \
+  $'llvm-cov test --no-report -p c --test added\nllvm-cov test --no-report -p c --test smoke' "$LOG"
+check "changed + added test run -> pass" "0" "$RC"
+
+modify crates/c/src/tests.rs > "$TMP/testsmod/patch.diff"
+rundc testsmod
+check "a patch changing only a src/ test module passes (#402)" "0" "$RC"
+check "… with a note saying no production line changed, not UNVERIFIABLE" \
+  "PDCA-EVIDENCE: diff coverage n/a — no production Rust lines changed" \
+  "$(printf '%s\n' "$ERR" | grep '^PDCA-' || true)"
+check "… and nothing is built for it" "" "$LOG"
+
 [ "$fail" -eq 0 ] && { echo "test_run_diff_cov.sh: all passed"; exit 0; } || { echo "test_run_diff_cov.sh: FAILURES"; exit 1; }

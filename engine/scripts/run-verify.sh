@@ -302,8 +302,8 @@ _resolve_base_ref() {
   printf 'origin/main'
 }
 
-# --classify <patch>: emit `ADDED_TEST <f>` per discriminator test and `CRATE <dir>`
-# per affected crate dir (deduped, in order). No worktree, no cargo — for engine/tests.
+# --classify <patch>: emit `ADDED_TEST <f>` per discriminator test, `CRATE <dir>`
+# per affected crate dir (deduped, in order) and `CHANGED_TEST <f>` per modified test target. No worktree, no cargo — for engine/tests.
 if [ "${1:-}" = "--classify" ]; then
   cp="${2:?--classify needs a patch path}"
   while IFS= read -r f; do [ -n "$f" ] && [ -n "$(_test_name "$f")" ] && echo "ADDED_TEST $f"; done < <(_added_files "$cp")
@@ -312,6 +312,11 @@ if [ "${1:-}" = "--classify" ]; then
     c="$(_crate_dir "$f")"; [ -n "$c" ] || continue
     [ -n "${_seen[$c]:-}" ] && continue
     echo "CRATE $c"; _seen["$c"]=1
+  done < <(_all_files "$cp")
+  # Test targets the patch CHANGES rather than adds — run-diff-cov.sh runs them too (#402).
+  mapfile -t _new < <(_added_files "$cp")
+  while IFS= read -r f; do
+    [ -n "$f" ] && ! _in "$f" "${_new[@]:-}" && [ -n "$(_test_name "$f")" ] && echo "CHANGED_TEST $f"
   done < <(_all_files "$cp")
   exit 0
 fi
