@@ -1008,7 +1008,10 @@ class LiveFollowUps(_LiveBase):
         self.assertEqual(ft._literal("hide <!-- rows"), "hide &lt;!-- rows")
         self.assertEqual(ft._literal("`<!--` too"), "`&lt;!--` too")
         # An unpaired backtick could swallow a span's: escape instead.
-        self.assertEqual(ft._literal("a ` then <b> [c](d)"), "a ` then &lt;b> [c]\\(d)")
+        self.assertEqual(ft._literal("a ` then <b> [c](d)"), "a \\` then &lt;b> [c]\\(d)")
+        # One field's stray backtick cannot open a span over the next field's link.
+        line = f"{ft._literal('a ` b')} — {ft._literal('[x](http://e)')}"
+        self.assertNotIn("[x](", ft._CODE_SPAN.sub("", line.replace("\\`", "")))
         self.assertEqual(ft._literal("if a < b and a <= c"), "if a < b and a <= c")
 
     def test_one_blocker_row_per_finding(self) -> None:  # #416

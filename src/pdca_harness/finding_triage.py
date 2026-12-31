@@ -668,6 +668,9 @@ def _literal(text: object) -> str:
 
 
 def _escaped(s: str) -> str:
+    """``s`` with its markup escaped, its backticks too: callers put several fields on one
+    line, and a stray one would pair with another field's span and leave its link bare."""
+    s = re.sub(r"(\\*)`", lambda m: m[1] + ("`" if len(m[1]) % 2 else "\\`"), s)
     return _MARKUP.sub("&lt;", s).replace("](", "]\\(")
 
 
