@@ -101,6 +101,20 @@ class Budget(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertNotIn("PARTIAL", r.stdout)
 
+    def test_the_leftover_cleanup_is_not_counted_against_the_budget(self) -> None:
+        # #369 again: a kill before the budget must not read as the deadline because the
+        # cleanup after it (#371) was slow. The cleanup's /proc search is slowed past the budget.
+        self._install("kill -KILL $$")
+        grep = self.tmp / "bin" / "grep"
+        grep.write_text("#!/usr/bin/env bash\n"
+                        'case "$*" in *PDCA_MUTANTS_RUN*) sleep 3 ;; esac\n'
+                        f'exec {shutil.which("grep")} "$@"\n', encoding="utf-8")
+        grep.chmod(0o755)
+        r = subprocess.run(["bash", str(SCRIPT)], env=self._env("2"), capture_output=True,
+                           text=True, timeout=240)
+        self.assertEqual(r.returncode, 137, r.stdout + r.stderr)
+        self.assertNotIn("PARTIAL", r.stdout)
+
     def test_the_driver_cleanup_reaches_the_mutation_run(self) -> None:
         # #370: the driver starts a gate in its own session and kills that process group on
         # cancel or timeout_secs (progress.py). A non-foreground `timeout` moved itself and
