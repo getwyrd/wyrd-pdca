@@ -93,6 +93,13 @@ def _chunks(items: list, n: int):
 #: bundle is mid-repair, and breaking would strand it one beat short of a fresh SUMMARY.
 REASSEMBLE = "reassemble"
 
+#: :func:`_apply_decision` / :func:`_apply_recorded_decision` outcome meaning "another holds
+#: the bundle's :func:`settle.guard`": nothing was read or written. Unlike ``"blocked"`` it
+#: asks for NO sign-off session, which would write the decision and SUMMARY under a running
+#: settled round; the run leaves the bundle for a later one.
+#: INSTANCE DELTA (eduralph/pdca-harness#1175): wyrd-pdca#335.
+BUSY = "busy"
+
 
 def _quarantine_summary(d: Path, today: str) -> Path | None:
     """Move a malformed ``SUMMARY.md`` aside so the bundle can reassemble; ``None`` on failure.
@@ -154,7 +161,7 @@ def _apply_decision(
     same_wave: _SameWave | None = None,
 ) -> str | None:
     """:func:`_apply_decision_guarded` under :func:`settle.guard`: nothing is read for C6,
-    written or archived while a settlement runs. Refused is ``"blocked"``, the decision left
+    written or archived while a settlement runs. Refused is :data:`BUSY`, the decision left
     in the bundle for a later run.
 
     INSTANCE DELTA (eduralph/pdca-harness#1175): wyrd-pdca#335."""
@@ -164,7 +171,7 @@ def _apply_decision(
                                            same_wave=same_wave)
     except settle.SettlementRunning as exc:
         print(f"flow: {exc}", file=sys.stderr)
-        return "blocked"
+        return BUSY
 
 
 def _apply_decision_guarded(
@@ -746,7 +753,13 @@ def _apply_recorded_decision(
     """
     action = leaves.signoff_decision(d)
     if not action:
-        return UNDECIDED
+        # INSTANCE DELTA (eduralph/pdca-harness#1175): no session over a running settlement.
+        try:
+            with settle.guard(d, cfg):
+                return UNDECIDED
+        except settle.SettlementRunning as exc:
+            print(f"flow: {exc}", file=sys.stderr)
+            return BUSY
     outcome = _apply_decision(cfg, d, by=by, today=today, apply_now=apply_now,
                               same_wave=same_wave)
     if outcome == action:
@@ -1057,7 +1070,7 @@ def flow(
             # stopping one beat short of a usable summary. Bounded by `max_iters` like every
             # other retry here, and reassembly is deterministic code, so it cannot spin.
             continue
-        if applied in (None, "blocked"):
+        if applied in (None, "blocked", BUSY):
             break
         if state.state(d) == state.COMPLETE:
             break
@@ -4322,6 +4335,9 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
     names = {b.name for b in wave}
     _same_wave_starts(wave)
     used = 0
+    # Bundles another held when this wave reached their sign-off (:data:`BUSY`): left to a
+    # later run, so the passes are not spent asking again.
+    busy: set[str] = set()
     for _ in range(max_passes):
         used += 1
         before = [state.state(d) for d in wave]
@@ -4336,13 +4352,14 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
         auto_iterated = False
         if cfg.auto_iterate:
             for d in wave:
-                if _isolate(d, "auto-iterate", lambda d=d: _auto_iterate_or_settle(
+                if d.name not in busy and _isolate(d, "auto-iterate", lambda d=d: _auto_iterate_or_settle(
                         cfg, d, by=by, today=today, apply_now=False)):
                     auto_iterated = True
         # A bundle the same-wave check refused that has had its one more session is left
         # out (#782, `_parked`): nothing it carries can settle it this wave.
         pending = [e.bundle for e in queue.awaiting_signoff(cfg)
-                   if e.bundle.name in names and not _parked(e.bundle)]
+                   if e.bundle.name in names and e.bundle.name not in busy
+                   and not _parked(e.bundle)]
         if not pending:
             # A fired auto-iterate IS progress, even though it leaves the bundle in the state
             # the pass began in (PR #270 review). A bundle already ITERATE_DO gets rebuilt by
@@ -4358,7 +4375,7 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
                 # Genuinely stuck (all terminal / planner declined an UNPLANNED) — but an
                 # ITERATE_* bundle here is progress the driver can no longer make. One the
                 # same-wave check settled is named with its own step instead (#782).
-                _warn_abandoned([d for d in wave if not _settled(d)],
+                _warn_abandoned([d for d in wave if not _settled(d) and d.name not in busy],
                                 why="a full pass made no progress")
                 _report_same_wave(wave)
                 return used
@@ -4379,7 +4396,9 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
                                lambda d=d: _apply_recorded_decision(
                                    cfg, d, by=by, today=today, apply_now=False,
                                    same_wave=same_wave))
-            if applied in (UNDECIDED, "blocked"):
+            if applied == BUSY:
+                busy.add(d.name)
+            elif applied in (UNDECIDED, "blocked"):
                 needing_session.append(d)
         for chunk in _chunks(needing_session, SIGNOFF_BATCH_SIZE):
             try:
@@ -4395,9 +4414,11 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
                 for d in chunk:
                     _session_offered(d)
             for d in chunk:
-                _isolate(d, "sign-off", lambda d=d: _apply_decision(
-                    cfg, d, by=by, today=today, apply_now=False, same_wave=same_wave))
-        if all(state.state(d) in _TERMINAL or _settled(d) for d in wave):
+                if _isolate(d, "sign-off", lambda d=d: _apply_decision(
+                        cfg, d, by=by, today=today, apply_now=False,
+                        same_wave=same_wave)) == BUSY:
+                    busy.add(d.name)
+        if all(state.state(d) in _TERMINAL or _settled(d) or d.name in busy for d in wave):
             _report_same_wave(wave)
             return used
     # Budget spent with work still in flight. An `iterate-do` recorded on the last allowed

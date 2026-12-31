@@ -30,7 +30,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from pdca_harness import (assemble, cleanup, cli, driver, finding_triage, flow, gates, settle, signoff,
+from pdca_harness import (assemble, cleanup, cli, driver, finding_triage, flow, gates, leaves,
+                          settle, signoff,
                           state)
 from pdca_harness.config import Config, LeafConfig
 
@@ -573,7 +574,7 @@ class NothingMovesUnderPassB(_Base):
                 driver.advance(d, cfg)
             (d / "signoff-decision").write_text("iterate-plan\nno\n", encoding="utf-8")
             self.assertEqual(flow._apply_decision(cfg, d, by="h", today="d", apply_now=True),
-                             "blocked")
+                             flow.BUSY)
             self.assertFalse(flow._maybe_auto_iterate(cfg, d, by="h", today="d",
                                                       apply_now=True))
             (d / "signoff-decision").unlink()
@@ -590,9 +591,31 @@ class NothingMovesUnderPassB(_Base):
             before = (d / "SUMMARY.md").read_bytes()
             (d / "signoff-decision").write_text("accept\n", encoding="utf-8")
             self.assertEqual(flow._apply_decision(cfg, d, by="h", today="d", apply_now=True),
-                             "blocked")
+                             "busy")
             self.assertEqual((d / "SUMMARY.md").read_bytes(), before)
             (d / "signoff-decision").unlink()
+
+        self._during_pass_b(cfg, d, act)
+
+    def test_a_busy_bundle_gets_no_sign_off_session(self) -> None:
+        cfg, d = self._pass_a()
+        cfg.auto_iterate = False
+
+        def act() -> None:
+            for decision in ("", "accept\n"):
+                if decision:
+                    (d / "signoff-decision").write_text(decision, encoding="utf-8")
+                before = self._files(d)
+                with mock.patch.object(leaves, "run_signoff") as one, \
+                     mock.patch.object(leaves, "run_signoff_batch") as batch, \
+                     mock.patch.object(flow, "_build_all") as build:
+                    self.assertEqual(
+                        flow._signoff_and_apply(cfg, d, by="h", today="d"), "busy")
+                    used = flow._drive_wave(cfg, [d], by="h", today="d", max_passes=5)
+                one.assert_not_called()
+                batch.assert_not_called()
+                self.assertEqual((used, build.call_count), (1, 1))
+                self.assertEqual(self._files(d), before)
 
         self._during_pass_b(cfg, d, act)
 
