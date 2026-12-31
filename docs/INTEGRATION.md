@@ -452,6 +452,20 @@ declared with the rest of the executable ruleset in `pdca.toml` `[gates] checks`
 | Reviewer role prompt | `agents/reviewer.md` (canonical body; inlined for codex, `.claude/agents/reviewer.md` is the Claude packaging) | (model leaf) | [built — contract; wire command mode] |
 | Builder role prompt | `agents/builder.md` (canonical body); `.claude/agents/builder.md` (Claude wrapper) + `.claude/hooks/builder_guard.py` | (model leaf) | [built — ready-mark blocked] |
 
+**Cleaning the gate worktrees by hand (getwyrd/wyrd-pdca#289).** `C4-verify` and
+`C4-diff-cov` build in `../wyrd-verify[-l<slot>]` and `../wyrd-cov[-l<slot>]`. `pdca sweep`
+does not touch them, so their `target/` dirs only grow. When disk runs low, and **only while
+no flow or gate run is active**, drop the build output and keep the checkouts:
+
+```sh
+for d in ../wyrd-verify* ../wyrd-cov*; do [ -d "$d/target" ] && (cd "$d" && cargo clean); done
+```
+
+The next gate run rebuilds from cold. Once eduralph/pdca-harness#530 is released and pulled
+in, declare the trees to `pdca sweep` (`[driver] engine_worktrees`) and drop this step.
+The `wyrd dev profile debug` doctor row warns while Wyrd's dev profile still emits full
+debug info, the main source of the growth.
+
 ## 10. Maintainer and governance
 - **Who reviews:** Eduard Ralph (founding maintainer during bootstrap, per
   `../wyrd/docs/governance/GOVERNANCE.md`). ADR/spec/proposal acceptance is the
