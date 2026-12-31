@@ -30,7 +30,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from pdca_harness import (assemble, cli, driver, finding_triage, flow, gates, settle, signoff,
+from pdca_harness import (assemble, cleanup, cli, driver, finding_triage, flow, gates, settle, signoff,
                           state)
 from pdca_harness.config import Config, LeafConfig
 
@@ -422,25 +422,6 @@ class SignOffDuringPassB(_Base):
             self.assertEqual(len(asked), calls, ticks)
             self.assertEqual(not (d / settle.MARKER).exists(), finished, ticks)
 
-    def test_a_sign_off_made_during_the_final_assembly_is_not_written_over(self) -> None:
-        cfg, d = self._pass_a()
-        real = assemble.assemble_summary
-        human = threading.Thread(target=signoff.record, args=(d / "SUMMARY.md",), kwargs={
-            "action": "iterate-do", "by": "h", "date": "d", "delta": "my reason"})
-
-        def meanwhile(*a, **kw):
-            human.start()
-            human.join(0.3)          # held by the lock; unheld, it would finish here
-            real(*a, **kw)
-
-        with mock.patch.object(assemble, "assemble_summary", side_effect=meanwhile), \
-             mock.patch("pdca_harness.driver._size_backstop"), \
-             contextlib.redirect_stderr(io.StringIO()), \
-             contextlib.redirect_stdout(io.StringIO()):
-            settle.settle(d, cfg)
-        human.join(5)
-        self.assertIn("my reason", (d / "SUMMARY.md").read_text(encoding="utf-8"))
-
     def test_a_tick_is_not_carried_to_a_row_differing_only_by_case(self) -> None:
         summary = self.tmp / "SUMMARY.md"
         summary.write_text("## 6. NEEDS-HUMAN\n- [x] bad bound in src/A.rs:1\n",
@@ -448,32 +429,6 @@ class SignOffDuringPassB(_Base):
         block = assemble._keep_ticks(summary, "- [ ] bad bound in src/a.rs:1")
         self.assertIn("- [ ] bad bound in src/a.rs:1", block)
         self.assertIn("- [x] bad bound in src/A.rs:1", block)
-
-    def test_the_c6_read_and_the_accept_are_one_locked_step(self) -> None:
-        cfg, d = self._pass_a()
-        summary = d / "SUMMARY.md"
-        summary.write_text(summary.read_text(encoding="utf-8").replace("- [ ]", "- [x]"),
-                           encoding="utf-8")
-        free: list[bool] = []
-        real = flow.accept_blockers
-
-        def probe() -> None:
-            with signoff.summary_lock(summary):
-                pass
-
-        def read(*a):
-            other = threading.Thread(target=probe, daemon=True)
-            other.start()
-            other.join(0.2)
-            free.append(not other.is_alive())
-            return real(*a)
-
-        args = argparse.Namespace(issue_id="7", accept=True, by="h", delta="")
-        with mock.patch.object(flow, "accept_blockers", side_effect=read), \
-             contextlib.redirect_stderr(io.StringIO()), \
-             contextlib.redirect_stdout(io.StringIO()):
-            cli._signoff(cfg, args)
-        self.assertEqual(free, [False])
 
     def test_an_accept_under_way_when_pass_b_starts_is_not_overtaken(self) -> None:
         cfg, d = self._pass_a()
@@ -485,7 +440,7 @@ class SignOffDuringPassB(_Base):
              contextlib.redirect_stderr(io.StringIO()), \
              contextlib.redirect_stdout(io.StringIO()):
             other = threading.Thread(target=lambda: ran.append(settle.settle(d, cfg)))
-            with signoff.summary_lock(summary):       # an accept: C6 read … write
+            with settle.guard(d, cfg):       # an accept: C6 read … write
                 self.assertEqual(flow.accept_blockers(d, cfg), [])
                 other.start()
                 other.join(0.3)
@@ -556,6 +511,106 @@ class SignOffDuringPassB(_Base):
         (d / settle.MARKER).write_text('{"ids": ["slow"]}\n', encoding="utf-8")
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertTrue(flow.accept_blockers(d, cfg))
+
+
+class NothingMovesUnderPassB(_Base):
+    """wyrd-pdca#335: while Pass B runs, no other command archives or rewrites the attempt."""
+
+    def _pass_a(self) -> tuple[Config, Path]:
+        cfg = _cfg(self.tmp, [_row("slow", "true", rounds="settled")])
+        cfg.defer_settled_rows = True
+        cfg.auto_iterate = True
+        d = self._bundle(cfg)
+        (d / "check-review.md").write_text("# Review\n\n- NEEDS-HUMAN — pick a name\n",
+                                           encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()):
+            gates.run_gates(d, cfg)
+            assemble.assemble_summary(d, cfg)
+        return cfg, d
+
+    def _during_pass_b(self, cfg: Config, d: Path, act) -> None:
+        """Run ``act`` while Pass B, in another thread, is inside its gate rows."""
+        real, running, release = gates.run_settled, threading.Event(), threading.Event()
+
+        def slow(*a, **kw):
+            running.set()
+            release.wait(10)
+            return real(*a, **kw)
+
+        with mock.patch.object(gates, "run_settled", side_effect=slow), \
+             mock.patch("pdca_harness.driver._size_backstop"), \
+             contextlib.redirect_stderr(io.StringIO()), \
+             contextlib.redirect_stdout(io.StringIO()):
+            pass_b = threading.Thread(target=settle.settle, args=(d, cfg))
+            pass_b.start()
+            try:
+                self.assertTrue(running.wait(5))
+                act()
+            finally:
+                release.set()
+                pass_b.join(10)
+
+    def _files(self, d: Path) -> dict[str, bytes]:
+        return {p.name: p.read_bytes() for p in d.iterdir() if p.is_file()}
+
+    def test_every_attempt_changing_command_is_refused(self) -> None:
+        cfg, d = self._pass_a()
+
+        def act() -> None:
+            before = self._files(d)
+            for flag in ("accept", "iterate_do", "iterate_plan", "discontinue"):
+                args = argparse.Namespace(issue_id="7", by="h", delta="", accept=False,
+                                          iterate_do=False, iterate_plan=False,
+                                          discontinue=False)
+                setattr(args, flag, True)
+                self.assertEqual(cli._signoff(cfg, args), 1, flag)
+            self.assertEqual(cli._gates(cfg, argparse.Namespace(working_tree=False,
+                                                                issue_id="7")), 1)
+            self.assertEqual(cli._split(cfg, argparse.Namespace(issue_id="7", accept=True,
+                                                                ids=None)), 1)
+            self.assertFalse(cleanup._discontinue(cfg, d, {}, by="h", today="d"))
+            with self.assertRaises(settle.SettlementRunning):
+                driver.advance(d, cfg)
+            (d / "signoff-decision").write_text("iterate-plan\nno\n", encoding="utf-8")
+            self.assertEqual(flow._apply_decision(cfg, d, by="h", today="d", apply_now=True),
+                             "blocked")
+            self.assertFalse(flow._maybe_auto_iterate(cfg, d, by="h", today="d",
+                                                      apply_now=True))
+            (d / "signoff-decision").unlink()
+            self.assertEqual(self._files(d), before)
+
+        self._during_pass_b(cfg, d, act)
+        self.assertEqual(state.iteration_archives(d), [])
+
+    def test_the_first_accept_check_writes_nothing_under_pass_b(self) -> None:
+        cfg, d = self._pass_a()
+        (d / "deferred-findings.json").write_text("not json", encoding="utf-8")
+
+        def act() -> None:
+            before = (d / "SUMMARY.md").read_bytes()
+            (d / "signoff-decision").write_text("accept\n", encoding="utf-8")
+            self.assertEqual(flow._apply_decision(cfg, d, by="h", today="d", apply_now=True),
+                             "blocked")
+            self.assertEqual((d / "SUMMARY.md").read_bytes(), before)
+            (d / "signoff-decision").unlink()
+
+        self._during_pass_b(cfg, d, act)
+
+    def test_a_crashed_pass_b_can_still_be_iterated(self) -> None:
+        cfg, d = self._pass_a()
+        with mock.patch.object(gates, "run_settled", side_effect=KeyboardInterrupt), \
+             contextlib.redirect_stderr(io.StringIO()), \
+             contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(KeyboardInterrupt):
+                settle.settle(d, cfg)
+        self.assertTrue((d / settle.MARKER).exists())
+        with settle.guard(d, cfg):                       # the guard went with the run
+            signoff.record(d / "SUMMARY.md", action="iterate-plan", by="h", date="d")
+            with contextlib.redirect_stderr(io.StringIO()), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                driver.advance(d, cfg)
+        self.assertFalse((d / settle.MARKER).exists())
+        self.assertEqual(len(state.iteration_archives(d)), 1)
 
 
 class ResumeBeforeDeciding(_Pending):

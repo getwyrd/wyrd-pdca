@@ -62,7 +62,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import brief, driver, flow, publish, signoff, sources, split, state
+from . import brief, driver, flow, publish, settle, signoff, sources, split, state
 from .config import Config
 
 _MID_FLIGHT = (state.PLANNED, state.BUILT, state.CHECKED,
@@ -162,6 +162,16 @@ def _mark_resolved(d: Path, remote: dict, today: str) -> bool:
 
 
 def _discontinue(cfg: Config, d: Path, remote: dict, *, by: str, today: str) -> bool:
+    # INSTANCE DELTA (eduralph/pdca-harness#1175): not over a running settlement (wyrd#335).
+    try:
+        with settle.guard(d, cfg):
+            return _discontinue_guarded(cfg, d, remote, by=by, today=today)
+    except settle.SettlementRunning as exc:
+        print(f"cleanup: {exc}", file=sys.stderr)
+        return False
+
+
+def _discontinue_guarded(cfg: Config, d: Path, remote: dict, *, by: str, today: str) -> bool:
     reason = remote.get("stateReason", "") or "closed"
     signoff.record(d / "SUMMARY.md", action="discontinue", by=by or cfg.author or "pdca cleanup",
                    date=today, delta=f"tracker issue closed upstream ({reason}, "

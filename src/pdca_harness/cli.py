@@ -21,7 +21,7 @@ from pathlib import Path
 
 from . import (act, brief, cleanup, cost, doctor, drift, drive_claim, driver, flow, gates, leaves,
                manual_test, merged, publish, queue, record, registry, revalidate, revert,
-               signoff, sizing, split, state, sweep, triage, waves, worktree)
+               settle, signoff, sizing, split, state, sweep, triage, waves, worktree)
 # `_parse_opt_in` is config's strict boolean (#132: anything unrecognized fails CLOSED,
 # with a warning). Underscored but package-internal, and the one place these semantics are
 # written down — a second spelling of "is this env var true" is how PR #184 r3 happened.
@@ -918,6 +918,19 @@ def _prog() -> str:
 
 
 def _split(cfg: Config, args) -> int:
+    # INSTANCE DELTA (eduralph/pdca-harness#1175): `--accept` archives the parent's attempt,
+    # so it is refused, before any issue is filed, while a settlement runs (wyrd-pdca#335).
+    if not args.accept:
+        return _split_unguarded(cfg, args)
+    try:
+        with settle.guard(cfg.bundle(args.issue_id), cfg):
+            return _split_unguarded(cfg, args)
+    except settle.SettlementRunning as exc:
+        print(f"split: {exc}", file=sys.stderr)
+        return 1
+
+
+def _split_unguarded(cfg: Config, args) -> int:
     """`pdca split <id>` drafts a proposal; `--accept` materializes it.
 
     Two verbs in one because they are two halves of one decision and the second is
@@ -1275,7 +1288,13 @@ def _gates(cfg: Config, args: argparse.Namespace) -> int:
         if not d.exists():
             print(f"no such bundle: {d}", file=sys.stderr)
             return 1
-        result = gates.run_gates(d, cfg)
+        # INSTANCE DELTA (eduralph/pdca-harness#1175): not over a running settlement.
+        try:
+            with settle.guard(d, cfg):
+                result = gates.run_gates(d, cfg)
+        except settle.SettlementRunning as exc:
+            print(f"cannot run gates — {exc}", file=sys.stderr)
+            return 1
     print(gates.render_md(result))
     overall = result.get("overall")
     if overall == "pass":
@@ -1627,13 +1646,16 @@ def _act_resolve(cfg: Config, args: argparse.Namespace) -> int:
 
 
 def _signoff(cfg: Config, args: argparse.Namespace) -> int:
-    # INSTANCE DELTA (eduralph/pdca-harness#1175): the C6 read and the §9 write are one step
-    # against Pass B's re-assembly (wyrd-pdca#335).
+    # INSTANCE DELTA (eduralph/pdca-harness#1175): no sign-off, accept or iterate, while a
+    # settlement runs, and the C6 read, the §9 write and the transition are one step
+    # (wyrd-pdca#335).
     d = cfg.bundle(args.issue_id)
-    if not d.is_dir():
-        return _signoff_locked(cfg, args)
-    with signoff.summary_lock(d / "SUMMARY.md"):
-        return _signoff_locked(cfg, args)
+    try:
+        with settle.guard(d, cfg):
+            return _signoff_locked(cfg, args)
+    except settle.SettlementRunning as exc:
+        print(f"cannot sign off — {exc}", file=sys.stderr)
+        return 1
 
 
 def _signoff_locked(cfg: Config, args: argparse.Namespace) -> int:

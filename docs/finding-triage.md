@@ -93,8 +93,11 @@ neither a cache hit nor a live route.
 `pdca flow` runs the settled gate rows only on a round ready for acceptance. With the triage
 live, "implementation work left" means what the triage would rebuild for; otherwise the §6
 IMPL items. What the human has ticked in §6 counts as cleared. A settlement left unfinished
-is completed before anything else is decided, and no accept is recorded until it is. Ticks
-made while it runs are kept, and a sign-off made meanwhile is never written over.
+is completed before anything else is decided, and no accept is recorded until it is. While
+it runs, `pdca signoff` (iterate and discontinue too), `gates`, `split --accept`, `cleanup`
+and every driver beat are refused for that bundle, so nothing is archived or re-run under a
+running row. The lock goes with its process, so a crashed round never leaves a bundle stuck.
+Ticks made while it runs are kept.
 
 With `[finding_triage] gate_logs = true`, the gate-log limits (8 KB per log, 40 KB in all)
 apply to the escaped text sent, not to the raw log.

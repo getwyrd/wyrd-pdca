@@ -29,12 +29,11 @@ verdict on it buys nothing unless it changes the decision. issue_1083 paid C5-mu
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import os
 import re
 import sys
-import tempfile
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -202,37 +201,76 @@ def _review_predates_gates(d: Path) -> bool:
         return True
 
 
+class SettlementRunning(RuntimeError):
+    """Refused: another process or thread holds the bundle's guard."""
+
+
+_HELD = threading.local()   # the bundles whose guard this thread holds
+
+# ``fcntl`` is Unix-only and cli.py imports this module at load time (as in :mod:`act`).
+if os.name == "nt":  # pragma: no cover — exercised only on Windows
+    import msvcrt
+
+    def _flock(fd: int, *, wait: bool) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        while True:      # LK_LOCK gives up after ten tries; flock waits
+            try:
+                msvcrt.locking(fd, msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
+                return
+            except OSError:
+                if not wait:
+                    raise BlockingIOError from None
+else:
+    import fcntl
+
+    def _flock(fd: int, *, wait: bool) -> None:
+        fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+
+
 @contextlib.contextmanager
-def _run_lock(d: Path) -> Iterator[None]:
-    """One Pass B of a bundle at a time, held for all of it (the rows can take hours). A
-    second caller waits, then finds nothing left to do, or resumes what an interrupted one
-    left. Without it two runs gate the same rows, and the first to finish removes the marker
-    an accept is refused on while the other still replaces evidence. Held by the process, so
-    an interrupted run never leaves it behind. Not the SUMMARY lock (:func:`signoff.summary_lock`),
-    which a sign-off takes and which Pass B holds only briefly: this one is on ``brief.md``,
-    which Check never rewrites.
+def guard(d: Path, cfg: Config, *, wait: bool = False) -> Iterator[None]:
+    """One writer of a bundle's attempt at a time. Pass B holds it for all of it (the rows
+    can take hours) and everything that records a sign-off, moves or re-runs the attempt
+    takes it too: ``driver.advance`` (every beat, an iterate's archive included), ``pdca
+    signoff`` / ``gates`` / ``split --accept`` / ``cleanup``, and the flow's decisions.
+    Without ``wait`` a held guard raises :class:`SettlementRunning`, so nothing is archived
+    or rewritten under a running gate; Pass B waits, then finds nothing left to do or resumes
+    what an interrupted one left. Re-entrant in one thread. An OS lock, dropped when its
+    process ends: the marker a crashed Pass B leaves blocks only an accept, never a resume
+    or an iterate. The lock files sit with the drive claims, outside every bundle.
 
     INSTANCE DELTA (eduralph/pdca-harness#1175): wyrd-pdca#335."""
-    from . import signoff
-    brief = d / "brief.md"
-    if os.name == "nt" or not brief.is_file():  # pragma: no branch — Windows locks bytes
-        name = hashlib.sha256(str(d.resolve()).encode("utf-8", "surrogateescape")).hexdigest()
-        fd = os.open(Path(tempfile.gettempdir()) / f"pdca-settle-{name[:16]}.lock",
-                     os.O_RDWR | os.O_CREAT)
-    else:
-        fd = os.open(brief, os.O_RDONLY)
-    try:
-        signoff._flock(fd)
+    from . import drive_claim
+
+    name = f"settle-{d.name[:100]}-{drive_claim._digest(d)}.lock"
+    held = _HELD.__dict__.setdefault("names", set())
+    if name in held or not d.is_dir():   # no bundle, nothing to guard
         yield
+        return
+    path = Path(cfg.process_dir) / drive_claim.CLAIMS_DIR / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT)
+    try:
+        try:
+            _flock(fd, wait=wait)
+        except BlockingIOError:
+            raise SettlementRunning(
+                f"{d.name} is busy: a settled round, or another command changing this "
+                "attempt, is running. Nothing was changed; try again when it ends.") from None
+        held.add(name)
+        try:
+            yield
+        finally:
+            held.discard(name)
     finally:
         os.close(fd)   # releases the lock
 
 
 def settle(d: Path, cfg: Config) -> bool:
-    """:func:`_settle` under :func:`_run_lock`.
+    """:func:`_settle` under :func:`guard`.
 
     INSTANCE DELTA (eduralph/pdca-harness#1175): wyrd-pdca#335."""
-    with _run_lock(d):
+    with guard(d, cfg, wait=True):
         return _settle(d, cfg)
 
 
@@ -248,18 +286,14 @@ def _settle(d: Path, cfg: Config) -> bool:
 
     marker = d / MARKER
     resumed = False
-    # INSTANCE DELTA (eduralph/pdca-harness#1175), wyrd-pdca#335: the marker is written
-    # under the lock an accept holds from its C6 read to its write, and only on a bundle
-    # not signed off meanwhile. So an accept either lands first, and nothing runs, or sees
-    # the marker and is refused.
-    with signoff.summary_lock(d / "SUMMARY.md"):
-        if signoff.is_set(d / "SUMMARY.md"):   # as ``state`` reads a sign-off
-            return False
-        before = _human_acts(d)
-        ids = pending_ids(d)
-        if ids:
-            marker.write_text(json.dumps({"ids": sorted(ids)}) + "\n", encoding="utf-8")
+    # INSTANCE DELTA (eduralph/pdca-harness#1175), wyrd-pdca#335: under the guard, and
+    # only on a bundle not signed off while this waited for it.
+    if signoff.is_set(d / "SUMMARY.md"):   # as ``state`` reads a sign-off
+        return False
+    before = _human_acts(d)
+    ids = pending_ids(d)
     if ids:
+        marker.write_text(json.dumps({"ids": sorted(ids)}) + "\n", encoding="utf-8")
         driver._say(f"→ {d.name}: Check — settled round, running {len(ids)} deferred "
                     f"row(s): {', '.join(sorted(ids))}…")
         gates.run_settled(d, cfg, ids)
@@ -303,21 +337,20 @@ def _settle(d: Path, cfg: Config) -> bool:
         driver._say(f"→ {d.name}: the bundle kept changing during the finding triage; "
                     "settled round left to resume")
         return True
-    # INSTANCE DELTA (eduralph/pdca-harness#1175): a sign-off made while Pass B ran (the
-    # rows can take hours) is never re-assembled over (wyrd-pdca#335). The lock holds one
-    # made during the assembly itself until the new SUMMARY is there to record into.
-    with signoff.summary_lock(d / "SUMMARY.md"):
-        if _human_acts(d) != before:
-            driver._say(f"→ {d.name}: a sign-off was recorded during the settled round; "
-                        "SUMMARY left as it is")
-            # The marker stays: final assembly has not happened, so a later run must still
-            # be able to settle (and a new attempt's marker is never this round's to remove).
-            return True
-        # `settling`: this assembly is the one that finishes the round, so the marker still on
-        # disk is ours, not an interruption — without it every finished round wrote the
-        # INTERRUPTED item into §6 (eduralph/pdca-harness#1120). The marker goes only after the
-        # SUMMARY is written, so a crash during assembly still resumes; one between the two
-        # leaves a finished SUMMARY and a stale marker, which the next `pdca run` clears.
-        assemble.assemble_summary(d, cfg, settling=True)
-        marker.unlink(missing_ok=True)   # under the lock: an accept reads both as one
+    # INSTANCE DELTA (eduralph/pdca-harness#1175): every sign-off command is refused while
+    # the guard is held; this catches a §9 edited by hand, or a decision a sign-off session
+    # wrote meanwhile (wyrd-pdca#335).
+    if _human_acts(d) != before:
+        driver._say(f"→ {d.name}: a sign-off was recorded during the settled round; "
+                    "SUMMARY left as it is")
+        # The marker stays: final assembly has not happened, so a later run must still
+        # be able to settle (and a new attempt's marker is never this round's to remove).
+        return True
+    # `settling`: this assembly is the one that finishes the round, so the marker still on
+    # disk is ours, not an interruption — without it every finished round wrote the
+    # INTERRUPTED item into §6 (eduralph/pdca-harness#1120). The marker goes only after the
+    # SUMMARY is written, so a crash during assembly still resumes; one between the two
+    # leaves a finished SUMMARY and a stale marker, which the next `pdca run` clears.
+    assemble.assemble_summary(d, cfg, settling=True)
+    marker.unlink(missing_ok=True)
     return True

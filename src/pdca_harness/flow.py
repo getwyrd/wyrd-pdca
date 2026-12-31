@@ -153,6 +153,24 @@ def _apply_decision(
     cfg: Config, d: Path, *, by: str, today: str, apply_now: bool,
     same_wave: _SameWave | None = None,
 ) -> str | None:
+    """:func:`_apply_decision_guarded` under :func:`settle.guard`: nothing is read for C6,
+    written or archived while a settlement runs. Refused is ``"blocked"``, the decision left
+    in the bundle for a later run.
+
+    INSTANCE DELTA (eduralph/pdca-harness#1175): wyrd-pdca#335."""
+    try:
+        with settle.guard(d, cfg):
+            return _apply_decision_guarded(cfg, d, by=by, today=today, apply_now=apply_now,
+                                           same_wave=same_wave)
+    except settle.SettlementRunning as exc:
+        print(f"flow: {exc}", file=sys.stderr)
+        return "blocked"
+
+
+def _apply_decision_guarded(
+    cfg: Config, d: Path, *, by: str, today: str, apply_now: bool,
+    same_wave: _SameWave | None = None,
+) -> str | None:
     """Record the bundle's written sign-off decision under the C6 guard.
 
     Reads the ``signoff-decision`` token a sign-off session (single or batch) left,
@@ -219,15 +237,8 @@ def _apply_decision(
     # §9's "Iteration delta" is a single line, so flatten a multi-line rationale.
     rationale = " ".join(leaves.signoff_rationale(d).split())
     try:
-        # INSTANCE DELTA (eduralph/pdca-harness#1175): C6 read again and recorded as one
-        # step, so Pass B cannot re-assemble §6 in between (wyrd-pdca#335).
-        with signoff.summary_lock(d / "SUMMARY.md"):
-            if action == "accept" and accept_blockers(d, cfg):
-                print(f"flow: {d.name} — cannot accept, §6 NEEDS-HUMAN still open (C6)",
-                      file=sys.stderr)
-                return "blocked"
-            signoff.record(d / "SUMMARY.md", action=action, by=by or cfg.author or "unknown",
-                           date=today, delta=rationale)
+        signoff.record(d / "SUMMARY.md", action=action, by=by or cfg.author or "unknown",
+                       date=today, delta=rationale)
     except ValueError as exc:
         # The `unrecordable` pre-check above catches the ordinary shapes; this stays as the
         # backstop for the ones only the write can detect (a duplicated §9 body, where the
@@ -806,6 +817,23 @@ def _auto_iterate_or_settle(
 
 
 def _maybe_auto_iterate(
+    cfg: Config, d: Path, *, by: str, today: str, apply_now: bool
+) -> bool:
+    """:func:`_auto_iterate_guarded` under :func:`settle.guard`: no decision or ledger is
+    written while a settlement runs.
+
+    INSTANCE DELTA (eduralph/pdca-harness#1175): wyrd-pdca#335."""
+    if not cfg.auto_iterate:
+        return False
+    try:
+        with settle.guard(d, cfg):
+            return _auto_iterate_guarded(cfg, d, by=by, today=today, apply_now=apply_now)
+    except settle.SettlementRunning as exc:
+        print(f"flow: not auto-iterating — {exc}", file=sys.stderr)
+        return False
+
+
+def _auto_iterate_guarded(
     cfg: Config, d: Path, *, by: str, today: str, apply_now: bool
 ) -> bool:
     """Rebuild without asking while Check still finds implementation work (#264, #409).
