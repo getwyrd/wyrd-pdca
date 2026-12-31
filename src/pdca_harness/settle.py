@@ -159,11 +159,15 @@ def open_impl(d: Path, cfg: Config) -> list[str]:
                 # The wording, unless the row places it somewhere else.
                 return _mentions(row_text, key) and not (where and _LOCATION.search(row))
 
-            # An open row wins over a ticked one; an exact row over a looser match.
-            if any(map(exact, still_open)):
-                return False
-            if any(map(exact, ticked)):
-                return True
+            # An open row wins over a ticked one; an exact row over a looser match. A bare
+            # text match says nothing about a gate (wyrd-pdca#415), nor outweighs a row
+            # still open at the finding's own location (wyrd-pdca#414).
+            if not gate:
+                if any(map(exact, still_open)):
+                    return False
+                if (any(map(exact, ticked))
+                        and not (where and any(_mentions(r, where) for r in still_open))):
+                    return True
             return not any(map(about, still_open)) and any(map(about, ticked))
 
         record = finding_triage.live_record(d, cfg)
@@ -207,19 +211,30 @@ class SettlementRunning(RuntimeError):
 
 _HELD = threading.local()   # the bundles whose guard this thread holds
 
+def _lock_windows(msvcrt, fd: int, *, wait: bool) -> None:
+    """``flock`` with Windows' byte-range lock. Only contention is retried, or reported as
+    :class:`BlockingIOError`: a filesystem that cannot lock at all raises what it raised
+    (wyrd-pdca#413)."""
+    from . import drive_claim
+
+    os.lseek(fd, 0, os.SEEK_SET)
+    while True:      # LK_LOCK gives up after ten tries; flock waits
+        try:
+            msvcrt.locking(fd, msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
+            return
+        except OSError as exc:
+            if not drive_claim._contended(exc):
+                raise
+            if not wait:
+                raise BlockingIOError from None
+
+
 # ``fcntl`` is Unix-only and cli.py imports this module at load time (as in :mod:`act`).
 if os.name == "nt":  # pragma: no cover — exercised only on Windows
     import msvcrt
 
     def _flock(fd: int, *, wait: bool) -> None:
-        os.lseek(fd, 0, os.SEEK_SET)
-        while True:      # LK_LOCK gives up after ten tries; flock waits
-            try:
-                msvcrt.locking(fd, msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
-                return
-            except OSError:
-                if not wait:
-                    raise BlockingIOError from None
+        _lock_windows(msvcrt, fd, wait=wait)
 else:
     import fcntl
 

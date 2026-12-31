@@ -367,6 +367,11 @@ def _retire_cleared_deferrals(d: Path, cfg: Config) -> None:
         if not autoiterate.deferred(d):
             return                    # nothing deferred, so nothing to retire
         fresh = [item.text for item in assemble.collect_needs_human(d, cfg)]
+        # INSTANCE DELTA (eduralph/pdca-harness#1151), wyrd-pdca#412: with the triage live,
+        # assembly rendered its blockers too.
+        from . import finding_triage
+        if record := finding_triage.live_record(d, cfg):
+            fresh += finding_triage.blocker_rows(record)
         autoiterate.retire_cleared(d, d / "SUMMARY.md", fresh=fresh)
     except autoiterate.DeferredLedgerUnreadable:
         return                        # left as it is: §6 already carries a row for it

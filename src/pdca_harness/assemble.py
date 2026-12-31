@@ -620,8 +620,10 @@ def assemble_summary(d: Path, cfg: Config, *, settling: bool = False) -> None:
     # auto-iterate is on (wyrd-pdca#343, #358). Shadow mode has no live record: unchanged.
     if record := finding_triage.live_record(d, cfg):
         seen = {_norm_text(t) for t in needs_human}
-        needs_human += [r for r in finding_triage.blocker_rows(record)
-                        if _norm_text(r) not in seen]
+        for row in finding_triage.blocker_rows(record):
+            if _norm_text(row) not in seen:    # including one it has just added (#416)
+                seen.add(_norm_text(row))
+                needs_human.append(row)
 
     advisory_block = "\n".join(
         f"\n### Advisory — {p.stem.removeprefix('check-advisory-')}\n\n{t.strip()}"

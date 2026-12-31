@@ -868,7 +868,8 @@ class LiveFollowUps(_LiveBase):
                    (self.d / "signoff-decision").read_text(encoding="utf-8")]
         for text in written:
             self.assertNotIn("<!--", text)
-            self.assertNotIn("[x](", text)
+            # A link only counts outside a code span, where nothing is markup (#411).
+            self.assertNotIn("[x](", ft._CODE_SPAN.sub("", text))
             text.encode("utf-8")
 
     def test_an_ai_decision_is_carried_as_written(self) -> None:  # #351
@@ -972,6 +973,63 @@ class LiveFollowUps(_LiveBase):
         self.assertFalse(held_back("lint"))           # which of the two: hold it
         (self.d / "check-advisory-lint.md").unlink()
         self.assertTrue(held_back("lint"))
+
+    def test_a_partly_reviewed_batch_keeps_its_findings(self) -> None:  # #409
+        notice = "T4 batch unverifiable — 1 changed file(s) exceed the reviewer input budget"
+        items = [mock.Mock(no_verdict=True, text=notice)]
+        (self.d / "check-gates.json").write_text(json.dumps({"rows": [
+            {"check": "T4 batch", "rule_id": "T4-batch-review", "result": "unverifiable"}]}),
+            encoding="utf-8")
+
+        def held_back(summary: str, source: str) -> bool:
+            return ft._no_verdict(self.d, items, {"summary": summary, "source": source})
+
+        real = "the retry path drops the last write"
+        self.assertTrue(held_back(real, "gate T4-batch-review"))   # no report: silent
+        (self.d / "review-batch.md").write_text(
+            "- [ ] `a.rs:3` **BUG** (seen by 2 passes): it drops the write\n", encoding="utf-8")
+        for source in ("T4-batch-review", "gate T4 batch"):
+            self.assertFalse(held_back(real, source), source)
+            self.assertTrue(held_back(notice, source), source)     # the notice itself
+
+    def test_code_reaches_the_builder_as_written(self) -> None:  # #411
+        self.assertEqual(ft._literal("Return Vec<u8> here"), "Return `Vec<u8>` here")
+        self.assertEqual(ft._literal("keep `Vec<u8>` as is"), "keep `Vec<u8>` as is")
+        self.assertEqual(ft._literal("see [x](http://e.example) now"),
+                         "see `[x](http://e.example)` now")
+        self.assertEqual(ft._literal("hide <!-- rows"), "hide &lt;!-- rows")
+        self.assertEqual(ft._literal("`<!--` too"), "`&lt;!--` too")
+        # An unpaired backtick could swallow a span's: escape instead.
+        self.assertEqual(ft._literal("a ` then <b> [c](d)"), "a ` then &lt;b> [c]\\(d)")
+        self.assertEqual(ft._literal("if a < b and a <= c"), "if a < b and a <= c")
+
+    def test_one_blocker_row_per_finding(self) -> None:  # #416
+        self.cfg.finding_triage_route = "live"
+        self._triage([_f("HUMAN", "P1", summary="pick the format"),
+                      _f("HUMAN", "P1", summary="pick the format")])
+        assemble.assemble_summary(self.d, self.cfg)
+        summary = (self.d / "SUMMARY.md").read_text(encoding="utf-8")
+        self.assertEqual(sum(ln.startswith("- [ ] pick the format")
+                             for ln in summary.splitlines()), 1)
+
+    def test_retirement_is_told_about_the_triage_rows(self) -> None:  # #412
+        from pdca_harness import autoiterate, driver
+        record = {"routing": {"for_human": [_f("HUMAN", "P1", summary="pick the format")]}}
+        with mock.patch.object(autoiterate, "deferred", return_value=["held"]), \
+                mock.patch.object(assemble, "collect_needs_human", return_value=[]), \
+                mock.patch.object(ft, "live_record", return_value=record), \
+                mock.patch.object(autoiterate, "retire_cleared") as retire:
+            driver._retire_cleared_deferrals(self.d, self.cfg)
+        self.assertEqual(retire.call_args.kwargs["fresh"], ft.blocker_rows(record))
+
+    def test_an_empty_gate_log_adds_no_document(self) -> None:  # #417
+        self.cfg.finding_triage_gate_logs = True
+        (self.d / "gate-logs").mkdir(exist_ok=True)
+        (self.d / "gate-logs" / "x.log").write_text("", encoding="utf-8")
+        (self.d / "check-gates.json").write_text(json.dumps({"rows": [
+            {"check": "x", "result": "fail", "gating": True, "log": "gate-logs/x.log"}]}),
+            encoding="utf-8")
+        self.assertEqual(ft._gate_log_tails(self.d), [])
 
     def test_a_gate_with_a_similar_name_is_not_the_silent_one(self) -> None:  # #342, #350
         items = [mock.Mock(no_verdict=True, text="lint unverifiable — no tool")]
