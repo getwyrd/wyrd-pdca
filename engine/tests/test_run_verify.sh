@@ -375,4 +375,28 @@ cat "$TMP/newc" >> "$TMP/newcrate-run/patch.diff"
 runv newcrate-run
 declares "test in a new crate (#297)" "green-only: passed with the fix, no RED ran (the test's crate is new in this patch)"
 
+# 14. test CODE is not the same as a test TARGET (#282): a shared tests/support/mod.rs is a
+#     module, `--test mod` names nothing; tests/<dir>/main.rs is a target named <dir>.
+mkpatch support crates/c/tests/support/mod.rs crates/c/tests/t.rs
+check "added support module -> no ADDED_TEST for it" \
+  $'ADDED_TEST crates/c/tests/t.rs\nCRATE crates/c' \
+  "$("$RV" --classify "$TMP/support/patch.diff")"
+check "added support module is still test code (--is-test)" \
+  "yes" "$("$RV" --is-test crates/c/tests/support/mod.rs)"
+runv support
+check "support + test file -> passes" "0" "$RC"
+check "support + test file -> only --test t is run" \
+  $'test --quiet -p c --test t\ntest --quiet -p c --test t' "$LOG"
+check "support module is kept by the RED leg" \
+  "yes" "$([ -f "$TMP/verify/crates/c/tests/support/mod.rs" ] && echo yes || echo no)"
+mkpatch dirmain crates/c/tests/suite/main.rs crates/c/tests/suite/case.rs
+check "tests/<dir>/main.rs is a target, its sibling module is not" \
+  $'ADDED_TEST crates/c/tests/suite/main.rs\nCRATE crates/c' \
+  "$("$RV" --classify "$TMP/dirmain/patch.diff")"
+runv dirmain
+check "tests/<dir>/main.rs runs as --test <dir>" \
+  $'test --quiet -p c --test suite\ntest --quiet -p c --test suite' "$LOG"
+check "--test-name: a tests/ dir under src/ is not a target" \
+  "" "$("$RV" --test-name crates/c/src/x/tests/a.rs)"
+
 [ "$fail" -eq 0 ] && { echo "test_run_verify.sh: all passed"; exit 0; } || { echo "test_run_verify.sh: FAILURES"; exit 1; }

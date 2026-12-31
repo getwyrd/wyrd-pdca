@@ -757,15 +757,8 @@ RUN_SPECS=(); PKGS=()
 for t in "${ADDED_TESTS[@]+"${ADDED_TESTS[@]}"}"; do
   c="$("$RV" --crate-dir "$t")"; [ -n "$c" ] || continue
   pkg="$(_pkg_name "$c")"; [ -n "$pkg" ] || continue
-  # Only `<crate>/tests/<name>.rs` is an auto-discovered integration-test TARGET. `_is_test_file`
-  # deliberately matches deeper paths too (`tests/dserver/helper.rs` is still test code, and must
-  # stay out of the coverage denominator), but naming one with `--test helper` asks cargo for a
-  # target it does not have — and since every spec now shares one verdict, that error would take
-  # the whole measurement UNVERIFIABLE rather than just its own run.
-  case "$t" in
-    "$c"/tests/*/*) continue ;;
-  esac
-  RUN_SPECS+=("$pkg"$'\t'"$(basename "$t" .rs)"$'\t'"$c"); SEEN_PKG["$pkg"]=1; PKGS+=("$pkg")
+  # --classify lists only cargo test targets (#282), so the name is one cargo knows.
+  RUN_SPECS+=("$pkg"$'\t'"$("$RV" --test-name "$t")"$'\t'"$c"); SEEN_PKG["$pkg"]=1; PKGS+=("$pkg")
 done
 # EVERY changed crate joins the run, not only the one that ships a test. The denominator spans
 # all of them, so the numerator has to as well — and a package that is never built produces no
@@ -806,7 +799,7 @@ fi
 _spec_env() { # <test target|""> <crate dir> -> zero or more KEY=VALUE lines
   local tn="$1" c="$2" srcs=() f cfgs=() rf
   if [ -n "$tn" ]; then
-    srcs+=("$COV/$c/tests/$tn.rs")
+    srcs+=("$COV/$c/tests/$tn.rs" "$COV/$c/tests/$tn/main.rs")
   else
     for f in "$COV/$c"/tests/*.rs; do [ -f "$f" ] && srcs+=("$f"); done
   fi

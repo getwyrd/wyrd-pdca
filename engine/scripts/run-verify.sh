@@ -121,6 +121,7 @@
 #   run-verify.sh --print-isolation      # print the lane-scoped VERIFY dir + branch (test hook)
 #   run-verify.sh --is-test <path>       # yes/no: is that a discriminator test file (#197)
 #   run-verify.sh --crate-dir <path>     # the crate dir that file belongs to (#197)
+#   run-verify.sh --test-name <path>     # its cargo `--test` name, empty if no target (#282)
 set -euo pipefail
 
 case "${1:-}" in
@@ -150,6 +151,22 @@ _is_test_file() { case "$1" in */tests/*.rs | tests/*.rs) return 0 ;; *) return 
 # (empty for root-level docs/CI files) maps to its cargo package.
 _crate_dir()    { case "$1" in crates/*/*) echo "crates/$(echo "$1" | cut -d/ -f2)" ;; xtask/*) echo "xtask" ;; *) echo "" ;; esac; }
 _in()           { local x="$1"; shift; local e; for e in "$@"; do [ "$e" = "$x" ] && return 0; done; return 1; }
+
+# Test CODE (`_is_test_file`) is not the same as a test TARGET (#282): cargo discovers only
+# `tests/<name>.rs` and `tests/<name>/main.rs` under a package. Anything else under tests/ (a
+# shared `support/mod.rs`) is a module of some target, and `--test mod` names none. Prints the
+# target name, or nothing.
+_test_name() { # <path> -> the `--test` name, "" if the file is no target
+  local c rel="$1"
+  c="$(_crate_dir "$1")"
+  [ -n "$c" ] && rel="${1#"$c"/}"
+  case "$rel" in
+    tests/*/*/*) ;;
+    tests/*/main.rs) basename "$(dirname "$rel")" ;;
+    tests/*/*) ;;
+    tests/*.rs) basename "$rel" .rs ;;
+  esac
+}
 
 # --- cfg-gated test targets (#104) ------------------------------------------------
 # A test file whose CRATE ROOT is `#![cfg(NAME)]` compiles to NOTHING without `--cfg NAME`:
@@ -289,7 +306,7 @@ _resolve_base_ref() {
 # per affected crate dir (deduped, in order). No worktree, no cargo — for engine/tests.
 if [ "${1:-}" = "--classify" ]; then
   cp="${2:?--classify needs a patch path}"
-  while IFS= read -r f; do [ -n "$f" ] && _is_test_file "$f" && echo "ADDED_TEST $f"; done < <(_added_files "$cp")
+  while IFS= read -r f; do [ -n "$f" ] && [ -n "$(_test_name "$f")" ] && echo "ADDED_TEST $f"; done < <(_added_files "$cp")
   declare -A _seen=()
   while IFS= read -r f; do
     c="$(_crate_dir "$f")"; [ -n "$c" ] || continue
@@ -306,6 +323,13 @@ fi
 # parse. No worktree, no cargo — for engine/tests and engine/scripts/run-diff-cov.sh (#197).
 if [ "${1:-}" = "--is-test" ]; then
   if _is_test_file "${2:?--is-test needs a path}"; then echo "yes"; else echo "no"; fi
+  exit 0
+fi
+
+# --test-name <path>: the cargo `--test` target name of that file, empty if it is no target
+# (#282). No worktree, no cargo — for engine/tests and run-diff-cov.sh.
+if [ "${1:-}" = "--test-name" ]; then
+  _test_name "${2:?--test-name needs a path}"
   exit 0
 fi
 
@@ -413,8 +437,13 @@ _pkg_name() {
 
 mapfile -t ALL   < <(_all_files "$PATCH" | sort -u)
 mapfile -t ADDED < <(_added_files "$PATCH" | sort -u)
-ADDED_TESTS=()
-for f in "${ADDED[@]:-}"; do [ -n "$f" ] && _is_test_file "$f" && ADDED_TESTS+=("$f"); done
+ADDED_TESTS=()     # added test TARGETS: what runs
+ADDED_TEST_CODE=() # every added test file, support modules included: what the RED leg keeps
+for f in "${ADDED[@]:-}"; do
+  [ -n "$f" ] && _is_test_file "$f" || continue
+  ADDED_TEST_CODE+=("$f")
+  [ -z "$(_test_name "$f")" ] || ADDED_TESTS+=("$f")
+done
 
 # --- map changed files -> the cargo test targets to run --------------------------
 # Alongside the cargo args, record the test SOURCES this invocation will compile, so the
@@ -430,7 +459,7 @@ if [ "${#ADDED_TESTS[@]}" -gt 0 ]; then
   for t in "${ADDED_TESTS[@]}"; do
     c="$(_crate_dir "$t")"; [ -n "$c" ] || continue
     pkg="$(_pkg_name "$c")"; [ -n "$pkg" ] || continue
-    TEST_ARGS+=("-p" "$pkg" "--test" "$(basename "$t" .rs)"); SEEN_PKG["$pkg"]=1
+    TEST_ARGS+=("-p" "$pkg" "--test" "$(_test_name "$t")"); SEEN_PKG["$pkg"]=1
     TEST_SRC_FILES+=("$t")
     # A crate the patch itself CREATES has no pre-patch state, so its test is born green —
     # there is no per-fix RED to isolate (like a co-located test). Run green-only (#88).
@@ -539,7 +568,7 @@ git -C "$VERIFY" reset -q --hard "$BASE_REF"
 git -C "$VERIFY" clean -fdq
 git -C "$VERIFY" apply "$PATCH"
 for f in "${ALL[@]}"; do
-  _in "$f" "${ADDED_TESTS[@]}" && continue          # keep the discriminator test(s)
+  _in "$f" "${ADDED_TEST_CODE[@]}" && continue      # keep the added test code
   if _in "$f" "${ADDED[@]}"; then
     rm -f "$VERIFY/$f"                               # added non-test file -> remove
   else
