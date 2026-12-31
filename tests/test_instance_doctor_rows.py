@@ -1,6 +1,8 @@
 """Instance `[[doctor.checks]]` rows in pdca.toml, run the way `pdca doctor` runs them."""
 import os
+import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -89,6 +91,71 @@ class FdbClusterRows(unittest.TestCase):
         cluster.write_text("x:y@127.0.0.1:4500\n", encoding="utf-8")
         for row_id in self.ROWS:
             self.assertEqual(run_row(row_id, self.named(cluster)), 0, row_id)
+
+
+class FindingTriageHost(unittest.TestCase):
+    """getwyrd/wyrd-pdca#380: `doctor` and `install-check` say when the triage cannot run."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        (self.root / "src").symlink_to(ROOT / "src")
+        for rel in ("scripts/bootstrap-tools.sh", "scripts/checks/finding_triage_host.py"):
+            (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+            if (ROOT / rel).is_file():
+                shutil.copy(ROOT / rel, self.root / rel)
+        self.key = self.root / "key"
+        self.configure("api")
+        self.env = {k: v for k, v in os.environ.items()
+                    if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+                                 "PDCA_LEAVES_MODE")}
+
+    def configure(self, mode: str) -> None:
+        (self.root / "pdca.toml").write_text(
+            f'[finding_triage]\nmode = "{mode}"\nkey_file = "{self.key}"\n', encoding="utf-8")
+
+    def host(self, *, sdk: bool, key: bool) -> None:
+        python = self.root / ".venv" / "bin" / "python"   # stands in for the driver's venv
+        python.parent.mkdir(parents=True, exist_ok=True)
+        python.write_text(f"#!/bin/sh\nexit {0 if sdk else 1}\n", encoding="utf-8")
+        python.chmod(0o755)
+        if key:
+            self.key.write_text("k\n", encoding="utf-8")
+        else:
+            self.key.unlink(missing_ok=True)
+
+    def check(self) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(self.root / "scripts/checks/finding_triage_host.py")],
+                              capture_output=True, text=True, env=self.env)
+
+    def test_a_ready_host_passes(self):
+        self.host(sdk=True, key=True)
+        self.assertEqual(self.check().returncode, 0)
+
+    def test_a_missing_sdk_or_key_is_named(self):
+        for sdk, key, word in ((False, True, "SDK"), (True, False, "API key")):
+            self.host(sdk=sdk, key=key)
+            got = self.check()
+            self.assertEqual(got.returncode, 1, word)
+            self.assertIn(word, got.stdout)
+
+    def test_off_mode_needs_nothing(self):
+        self.configure("off")
+        self.host(sdk=False, key=False)
+        got = self.check()
+        self.assertEqual((got.returncode, got.stdout), (0, ""))
+
+    def test_the_doctor_row_runs_the_check_as_a_warning(self):
+        self.assertEqual(row("finding-triage host")["level"], "WARN")
+        self.assertIn("finding_triage_host.py", row("finding-triage host")["cmd"])
+
+    def test_install_check_warns(self):
+        self.host(sdk=False, key=True)
+        got = subprocess.run(["bash", str(self.root / "scripts/bootstrap-tools.sh"), "--check"],
+                             capture_output=True, text=True,
+                             env={**self.env, "PYTHON": sys.executable})
+        self.assertRegex(got.stdout, r"WARN\s+finding triage\s+.*SDK")
 
 
 if __name__ == "__main__":
