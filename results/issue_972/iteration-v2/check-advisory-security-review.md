@@ -1,0 +1,7 @@
+Assets and boundaries: object-data integrity (§14.1), at the S3 endpoint → external validation-client response boundary (§14.2 Internet/access layer).
+
+- No security findings. `crates/validate/src/s3/response.rs:374` strengthens response validation: a plain GET's non-200 2xx is refused before an object body is returned. `crates/validate/src/s3.rs:385` propagates that refusal; the existing framing checks and body deadlines remain in force. No weakening of a §14.5 mitigation, new disclosure, or supply-chain expansion was identified. The effect is confined to the validation client, with no change to Wyrd's storage trust boundaries or authorities (§14.2).
+- No missing abuse-case regression identified for this change (§14.6–§14.7). `crates/validate/tests/s3_client_get_status.rs:242` requires the unexpected statuses to produce `Unreadable` with the original status, request ID, and status-specific detail. `crates/validate/tests/s3_client_nonconforming_responses.rs:1584` preserves rejection of malformed 204 responses, and `crates/validate/tests/s3_client_get_status.rs:259` retains valid full-object acceptance checks.
+
+Read-only review of the supplied diff, brief, frozen gate evidence, and target source/security documentation. Frozen logs report the four new tests passing, the rejection test failing without the fix, and all 28 nonconforming-response tests passing. No build or tests were run for this review.
+<!-- pdca:leaf-complete -->

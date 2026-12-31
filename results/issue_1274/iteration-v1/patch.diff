@@ -1,0 +1,528 @@
+diff --git a/crates/core/src/write.rs b/crates/core/src/write.rs
+index c03a7d1..4e38010 100644
+--- a/crates/core/src/write.rs
++++ b/crates/core/src/write.rs
+@@ -29,6 +29,8 @@
+ //! this module is backend- and runtime-agnostic and a run is reproducible from a
+ //! seed (ADR-0009).
+ 
++use std::sync::atomic::{AtomicBool, Ordering};
++
+ use bytes::Bytes;
+ use wyrd_chunk_format::{encode, EcSchemeType, FragmentHeader};
+ use wyrd_traits::{
+@@ -463,12 +465,24 @@ pub const BUFFERED_WRITE_WINDOW: usize = 8;
+ /// further chunk, and it waits out the chunks already in flight before it answers. The leases it
+ /// took are left for the sweep, and the caller must not commit after a `Conflict`.
+ ///
+-/// Waiting them out keeps the end of the write where it was before #560: when this returns, no
+-/// fragment write it started is still running, as when every chunk completes, and as on the
+-/// streaming path, which has nothing in flight between two chunks. Each of those writes was
+-/// already sent when the renewal ran, and the wait is bounded as every fragment write's await is,
+-/// by the chunk store. A fragment write that fails is returned as its error, at once, as
+-/// [`write_fragments`] returns it.
++/// When a metadata call fails, a chunk's lease or a renewal, the write stops the same way and
++/// returns that error: it leases no further chunk, starts no further fragment write, and first
++/// waits out every chunk whose writes it had started (issue #1274). A chunk that fails during
++/// that wait does not end it, and its error is not reported: the metadata error is returned.
++///
++/// So when this returns, each call it made to the chunk store has answered, with two exceptions:
++///
++/// * a fragment write that fails with no metadata fault is returned as its error at once, as
++///   [`write_fragments`] returns it, also from the wait after a refused renewal. The writes of
++///   the other chunks in flight are dropped unanswered;
++/// * within one chunk, a fragment write that fails ends that chunk at once, and the calls for its
++///   other fragments are dropped unanswered, also during the wait after a metadata fault.
++///
++/// The wait is bounded as every fragment write's await is, by the chunk store. That a call has
++/// answered is all the client can know. These writes carry no deadline
++/// ([`put_fragment`](wyrd_traits::ChunkStore::put_fragment)), so one that was dropped, or that
++/// answered with a timeout or a transport error, may still land on its D server after this
++/// returns.
+ pub async fn lease_and_write(
+     meta: &impl MetadataStore,
+     chunks: &impl PlacementChunkStore,
+@@ -480,17 +494,28 @@ pub async fn lease_and_write(
+ 
+     let mut leases = InFlightLeases::new(lease_ttl_millis);
+     let mut queued = plan.chunks.iter();
++    // Set at a metadata fault. A chunk joins `writing` before it is first polled, so one there may
++    // not have made a call to the chunk store yet; from then on it makes none.
++    let faulted = AtomicBool::new(false);
+     // The chunks being written, polled together on this one task (no spawn), so the order they
+     // complete in is the backend's, and seed-driven under simulation (ADR-0009).
+     let mut writing = FuturesUnordered::new();
+-    loop {
++    let fault = 'data: loop {
+         // Fill the window: lease each next chunk, then start its fan-out.
+         while writing.len() < BUFFERED_WRITE_WINDOW {
+             let Some(chunk) = queued.next() else {
+                 break;
+             };
+-            leases.lease(meta, chunk.id, now_fn()).await?;
+-            writing.push(write_chunk_fragments(chunks, chunk));
++            if let Err(fault) = leases.lease(meta, chunk.id, now_fn()).await {
++                break 'data fault;
++            }
++            let faulted = &faulted;
++            writing.push(async move {
++                if faulted.load(Ordering::Relaxed) {
++                    return Ok(());
++                }
++                write_chunk_fragments(chunks, chunk).await
++            });
+         }
+         let Some(written) = writing.next().await else {
+             return Ok(CommitOutcome::Committed);
+@@ -499,15 +524,24 @@ pub async fn lease_and_write(
+         // A chunk completed: the progress point at which the leases are renewed, if due. A
+         // refusal, or a renewal that landed too late to count, stops the write before another
+         // chunk is leased or dispatched. The chunks already in flight are waited out rather than
+-        // dropped, so none of their writes is still running once the write has answered.
++        // dropped, so each of their calls has answered once the write has, unless one fails.
+         let now = now_fn();
+-        if leases.renew_if_due(meta, now, &mut now_fn).await? != CommitOutcome::Committed {
+-            while let Some(written) = writing.next().await {
+-                written?;
++        match leases.renew_if_due(meta, now, &mut now_fn).await {
++            Ok(CommitOutcome::Committed) => {}
++            Ok(CommitOutcome::Conflict) => {
++                while let Some(written) = writing.next().await {
++                    written?;
++                }
++                return Ok(CommitOutcome::Conflict);
+             }
+-            return Ok(CommitOutcome::Conflict);
++            Err(fault) => break 'data fault,
+         }
+-    }
++    };
++    // A metadata call failed. Every chunk already started is waited out before the write answers,
++    // and a chunk that fails meanwhile neither ends the wait nor replaces the error.
++    faulted.store(true, Ordering::Relaxed);
++    while writing.next().await.is_some() {}
++    Err(fault)
+ }
+ 
+ /// Write a brand-new object end to end (the four phases in order). `now_fn` is the
+diff --git a/docs/design/architecture/06-runtime-view.md b/docs/design/architecture/06-runtime-view.md
+index 6521283..d549fc2 100644
+--- a/docs/design/architecture/06-runtime-view.md
++++ b/docs/design/architecture/06-runtime-view.md
+@@ -21,6 +21,8 @@ The headline scenario; see `diagrams/write-path-sequence.mermaid`. Detailed step
+ 
+ **Steps 1–2 — keeping the leases live while the data moves (L4).** Until the commit, a written chunk is protected from the custodian GC only by its pending lease, so every PUT path leases each chunk as it dispatches it and renews the leases it holds as it goes, by one rule (`InFlightLeases` in `crates/core/src/write.rs`, #560). A chunk the write is done with is a progress point. There, once half a TTL has passed since the leases were last stamped, every lease the write holds is renewed a fresh TTL ahead. Renewal is conditional: a lease the sweep reclaimed, or one already past its expiry, is never revived (#490). The custodian GC, where it is armed to reclaim expired leases at all, **revokes** a lease before it deletes any of the chunk's fragments (#557): it moves the pending entry, on condition that the entry still holds the exact bytes GC read, to an expiry of zero, which no writer's clock reads as live. A commit that publishes a chunk, or renews its lease, requires the entry's bytes as the writer read them, so from the revocation on it is refused, however far the writer's clock is behind GC's; and GC reads which chunks the committed objects name only after the revocation, so a commit that landed before it keeps its bytes. An entry that changed after GC read it keeps its chunk for that pass and costs no other chunk anything. The revoked entry stays, naming the chunk as garbage, until the chunk's last fragment is gone. A renewal judged in time can still land late, after the earliest lease lapsed and before GC has looked, and the lease it extends was then already dead. So every PUT path reads its clock again once a renewal has landed and counts it only if that reading is still short of the earliest lease's expiry (the buffered PUTs since #560, the streaming PUT since #1276). The write stops at a refusal or a late renewal: it leases and dispatches no further chunk, waits out the writes already in flight, and answers a conflict (the streaming PUT, the error `WriteError::LeaseLapsed`), leaving its leases for the sweep. A writer whose chunks complete less than half a TTL apart, and whose renewals each land before the earliest lease lapses, therefore keeps every lease however long its data phase runs, and one that goes a TTL or more without completing a chunk loses them; the commit checks the leases again in its own batch. A fragment of a chunk whose own writes outlast its lease can still land after GC has reclaimed that chunk's other fragments and retired its lease, and GC then keeps it with no record naming it: unlike the orphan ledger, `pending:` entries have no late-write bound yet. The streaming PUT writes one chunk at a time and renews as each next chunk arrives. The buffered PUTs (`write::write_new_object` and its placed variant, the gateway's buffered `put_object`) run `write::lease_and_write`: at most `BUFFERED_WRITE_WINDOW` (eight) chunks in flight, renewing as each chunk's fragments are all acknowledged, so the last chunk completes with more than half a TTL left on every lease. The window caps how many chunks share the backend's bandwidth, so chunks keep completing on a slow link instead of all finishing together at the end; on a latency-bound backend it costs about one round trip per eight chunks, where an unbounded fan-out took one in all.
+ 
++**How a buffered data phase that fails ends (L4).** When a metadata call fails, a chunk's lease or a renewal, `write::lease_and_write` stops as it does at a refused renewal: it leases no further chunk, starts no further fragment write, waits out every chunk whose writes it had started, and then answers with the metadata error (#1274). A chunk that fails during that wait does not end it, and its failure is not reported: the metadata error hides it. So when the data phase ends, each call it made to the chunk store has answered, with two exceptions. A fragment write that fails with no metadata fault is returned as its error at once, also from the wait after a refused renewal, and the writes of the other chunks in flight are dropped unanswered. And within one chunk, a fragment write that fails ends that chunk at once, and the calls for its other fragments are dropped unanswered, also during the wait after a metadata fault. The wait is bounded as every fragment write's await is, by the chunk store. That a call has answered is all the client can know: these writes carry no deadline, so one that was dropped, or that answered with a timeout or a transport error, may still land on its D server after the PUT has answered.
++
+ **Two linearization points, not one.** Introducing or moving a *name* (create, rename) is linearized globally by L2, so it is visible in every zone and never lost or resurrected (section 8.1); a file's *content version* is linearized at its home zone by the commit point. For a new object the global name is published only once its first content version has committed, so no reader anywhere sees a name without content. The exact interleaving is owned by the commit-protocol spec.
+ 
+ **Before the commit: the body arrives whole (L1).** A body the client did not finish sending must never reach the commit point. An S3 `aws-chunked` body is decoded in `gateway-s3` before it crosses the gateway seam, and the decoded stream ends cleanly only once the transport has ended right after the framing (#1192). A byte after the terminating chunk is refused `400 InvalidRequest`. A transport that ends or fails short of its `Content-Length` (RFC 9112 §6.3) is refused `400 IncompleteBody`, with the transport's error kept in the logged cause chain. None of these reaches the commit point. The decode runs inside the write path's own reads and spawns no task, so the request body is dropped as soon as the write path stops reading it. The wait on the client is bounded too, by one rule for every S3 route that reads a request body, however it reads it (#1191; `gateway-s3`, `multipart_body`). A client that sends no body byte for 30 seconds while the request waits on it, mid-body or short of the `Content-Length` it declared, is refused `400 RequestTimeout`, and the request publishes, replaces and removes nothing. The bound is measured on the transport, from the moment a read finds no byte waiting until one arrives, so it never cuts off a client that keeps sending body bytes; and it covers reads of the request body and nothing else, so never a commit already sent. It is not a promise that a slow upload succeeds: the streaming PUT renews its leases only as each next chunk fills (above), so a PUT that takes a lease TTL (30 seconds) or more to fill its next chunk loses them and fails, even while its bytes keep arriving (#1363). The wait for a request's head, and an idle keep-alive connection, have no such bound.
+diff --git a/crates/core/tests/buffered_metadata_fault_drains.rs b/crates/core/tests/buffered_metadata_fault_drains.rs
+new file mode 100644
+index 0000000..18ff91a
+--- /dev/null
++++ b/crates/core/tests/buffered_metadata_fault_drains.rs
+@@ -0,0 +1,402 @@
++//! Issue #1274: when a metadata call fails in the middle of a buffered write's data phase
++//! (`write::lease_and_write`), the write answers with that error only once every chunk it had
++//! started has finished: each call it made to the chunk store has answered.
++//!
++//! It used to return at the fault and drop up to eight chunks' writes unanswered. A dropped
++//! network write can still land on its D server after the client was told the PUT failed.
++//!
++//! The chunk store here yields several times inside each fragment write, the first chunk the
++//! fewest, and records each write as it starts and as it answers. The metadata store fails on cue:
++//! at a renewal's read, at a renewal's commit, or at one chunk's lease. Each case runs with one
++//! fragment per chunk and with several (RS(2,1)).
++//!
++//! BINDING assertions:
++//!  * **(a), (b) the fault waits** — started equals answered on return, for each fault;
++//!  * **(c) the metadata error is the one returned**, also when a write waited for fails too, and
++//!    that failure costs no other chunk its wait. Only the failed chunk's own other fragments
++//!    are dropped unanswered, as when any chunk's fragment fails;
++//!  * **(d) nothing begins after the fault** — no chunk is leased and no fragment write is made,
++//!    not even for a chunk that was leased but whose writes had not begun;
++//!  * **(e) unchanged** — a refused renewal answers `Conflict` after the same wait, and a failing
++//!    fragment write with no metadata fault is returned at once, the refused renewal's wait
++//!    included.
++
++#![forbid(unsafe_code)]
++
++use std::collections::BTreeSet;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Arc, Mutex};
++
++use async_trait::async_trait;
++use bytes::Bytes;
++use wyrd_core::metadata::EcScheme;
++use wyrd_core::write;
++use wyrd_metadata_redb::RedbMetadataStore;
++use wyrd_traits::{
++    ChunkId, ChunkStore, CommitOutcome, FragmentId, Health, ManyValues, MetadataStore,
++    PlacementChunkStore, Result, ScanPage, WriteBatch,
++};
++
++/// The pending-lease lifetime the write stamps.
++const TTL: u64 = 30_000;
++/// One-byte chunks, three windows of them, with ids `1..=CHUNKS`.
++const CHUNKS: usize = 24;
++const WINDOW: usize = write::BUFFERED_WRITE_WINDOW;
++/// The first chunk to finish, so the progress point every fault here follows.
++const FIRST: ChunkId = 1;
++/// The chunk whose write fails, in the cases that have one: after [`FIRST`] has finished, and
++/// before any other chunk has.
++const FAILING: ChunkId = 2;
++const RS: EcScheme = EcScheme::ReedSolomon { k: 2, m: 1 };
++/// The two shapes every case runs in, each with its fragments per chunk.
++const SHAPES: [(EcScheme, usize); 2] = [(EcScheme::None, 1), (RS, 3)];
++
++const METADATA_FAULT: &str = "injected metadata fault";
++const FRAGMENT_FAULT: &str = "injected fragment fault";
++
++/// What both stores saw, in one place, so "after the fault" can be told from "before" it.
++#[derive(Default)]
++struct Seen {
++    started: BTreeSet<FragmentId>,
++    answered: BTreeSet<FragmentId>,
++    /// Chunks leased, the lease that failed not among them.
++    leased: usize,
++    /// The metadata store has failed a call.
++    faulted: bool,
++    /// Fragment writes started, and metadata commits asked for, once it had.
++    after_fault: usize,
++}
++
++/// A chunk store whose writes take several polls. Its first answer moves the write's clock to
++/// `first_answer_at`.
++struct YieldingChunks {
++    seen: Arc<Mutex<Seen>>,
++    clock: Arc<AtomicU64>,
++    first_answer_at: u64,
++    /// Every write answers on its first poll instead.
++    instant: bool,
++    /// The write of [`FAILING`]'s last fragment fails; its other fragments are slower.
++    fails: bool,
++    /// That fragment's index.
++    last_index: u16,
++}
++
++impl YieldingChunks {
++    fn yields(&self, id: FragmentId) -> usize {
++        match id.chunk {
++            _ if self.instant => 0,
++            FIRST => 2,
++            _ if self.is_failing(id) => 4,
++            // Slower than the failure, and not all alike.
++            chunk => 8 + chunk as usize % 5 + usize::from(id.index),
++        }
++    }
++
++    fn is_failing(&self, id: FragmentId) -> bool {
++        self.fails && id.chunk == FAILING && id.index == self.last_index
++    }
++}
++
++#[async_trait]
++impl ChunkStore for YieldingChunks {
++    async fn put_fragment(&self, id: FragmentId, _: Bytes, _: Option<u64>) -> Result<()> {
++        {
++            let mut seen = self.seen.lock().unwrap();
++            seen.started.insert(id);
++            seen.after_fault += usize::from(seen.faulted);
++        }
++        for _ in 0..self.yields(id) {
++            tokio::task::yield_now().await;
++        }
++        self.seen.lock().unwrap().answered.insert(id);
++        self.clock.store(self.first_answer_at, Ordering::SeqCst);
++        if self.is_failing(id) {
++            return Err(FRAGMENT_FAULT.into());
++        }
++        Ok(())
++    }
++
++    async fn get_fragment(&self, _: FragmentId) -> Result<Option<Bytes>> {
++        unreachable!("the data phase reads no fragment")
++    }
++
++    async fn list_fragments(&self) -> Result<Vec<FragmentId>> {
++        unreachable!("the data phase lists no fragment")
++    }
++
++    async fn delete_fragment(&self, _: FragmentId) -> Result<()> {
++        unreachable!("the data phase deletes no fragment")
++    }
++
++    async fn health(&self) -> Result<Health> {
++        unreachable!("the data phase asks for no health")
++    }
++}
++
++impl PlacementChunkStore for YieldingChunks {}
++
++/// Which metadata call fails.
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum Fault {
++    Never,
++    /// A renewal's read of the leases it holds.
++    RenewalRead,
++    /// A renewal's commit.
++    RenewalCommit,
++    /// The lease of the chunk after this many.
++    LeaseAfter(usize),
++}
++
++/// A real store whose `fault` call fails.
++struct FaultyMeta {
++    inner: RedbMetadataStore,
++    seen: Arc<Mutex<Seen>>,
++    fault: Fault,
++}
++
++impl FaultyMeta {
++    fn fail<T>(&self) -> Result<T> {
++        self.seen.lock().unwrap().faulted = true;
++        Err(METADATA_FAULT.into())
++    }
++}
++
++#[async_trait]
++impl MetadataStore for FaultyMeta {
++    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
++        if self.fault == Fault::RenewalRead {
++            return self.fail();
++        }
++        self.inner.get(key).await
++    }
++
++    async fn get_many(&self, keys: &[&[u8]]) -> Result<ManyValues> {
++        if self.fault == Fault::RenewalRead {
++            return self.fail();
++        }
++        self.inner.get_many(keys).await
++    }
++
++    async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
++        self.inner.scan(prefix).await
++    }
++
++    async fn scan_page(
++        &self,
++        prefix: &[u8],
++        after: Option<&[u8]>,
++        limit: usize,
++    ) -> Result<ScanPage> {
++        self.inner.scan_page(prefix, after, limit).await
++    }
++
++    async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
++        // A renewal requires the leases as it read them; a chunk's first lease requires nothing.
++        let renewal = !batch.preconditions.is_empty();
++        let fails = {
++            let mut seen = self.seen.lock().unwrap();
++            seen.after_fault += usize::from(seen.faulted);
++            let fails = match self.fault {
++                Fault::Never | Fault::RenewalRead => false,
++                Fault::RenewalCommit => renewal,
++                Fault::LeaseAfter(leased) => !renewal && seen.leased == leased,
++            };
++            seen.leased += usize::from(!renewal && !fails);
++            fails
++        };
++        if fails {
++            return self.fail();
++        }
++        self.inner.commit(batch).await
++    }
++}
++
++/// One data phase, and what its stores do.
++#[derive(Clone, Copy)]
++struct Case {
++    scheme: EcScheme,
++    fragments: usize,
++    fault: Fault,
++    /// The clock from the first fragment write's answer on; 0 until then.
++    first_answer_at: u64,
++    instant: bool,
++    fails: bool,
++}
++
++impl Case {
++    /// `fault` on [`CHUNKS`] chunks of `(scheme, fragments)`, over writes that yield and succeed.
++    /// The clock stands at half a TTL once a chunk has finished, so a renewal is due there,
++    /// unless the fault is a lease's: then no renewal comes due.
++    fn new((scheme, fragments): (EcScheme, usize), fault: Fault) -> Self {
++        let renews = !matches!(fault, Fault::LeaseAfter(_));
++        Self {
++            scheme,
++            fragments,
++            fault,
++            first_answer_at: if renews { TTL / 2 } else { 0 },
++            instant: false,
++            fails: false,
++        }
++    }
++
++    /// Run it, and return its answer with what the stores had seen by then.
++    async fn run(self) -> (std::result::Result<CommitOutcome, String>, Seen) {
++        let seen = Arc::new(Mutex::new(Seen::default()));
++        let clock = Arc::new(AtomicU64::new(0));
++        let chunks = YieldingChunks {
++            seen: Arc::clone(&seen),
++            clock: Arc::clone(&clock),
++            first_answer_at: self.first_answer_at,
++            instant: self.instant,
++            fails: self.fails,
++            last_index: self.fragments as u16 - 1,
++        };
++        let meta = FaultyMeta {
++            inner: RedbMetadataStore::in_memory().unwrap(),
++            seen: Arc::clone(&seen),
++            fault: self.fault,
++        };
++        let mut next = 0;
++        let plan = write::plan_write(&[7; CHUNKS], 1, self.scheme, || {
++            next += 1;
++            next
++        })
++        .unwrap();
++        let now = || clock.load(Ordering::SeqCst);
++        let answer = write::lease_and_write(&meta, &chunks, &plan, now, TTL)
++            .await
++            .map_err(|error| error.to_string());
++        let seen = std::mem::take(&mut *seen.lock().unwrap());
++        (answer, seen)
++    }
++}
++
++/// The three faults that find a full window, less the chunk that finished, in flight.
++const FAULTS: [Fault; 3] = [
++    Fault::RenewalRead,
++    Fault::RenewalCommit,
++    Fault::LeaseAfter(WINDOW),
++];
++
++/// (a), (b), (c), (d): the fault is returned, after every write made has answered, and nothing
++/// is leased or written past the window that was in flight.
++#[tokio::test]
++async fn a_metadata_fault_waits_for_every_write_in_flight() {
++    for shape in SHAPES {
++        for fault in FAULTS {
++            let case = Case::new(shape, fault);
++            let (answer, seen) = case.run().await;
++            let at = format!("{fault:?}, {} fragment(s) per chunk", case.fragments);
++
++            assert_eq!(answer, Err(METADATA_FAULT.to_owned()), "{at}");
++            assert_eq!(
++                seen.started.len(),
++                WINDOW * case.fragments,
++                "{at}: a full window was started"
++            );
++            assert_eq!(
++                seen.answered, seen.started,
++                "{at}: a fragment write was still open when the write answered"
++            );
++            assert_eq!(seen.leased, WINDOW, "{at}: chunks leased");
++            assert_eq!(seen.after_fault, 0, "{at}: work begun after the fault");
++        }
++    }
++}
++
++/// (c): a write waited for fails too. The metadata error is still the one returned, and every
++/// write of every other chunk has still answered.
++#[tokio::test]
++async fn a_write_failing_in_the_wait_neither_ends_it_nor_replaces_the_error() {
++    for shape in SHAPES {
++        for fault in FAULTS {
++            let mut case = Case::new(shape, fault);
++            case.fails = true;
++            let (answer, seen) = case.run().await;
++            let at = format!("{fault:?}, {} fragment(s) per chunk", case.fragments);
++
++            assert_eq!(answer, Err(METADATA_FAULT.to_owned()), "{at}");
++            let failed = FragmentId {
++                chunk: FAILING,
++                index: case.fragments as u16 - 1,
++            };
++            assert!(
++                seen.answered.contains(&failed),
++                "{at}: the failing write was waited for"
++            );
++            let open: Vec<_> = seen
++                .started
++                .difference(&seen.answered)
++                .filter(|id| id.chunk != FAILING)
++                .collect();
++            assert!(
++                open.is_empty(),
++                "{at}: writes of other chunks still open: {open:?}"
++            );
++            assert_eq!(seen.started.len(), WINDOW * case.fragments, "{at}");
++            assert_eq!(seen.after_fault, 0, "{at}: work begun after the fault");
++        }
++    }
++}
++
++/// (d): a chunk leased before the fault, whose fragment writes had not begun, is not begun by
++/// the wait. The first lease fault comes while the window is still filling, before any write is
++/// made; the renewal faults follow a first chunk whose store answered at once, before any other
++/// chunk was polled.
++#[tokio::test]
++async fn a_chunk_not_yet_begun_is_not_begun_after_the_fault() {
++    for shape in SHAPES {
++        for (fault, begun) in [
++            (Fault::LeaseAfter(3), 0),
++            (Fault::RenewalRead, 1),
++            (Fault::RenewalCommit, 1),
++        ] {
++            let mut case = Case::new(shape, fault);
++            case.instant = true;
++            let (answer, seen) = case.run().await;
++            let at = format!("{fault:?}, {} fragment(s) per chunk", case.fragments);
++
++            assert_eq!(answer, Err(METADATA_FAULT.to_owned()), "{at}");
++            assert_eq!(seen.started.len(), begun * case.fragments, "{at}");
++            assert_eq!(seen.answered, seen.started, "{at}");
++            assert_eq!(seen.after_fault, 0, "{at}: work begun after the fault");
++        }
++    }
++}
++
++/// (e): a renewal refused at a lapsed lease still answers `Conflict`, after the same wait.
++#[tokio::test]
++async fn a_refused_renewal_still_waits_and_answers_conflict() {
++    for shape in SHAPES {
++        let mut case = Case::new(shape, Fault::Never);
++        case.first_answer_at = TTL;
++        let (answer, seen) = case.run().await;
++
++        assert_eq!(answer, Ok(CommitOutcome::Conflict));
++        assert_eq!(seen.started.len(), WINDOW * case.fragments);
++        assert_eq!(seen.answered, seen.started);
++        assert_eq!(seen.leased, WINDOW);
++    }
++}
++
++/// (e): with no metadata fault, a failing fragment write is returned at once, the other writes
++/// in flight dropped: while the write goes on, and in the wait after a refused renewal.
++#[tokio::test]
++async fn a_failing_write_without_a_metadata_fault_is_returned_at_once() {
++    for shape in SHAPES {
++        for first_answer_at in [0, TTL] {
++            let mut case = Case::new(shape, Fault::Never);
++            case.first_answer_at = first_answer_at;
++            case.fails = true;
++            let (answer, seen) = case.run().await;
++
++            assert_eq!(answer, Err(FRAGMENT_FAULT.to_owned()));
++            assert!(
++                seen.started
++                    .difference(&seen.answered)
++                    .any(|id| id.chunk != FAILING),
++                "the failure was returned without waiting for the other chunks"
++            );
++        }
++    }
++}

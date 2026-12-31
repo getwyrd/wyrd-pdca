@@ -1,0 +1,7 @@
+Assets: bulk fragments, metadata retirement/orphan/settlement ledgers, commit point, audit log; boundaries: custodian delete authority, zonal metadata/coordination, D-server storage, and operator repair (§14.1–§14.2).
+
+- No security findings in this diff. The handoff to per-position settlement records preserves the obligation's atomic commit precondition (`crates/custodian/src/retirement.rs:1024`) and uses the existing drain clock (`crates/custodian/src/retirement.rs:1004`). GC's settlement-presence checks and grace-conditioned settlement retain fail-closed deletion (`crates/custodian/src/gc.rs:891`, `crates/custodian/src/gc.rs:1000`, `crates/custodian/src/vacated.rs:239`): §14.5 Premature GC, Torn write / half-commit, and Clock skew. Unreadable orphan marks and retained-part holds remain protected; no new dependency, transport, credential, or tenant-access surface is introduced.
+- Abuse-case evidence remains aligned with §14.6–§14.7. The patch updates `docs/design/architecture/14-threat-model.md:154` to distinguish the new deterministic drain regression from seeded simulation deferred to #660; that settled deferral is not a new finding. Frozen `C4-verify` evidence reports all six new tests green with the fix and red without it; `C4-ci` also reports the retained-part and existing settlement regressions passing.
+
+Reading review only: no builds or tests were run, and the target was not modified. Advisory only; no acceptance decision.
+<!-- pdca:leaf-complete -->

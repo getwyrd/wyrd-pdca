@@ -1,0 +1,9 @@
+Assets: metadata/namespace and gateway/metadata availability (§14.1, §14.4); boundaries: Internet → L1 gateway → metadata/namespace, including container isolation (§14.2).
+
+No diff-scoped security findings. The patch strengthens listing resource bounds; no weakened defence or missing abuse-case regression was identified.
+
+- The whole listing, including bucket existence, is deadline-bound (`crates/server/src/lib.rs:1292`); late completion is rejected explicitly (`crates/server/src/container_listing.rs:92`). Windows stay capped at 1,000 names (`crates/server/src/container_listing.rs:187`). Paused-clock regressions cover accumulated reads, stalled reads and completion at or beyond the deadline (`crates/server/tests/listing_page_reads_are_bounded.rs:1028`, `crates/server/tests/listing_page_reads_are_bounded.rs:1077`), matching §14.5 “One S3 listing request…” and §14.7 “Endless object listing”.
+- Container-prefix isolation and page validation remain enforced (`crates/server/src/container_listing.rs:112`, `crates/server/src/container_listing.rs:245`). Malformed multi-key refusals propagate unchanged instead of becoming absent records (`crates/core/src/metadata/stored_value.rs:199`); needed damaged or oversized records still fail the listing (`crates/server/tests/listing_page_reads_are_bounded.rs:865`). These preserve the §14.2 namespace boundary and §14.5 “One oversized metadata value…” mitigation. Invalid continuation-token payloads are rejected before the seam call (`crates/gateway-s3/src/listing.rs:197`).
+
+Frozen evidence: `gate-logs/C4-ci.log` reports passing listing, refusal-handling and seeded race tests; `gate-logs/C4-verify.log` records 20 passing tests with the fix and 17 failures without it. Review was read-only; no builds or tests were run. The living threat model includes the new listing mitigation and its tests.
+<!-- pdca:leaf-complete -->

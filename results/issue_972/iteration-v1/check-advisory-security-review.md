@@ -1,0 +1,6 @@
+Assets: object-data integrity (§14.1); boundary: S3 endpoint responses consumed by the external validation client (§14.2 Internet / access-layer interface).
+
+- No security findings or adverse security effect on the modelled defences. `crates/validate/src/s3/response.rs:369` rejects non-200 2xx responses before exposing a whole-object body; accepted 200 responses retain framing validation at `crates/validate/src/s3.rs:391`, and buffered responses retain their limits at `crates/validate/src/s3/response.rs:396`. This strengthens client response validation without weakening a §14.5 mitigation or changing the §14.2 trust boundaries. The diff adds no dependencies, unsafe code, credential handling, or transport-policy changes.
+- Rejection coverage is preserved, consistent with §14.6–§14.7: `crates/validate/tests/s3_client_get_status.rs:199` requires unexpected successes to be `Unreadable` with the actual status and request ID; `crates/validate/tests/s3_client_nonconforming_responses.rs:1584` still requires malformed 204 responses to fail. The frozen `C4-verify` log records the new regression failing before the fix and passing afterward; `C4-ci` records all four new tests and all 28 nonconforming-response tests passing. No builds or tests were run for this reading review.
+
+<!-- pdca:leaf-complete -->

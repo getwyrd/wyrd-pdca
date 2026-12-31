@@ -1,0 +1,10 @@
+**Would:** rebuild — 1 IMPL P0-P2 finding\(s\); gating gate red: T4 batched multi-pass rubric review \(3x codex, union, triaged\); 1 HUMAN finding\(s\) held for the handover.  
+**Today's rule (auto-iterate, as `pdca flow` applies it) decides:** rebuild.  
+**Success criterion met (model's view):** yes.
+
+| Type | Prio | Finding | Where | Source |
+|---|---|---|---|---|
+| IMPL | P0 | The living architecture doc still describes the old plain-GET acceptance rule \(by framing alone\), and the patch does not update it to say only \`200\` is the whole object and any other 2xx is \`Unreadable\`. | docs/design/architecture/05-building-block-view.md:344 | T4 batched multi-pass rubric review \(gating gate, 3 entries\); reviewer T4 Contribution; advisory adversary; advisory code-review |
+| HUMAN | P2 | The brief's prior-art claim cannot be independently confirmed, because the review target has one synthetic commit and no remotes, so merged, closed or rejected work on these paths cannot be searched. | brief.md:46 | reviewer T5 Judgment |
+
+Notes: The code fix meets the success criterion. The new test is red before the fix and green after it. Coverage is 100%. \`cargo xtask ci\` and the tikv gates pass. The security, adversary and code reviewers found no behavioural defect. The only red is the missing architecture-doc update, which all three batch-review entries and every reviewer flag. Count it as one fix; the brief's scope probably omitted it because it named only the two source doc texts. The builder's claim in build-notes that "no architecture doc update is due" is contradicted. The reviewer's local CI rerun failed two advisory-db checks only because the synthetic target lacks the \`.github/advisory-db\` gitlink. The frozen gate passed them, so this is not a patch defect. C5 mutants are still pending. The adversary noted that a \`200\` with a \`Content-Range\` is still accepted, which is outside the status-only criterion and not counted. Conflicts with #1105 on the same classification files.

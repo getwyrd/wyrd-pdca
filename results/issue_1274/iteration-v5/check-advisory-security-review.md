@@ -1,0 +1,10 @@
+Assets: bulk fragments, metadata/namespace and commit point, pending leases; boundaries: client ↔ least-trusted D servers and metadata/GC authority (§14.1–§14.2).
+
+No security findings in this diff. The patch strengthens failure handling without an identified weakening of a defence.
+
+- Metadata failures stop further fragment dispatch, drain outstanding chunks within the documented exceptions, and preserve the original error (`crates/core/src/write.rs:300`, `crates/core/src/write.rs:545`, `crates/core/src/write.rs:582`). Callers propagate that error before publication (`crates/core/src/write.rs:627`). Lease expiry, commit fencing and GC grace checks are preserved (§14.5 Torn write / half-commit observable; Premature GC; ADR-0015, ADR-0011).
+- The CLI installs a finite timeout, and the gRPC client applies it through completion of each fragment response (`crates/server/src/cli/store.rs:250`, `crates/chunkstore-grpc/src/client.rs:461`). Tests cover both silent and unfinished responses while requiring the metadata error and no publication (`crates/server/tests/gateway_cluster.rs:382`, `crates/server/tests/gateway_cluster.rs:415`). This strengthens availability at the D-server boundary (§14.4 Denial of service; §14.5 Write-path DoS / resource exhaustion).
+- Seeded coverage asserts no post-fault dispatch, completion of unaffected chunks, no failed-write publication, and survival of every committed fragment; GC reclamation is sampled before any post-return await (`crates/dst/tests/network.rs:2160`, `crates/dst/tests/network.rs:2257`, `crates/dst/tests/network.rs:2338`, `crates/dst/tests/network.rs:2664`). No missing abuse-case test identified for the changed behaviour (§14.6–§14.7; ADR-0009).
+
+Reading-only review of the target and supplied inputs. Frozen gate logs record the relevant core, timeout and seeded tests passing; no build or tests were run for this review. No dependency or CI-action changes, new disclosure, or threat-model mismatch identified.
+<!-- pdca:leaf-complete -->

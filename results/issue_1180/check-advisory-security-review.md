@@ -1,0 +1,10 @@
+Assets and boundaries: metadata/namespace, commit point and bulk fragments (§14.1); gateway/core → zonal metadata and custodian → D-server reclamation (§14.2).
+
+No security findings. No adverse security effect or weakened defence identified in this diff.
+
+- Atomic retirement evidence and resource limits remain intact: the obligation and its segment records are installed together under absence preconditions (`crates/core/src/metadata/retirement.rs:412`), including Complete's flip (`crates/core/src/multipart/complete.rs:1950`). The full routed batch retains both limits (`crates/core/src/metadata/retirement.rs:593`), and segment construction retains encoded-size bounds (`crates/core/src/staged_publication.rs:735`). Threat model: §14.5 Torn write / half-commit observable, Write-path DoS / resource exhaustion, and oversized metadata value; ADR-0015 and ADR-0022.
+- Reader grace and fail-closed validation remain covered: the new integration tests assert retention before grace, reclamation afterward and preservation of the replacement's fragments (`crates/custodian/tests/over_ceiling_flat_retirement.rs:889`), and unchanged object state on damaged-input refusals (`crates/custodian/tests/over_ceiling_flat_retirement.rs:1179`). Threat model: §14.5 Premature GC; §14.6–§14.7 abuse-case coverage; ADR-0011 and ADR-0045.
+- Retirement identity includes the removed generation's chunk list (`crates/core/src/metadata/retirement.rs:464`). The overlapping-drain regression verifies that a stale deletion leaves the next object's obligation intact after inode reuse (`crates/custodian/tests/over_ceiling_flat_retirement.rs:1562`). Threat model: §14.1 metadata integrity and §14.5 Premature GC / orphan-ledger discipline. Seeded routing coverage remains explicitly deferred to #660 (`crates/core/src/metadata/retirement.rs:60`), respected as settled scope.
+
+Reading review only; no builds or tests run. Frozen gate evidence reports all 15 new integration tests passing and nine failing without the fix.
+<!-- pdca:leaf-complete -->

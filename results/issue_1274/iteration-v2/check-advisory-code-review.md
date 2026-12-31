@@ -1,0 +1,7 @@
+- NEEDS-HUMAN [impl] — `crates/dst/tests/network.rs:2351`: The new seeded GC guard does not establish that the previously published object's fragments remain untouched. `kept` uses RS(6,3) (`crates/dst/tests/network.rs:2100`), and `read_path` reconstructs from any six valid fragments (`crates/core/src/read.rs:379`), so deleting up to three referenced fragments still passes this assertion. The deletion recorder also excludes `kept` (`crates/dst/tests/network.rs:1361`). Assert that every fragment named by its committed map remains on its D server, or record and reject any GC deletion of those fragments; retain the byte-identical read as a separate check.
+
+- `crates/core/src/write.rs:573`: **Frozen T4 timeout finding — declined for this diff under issue #1274's explicit deadline exclusion.** The concern is technically supported: the new drain waits for every remaining chunk, while `connect_fanout` uses the unbounded `GrpcChunkStore::connect` (`crates/server/src/cli/store.rs:151`; `crates/chunkstore-grpc/src/client.rs:308`). A stalled RPC can therefore indefinitely delay returning the metadata error. This remains a limitation of relying on the chunk store to bound the wait, rather than an in-scope request to add a drain timeout that drops outstanding calls.
+
+No further in-scope production correctness or reuse/simplification findings. Validation evidence was read from the supplied frozen logs; tests were not rerun.
+
+<!-- pdca:leaf-complete -->

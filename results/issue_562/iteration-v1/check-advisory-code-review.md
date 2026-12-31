@@ -1,0 +1,7 @@
+- NEEDS-HUMAN [impl] — `crates/server/tests/custodian_reconnects_a_peer.rs:220` (also `:235` and `:253`): The new `put`, `lose`, and `write_object` helpers block on gRPC connections and requests without an enclosing timeout. `GrpcChunkStore::connect` supplies no request deadline, and `connect_fanout` uses that same constructor. A stalled transport can therefore hang the test outside every `BOUND` check; those checks only run in the role-polling helpers. Bound each helper's complete network operation and reuse `GrpcChunkStore::connect_with_timeout` where individual channel deadlines are needed.
+
+- NEEDS-HUMAN [impl] — `crates/server/src/custodian.rs:281` and `crates/server/src/custodian.rs:1127`: The new concurrent retry/fleet-reentry path lacks the seeded Tier-0 DST coverage required by the test-fidelity rubric. The paused-Tokio test exercises only three permanently pending dials; the subprocess tests exercise recovery under the host scheduler. Neither supplies seeded coverage of mixed successful/timed-out retries and subsequent failure/recovery through the run loop. Add a seeded regression checking that every configured ID remains accounted for and GC preserves evidence until the whole fleet is reachable.
+
+No additional production correctness defects or worthwhile reuse, simplification, or efficiency findings found. Reviewed against the target source and frozen gate evidence; no gates were rerun. The two findings above independently confirm the two distinct concerns repeated in `gate-logs/T4-batch-review.log`.
+
+<!-- pdca:leaf-complete -->

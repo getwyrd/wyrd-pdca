@@ -1,0 +1,7 @@
+Assets: stored fragments, retirement/orphan/settlement metadata, lease/grace state and audit events; boundaries: the fenced custodian (L4), metadata/coordination (L4/L5), and D-server deletion authority (§14.1–§14.2).
+
+- No diff-scoped security findings. The changed unreadable-mark branch (`crates/custodian/src/retirement/marks.rs:484`) transfers protection through the existing conditional settlement write (`crates/custodian/src/vacated.rs:186`) in the obligation's commit (`crates/custodian/src/retirement.rs:1024`). Settlement presence still prevents reclamation (`crates/custodian/src/gc.rs:791`, `crates/custodian/src/vacated.rs:310`), and settlement retains the reader grace (`crates/custodian/src/vacated.rs:208`). Unreadable values remain untouched; retained-part holds, bounded reads/batches, and leadership fencing remain intact. No new dependency, credential exposure or trust boundary was identified. Rubric: §14.5 Premature GC, Torn write, Clock skew, Split-brain custodian and Oversized metadata value; §14.6–§14.7 abuse-case coverage.
+
+The patch updates §14.7 and adds grace-boundary, operator-repair and unreadable/oversized-mark assertions. Seeded drain/GC concurrency coverage is explicitly deferred to #660, as permitted by the supplied rubric. Frozen evidence reports `C4-ci` passing and all four new regression tests red before the fix and green afterward. The recorded coverage and T4 liveness-review failures remain separate; this advisory makes no acceptance decision. Review was read-only; no builds or tests were run.
+
+<!-- pdca:leaf-complete -->
