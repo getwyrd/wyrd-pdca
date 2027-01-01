@@ -15,6 +15,13 @@ Check sign-off, not the model's. This is enforced mechanically too: the driver p
 guarded `gh` shim first on `PATH` that refuses those calls (single-sourced from
 `.claude/hooks/builder_guard.py`).
 
+## One PR per issue
+
+Each issue gets its own branch and its own PR, linked with one `Closes #N` line. Do not
+bundle several issues into one PR, even when asked to work through a list of them. Where two
+issues change the same code, stack the PRs (each built on the one before) or order them, and
+state the merge order.
+
 ## Boundaries
 
 - Write only the artifacts your role names, where the prompt tells you to. The builder
