@@ -4389,11 +4389,14 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
         # deferred human `iterate-do` would. Isolated: an auto-iterate that raises must not
         # kill the sweep.
         auto_iterated = False
-        if cfg.auto_iterate:
-            for d in wave:
-                if d.name not in busy and _isolate(d, "auto-iterate", lambda d=d: _auto_iterate_or_settle(
-                        cfg, d, by=by, today=today, apply_now=False)):
-                    auto_iterated = True
+        for d in wave:
+            # INSTANCE DELTA (eduralph/pdca-harness#1175), wyrd-pdca#410: an interrupted
+            # settled round is finished before sign-off even with auto-iterate off.
+            if not (cfg.auto_iterate or (d / settle.MARKER).is_file()):
+                continue
+            if d.name not in busy and _isolate(d, "auto-iterate", lambda d=d: _auto_iterate_or_settle(
+                    cfg, d, by=by, today=today, apply_now=False)):
+                auto_iterated = True
         # A bundle the same-wave check refused that has had its one more session is left
         # out (#782, `_parked`): nothing it carries can settle it this wave.
         pending = [e.bundle for e in queue.awaiting_signoff(cfg)

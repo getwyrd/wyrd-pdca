@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import io
 import json
 import shutil
@@ -653,6 +654,26 @@ class NothingMovesUnderPassB(_Base):
         self.assertEqual(during, [True, True])
         self.assertFalse(self._locked_elsewhere(cfg, d))   # and let go afterwards
 
+    def test_a_wave_resumes_a_settlement_with_auto_iterate_off(self) -> None:  # #410
+        cfg, d = self._pass_a()
+        cfg.auto_iterate = False
+        (d / settle.MARKER).write_text('{"ids": ["slow"]}\n', encoding="utf-8")
+        order: list[str] = []
+
+        def resume(bundle, _cfg) -> bool:
+            order.append("settle")
+            (bundle / settle.MARKER).unlink()
+            return True
+
+        with mock.patch.object(flow.settle, "settle", side_effect=resume), \
+             mock.patch.object(leaves, "run_signoff_batch",
+                               side_effect=lambda *_: order.append("session")), \
+             mock.patch.object(flow, "_build_all"), \
+             contextlib.redirect_stderr(io.StringIO()), \
+             contextlib.redirect_stdout(io.StringIO()):
+            flow._drive_wave(cfg, [d], by="h", today="d", max_passes=1)
+        self.assertEqual(order, ["settle", "session"])
+
     def test_two_paths_to_one_bundle_share_the_guard(self) -> None:
         cfg, d = self._pass_a()
         link = d.parent / "issue_LINKED"
@@ -781,6 +802,42 @@ class ClearedFindings(unittest.TestCase):
         self.assertEqual(self._open("- [x] gap at a.rs:3\n- [ ] no test for `a.rs:3`\n"
                                     "- [x] lint FAILED (gating) — x\n", record),
                          ["the test gap"])
+
+
+class ClearedByText(ClearedFindings):
+    def test_a_bare_text_tick_does_not_outweigh_an_open_location(self) -> None:  # #414
+        record = {"routing": {"rebuild_for": [{"summary": "missing test", "path_line": "a.rs:3"}],
+                              "ai_decided": [], "gating_red": []}}
+        self.assertEqual(self._open("- [x] missing test\n- [ ] no test for a.rs:3\n", record),
+                         ["missing test"])
+        self.assertEqual(self._open("- [x] missing test\n- [ ] other\n", record), [])
+
+    def test_a_tick_naming_only_the_gate_does_not_clear_it(self) -> None:  # #415
+        record = {"routing": {"rebuild_for": [], "ai_decided": [], "gating_red": ["lint"]}}
+        for rest in ("- [ ] lint FAILED (gating) — x\n", "- [ ] other\n"):
+            self.assertEqual(self._open("- [x] lint\n" + rest, record), ["lint"], rest)
+
+
+class WindowsLock(unittest.TestCase):
+    """wyrd-pdca#413: only contention is retried."""
+
+    def _lock(self, errors: list[int], *, wait: bool) -> int:
+        from pdca_harness import drive_claim
+        msvcrt = mock.Mock(LK_LOCK=1, LK_NBLCK=2)
+        msvcrt.locking.side_effect = [OSError(e, "x") for e in errors] + [None]
+        with tempfile.TemporaryFile() as fh, \
+                mock.patch.object(drive_claim, "_CONTENDED", {errno.EACCES}):
+            settle._lock_windows(msvcrt, fh.fileno(), wait=wait)
+        return msvcrt.locking.call_count
+
+    def test_contention_is_retried_and_other_errors_are_raised(self) -> None:
+        self.assertEqual(self._lock([errno.EACCES], wait=True), 2)
+        with self.assertRaises(BlockingIOError):
+            self._lock([errno.EACCES], wait=False)
+        for wait in (True, False):
+            with self.assertRaises(OSError) as caught:
+                self._lock([errno.EINVAL], wait=wait)
+            self.assertEqual(caught.exception.errno, errno.EINVAL)
 
 
 class RunIssueSafetyNet(unittest.TestCase):

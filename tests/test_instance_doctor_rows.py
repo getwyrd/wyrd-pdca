@@ -129,6 +129,7 @@ class FindingTriageHost(unittest.TestCase):
         python.write_text(f"#!/bin/sh\nexit {0 if sdk else 1}\n", encoding="utf-8")
         python.chmod(0o755)
         (python.parent / "wyrd-pdca").write_text("", encoding="utf-8")
+        (python.parent / "wyrd-pdca").chmod(0o755)
         if key:
             self.key.write_text("k\n", encoding="utf-8")
         else:
@@ -165,6 +166,21 @@ class FindingTriageHost(unittest.TestCase):
         self.host(sdk=True, key=True)
         (self.root / ".venv" / "bin" / "wyrd-pdca").unlink()
         self.env["PDCA_PYTHON"] = self.stub("source-python", 1)
+        self.assertEqual(self.check().returncode, 1)
+
+    def test_a_console_script_that_cannot_run_is_not_the_driver(self):  # #408
+        self.host(sdk=True, key=True)
+        (self.root / ".venv" / "bin" / "wyrd-pdca").chmod(0o644)
+        self.env["PDCA_PYTHON"] = self.stub("source-python", 1)
+        self.assertEqual(self.check().returncode, 1)
+
+    def test_a_source_run_probes_python3_not_this_interpreter(self):  # #408
+        self.host(sdk=True, key=True)
+        (self.root / ".venv" / "bin" / "wyrd-pdca").unlink()
+        self.env.pop("PDCA_PYTHON", None)
+        (self.root / "bin").mkdir()
+        self.stub("bin/python3", 1)
+        self.env["PATH"] = f"{self.root / 'bin'}{os.pathsep}{self.env.get('PATH', '')}"
         self.assertEqual(self.check().returncode, 1)
 
     def test_a_cli_override_is_not_vouched_for_by_the_venv(self):

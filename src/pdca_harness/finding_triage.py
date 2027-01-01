@@ -361,6 +361,8 @@ def _gate_log_tails(d: Path) -> list[str]:
             continue
         text = raw.decode("utf-8", errors="replace")
         tail, sent = _escaped_tail(text, want)
+        if not tail.strip():
+            continue  # nothing to send: an empty log, or too little budget left (#417)
         budget -= sent
         cut = "[…start of log omitted…]\n" if size > want or len(tail) < len(text) else ""
         out.append(_wrap(f"gate log {r['log']} ({r.get('check', '?')}: {r.get('result')})",
@@ -637,9 +639,45 @@ def _literal(text: object) -> str:
     Unlike :func:`_inert`, made for the §5 table, it keeps what the text says: these
     carry decisions the builder applies, so ``--retry`` and ``a | b`` stay as written. It is
     never clipped: a condition or a reason cut off a decision would be lost to both the
-    builder and the human (wyrd-pdca#347, #351)."""
+    builder and the human (wyrd-pdca#347, #351).
+
+    Code stays as written: inside a code span Markdown reads nothing as markup, so a word
+    that would be a tag or a link (``Vec<u8>``) is put in one, not rewritten: the builder
+    reads this text raw (wyrd-pdca#411). Where the backticks already in the text do not
+    pair up, a span cannot be relied on, and the markup is escaped instead; so is a word
+    that touches a span, where new backticks would run into its own. ``<!`` is always
+    escaped."""
     s = " ".join(str(text or "").encode("utf-8", "replace").decode("utf-8").split())
-    return re.sub(r"<(?=[A-Za-z!/?])", "&lt;", s).replace("](", "]\\(")
+    s = s.replace("<!", "&lt;!")
+    pieces = _CODE_SPAN.split(s)    # prose, ticks, code, prose, …
+    prose = pieces[::3]
+    if "\\`" in s or any("`" in p for p in prose):
+        return _escaped(s)
+    out = []
+    for i, p in enumerate(prose):
+        words = p.split(" ")
+        for j, w in enumerate(words):
+            if _MARKUP.search(w) or "](" in w:
+                touches = (i > 0 and j == 0) or (i < len(prose) - 1 and j == len(words) - 1)
+                words[j] = _escaped(w) if touches else f"`{w}`"
+        out.append(" ".join(words))
+        if 3 * i + 2 < len(pieces):
+            ticks, code = pieces[3 * i + 1], pieces[3 * i + 2]
+            out.append(f"{ticks}{code}{ticks}")
+    return "".join(out)
+
+
+def _escaped(s: str) -> str:
+    """``s`` with its markup escaped, its backticks too: callers put several fields on one
+    line, and a stray one would pair with another field's span and leave its link bare."""
+    s = re.sub(r"(\\*)`", lambda m: m[1] + ("`" if len(m[1]) % 2 else "\\`"), s)
+    return _MARKUP.sub("&lt;", s).replace("](", "]\\(")
+
+
+#: A Markdown code span: a run of backticks closed by a run of the same length.
+_CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
+#: The ``<`` that can open an HTML tag or autolink.
+_MARKUP = re.compile(r"<(?=[A-Za-z/?])")
 
 
 
@@ -719,13 +757,28 @@ def _source_forms(text: object) -> list[tuple[str, tuple[str, ...]]]:
     return forms
 
 
+def _partly_reviewed(d: Path) -> bool:
+    """Did the batch review raise findings although its gate gave no verdict? It reports
+    what it found in the chunks it did review and then exits unverifiable when a file was
+    too big to review (``scripts/review-branch``) (wyrd-pdca#409)."""
+    path = d / "review-batch.md"
+    if not _from_current_t4(d, path):   # an earlier run's report says nothing about this one
+        return False
+    try:
+        report = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return False
+    return re.search(r"^- \[ \] ", report, re.M) is not None
+
+
 def _no_verdict(d: Path, items: list, f: dict) -> bool:
     """Is the finding ``f`` about a ``no_verdict`` row of this round's §6 — a review or a
     gate that gave no verdict, which the next Check runs again? Held in the ledger, it would
     come back after the problem had gone (wyrd-pdca#342, #350).
 
     Matched on its source (a gate that could not run, or a leaf that produced nothing, has
-    no other findings) or on its wording (the model restating the §6 row itself)."""
+    no other findings) or on its wording (the model restating the §6 row itself). A batch
+    review that ran only in part has both, so its source settles nothing."""
     from . import assemble, autoiterate
     rows = [i.text for i in items if i.no_verdict]
     if not rows:
@@ -752,6 +805,12 @@ def _no_verdict(d: Path, items: list, f: dict) -> bool:
         # (``assemble.collect_needs_human`` keys it on the artifact too).
         quiet = leaf == "decorrelation" or any(mark in t for t in rows)
         (silent if quiet else spoke).append(("advisory", leaf))
+    # INSTANCE DELTA (eduralph/pdca-harness#1151): wyrd-pdca#409.
+    partial: set[tuple[str, ...]] = set()
+    if _partly_reviewed(d):
+        for r in gate_rows:
+            if r.get("result") == "unverifiable" and r.get("rule_id") == "T4-batch-review":
+                partial |= {_words(r.get("check")), _words(r.get("rule_id"))}
     known = ([(k, _words(n), True) for k, n in silent]
              + [(k, _words(n), False) for k, n in spoke])
     # The first reading that names a known source decides, and the wording is then not asked.
@@ -760,6 +819,8 @@ def _no_verdict(d: Path, items: list, f: dict) -> bool:
     for kind, name in _source_forms(f.get("source")):
         found = [quiet for k, n, quiet in known if name and n == name and kind in ("", k)]
         if found:
+            if kind in ("", "gate") and name in partial:
+                break   # its wording says whether this is the notice or a real finding
             return all(found)
     return any(autoiterate._same_finding(f["summary"], t) for t in rows)
 
