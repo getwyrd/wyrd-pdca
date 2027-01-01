@@ -95,6 +95,18 @@ DEFAULT_THRESHOLDS = {
 DEFAULT_TEST_GLOBS = ("tests/*", "*/tests/*", "*_test.rs", "*/tests.rs", "test_*.py",
                       "*/test_*.py")
 
+
+def doc_globs(cfg) -> tuple[str, ...]:
+    """``[driver.size_signal] doc_globs``: paths that are documents, neither logic nor
+    tests (getwyrd/wyrd-pdca#310). fnmatch, like ``test_globs``, which wins when a path
+    matches both. Empty by default: every non-test file counts as logic."""
+    # INSTANCE DELTA (eduralph/pdca-harness#719): documents are left out of the logic size.
+    value = (getattr(cfg, "size_signal", None) or {}).get("doc_globs")
+    if isinstance(value, (list, tuple)) and all(isinstance(g, str) for g in value):
+        return tuple(value)
+    return ()
+
+
 #: The gate row whose log the mutation rules read (``[driver.size_signal] mutants_row``).
 DEFAULT_MUTANTS_ROW = "C5-mutants"
 _FOUND_RE = re.compile(r"^Found (\d+) mutants? to test", re.MULTILINE)
@@ -416,30 +428,35 @@ def _test_globs(cfg) -> tuple[str, ...]:
     return DEFAULT_TEST_GLOBS
 
 
-def split_bytes(patch: Path, test_globs: tuple[str, ...]) -> dict:
-    """``patch.diff`` bytes and files split into production logic and tests, by the
-    ``diff --git`` header's new-side path (old side for a deletion). Never raises; an
-    unreadable diff is ``{}`` ("not measured")."""
+def split_bytes(patch: Path, test_globs: tuple[str, ...],
+                docs: tuple[str, ...] = ()) -> dict:
+    """``patch.diff`` bytes and files split into production logic, tests and documents
+    (``docs`` globs), by the ``diff --git`` header's new-side path (old side for a
+    deletion). Never raises; an unreadable diff is ``{}`` ("not measured")."""
     from fnmatch import fnmatch
     try:
         data = patch.read_bytes() if patch.is_file() else b""
     except OSError:
         return {}
-    out = {"logic_bytes": 0, "test_bytes": 0, "logic_files": 0, "test_files": 0}
+    out = {"logic_bytes": 0, "test_bytes": 0, "doc_bytes": 0,
+           "logic_files": 0, "test_files": 0, "doc_files": 0}
     path, size = None, 0
 
     def flush() -> None:
         if path is None:
             return
-        kind = "test" if any(fnmatch(path, g) for g in test_globs) else "logic"
+        kind = ("test" if any(fnmatch(path, g) for g in test_globs)
+                else "doc" if any(fnmatch(path, g) for g in docs) else "logic")
         out[f"{kind}_bytes"] += size
         out[f"{kind}_files"] += 1
 
     for line in data.split(b"\n"):
         if line.startswith(b"diff --git "):
             flush()
-            m = waves._DIFF_GIT_RE.match(line.decode("utf-8", errors="replace"))
-            old, new = (m.group(1).strip(), m.group(2).strip()) if m else ("", "")
+            # `_header_paths` also decodes a Git-quoted name (`"b/docs/caf\\303\\251.md"`),
+            # which would otherwise match no glob and count as logic (#421).
+            paths = waves._header_paths(line.decode("utf-8", errors="replace"))
+            old, new = paths or ("", "")
             path, size = (new if new and new != "/dev/null" else old) or "?", 0
         size += len(line) + 1
     flush()
@@ -513,7 +530,7 @@ def measure(d: Path, cfg=None) -> dict:
         # will want, and it is the boundary `rounds` is measured from.
         "replans": replans,
         "auto_iters": autoiterate.count(d),
-        **split_bytes(patch, _test_globs(cfg)),
+        **split_bytes(patch, _test_globs(cfg), doc_globs(cfg)),
         **_mutants(d, _mutants_row(cfg)),
     }
 

@@ -60,7 +60,7 @@ from typing import NamedTuple
 from . import act as act_mod
 from . import cost as cost_mod
 from . import rubric as rubric_mod
-from . import scratch, size_budget, sizing, split
+from . import scratch, size_budget, size_signal, sizing, split
 from . import assemble
 from . import brief
 from . import families
@@ -2459,6 +2459,9 @@ def _sizer_key(d: Path, cfg: Config, bp: Path) -> str:
               for spec in cfg.sizer_escalation),
         # The budget the prompt states (#310): retuning it must earn a fresh estimate.
         size_budget.budget(cfg),
+        # …and so must changing which paths it calls documents. Added only when set, so
+        # an instance without `doc_globs` keeps its cached verdicts.
+        *([size_signal.doc_globs(cfg)] if size_signal.doc_globs(cfg) else []),
     ]).encode("utf-8"))
     # The prose style is configuration too (INSTANCE DELTA, eduralph/pdca-harness#535 —
     # instance #235): wiring `style_file` onto the sizer, or editing the style's body,
