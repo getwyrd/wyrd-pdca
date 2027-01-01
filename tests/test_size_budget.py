@@ -77,6 +77,15 @@ class Budget(_Base):
         cfg.size_signal = {"logic_kb": 100, "logic_files": 15}
         self.assertNotEqual(k1, leaves._sizer_key(self.d, cfg, self.d / "brief.md"))
 
+    def test_cache_key_moves_with_the_document_globs(self) -> None:
+        cfg = _cfg(self.tmp)
+        key = lambda: leaves._sizer_key(self.d, cfg, self.d / "brief.md")
+        unset = key()
+        cfg.size_signal = {**cfg.size_signal, "doc_globs": []}
+        self.assertEqual(unset, key())
+        cfg.size_signal = {**cfg.size_signal, "doc_globs": ["*.md"]}
+        self.assertNotEqual(unset, key())
+
     def test_over(self) -> None:
         cfg = _cfg(self.tmp)
         self.assertIn("~220 KB logic estimated ≥ 150 KB", size_budget.over(OVER, cfg))

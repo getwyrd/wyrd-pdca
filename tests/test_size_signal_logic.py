@@ -97,6 +97,14 @@ class LogicSize(unittest.TestCase):
         self.assertAlmostEqual(sig["doc_bytes"] / 1024, 220, delta=5)
         self.assertEqual(size_signal.oversize_reasons(sig, cfg), [])
 
+    def test_git_quoted_paths_are_classified(self) -> None:
+        # getwyrd/wyrd-pdca#421: core.quotePath quotes a non-ASCII name.
+        quoted = ('diff --git "a/docs/caf\\303\\251.md" "b/docs/caf\\303\\251.md"\n+x\n'
+                  'diff --git a/docs/old.md "b/tests/caf\\303\\251.rs"\n+x\n')
+        out = size_signal.split_bytes(self._patch(quoted), size_signal.DEFAULT_TEST_GLOBS,
+                                      ("*.md",))
+        self.assertEqual((out["logic_files"], out["test_files"], out["doc_files"]), (0, 1, 1))
+
     def test_documents_count_unless_configured(self) -> None:
         self._patch(_file("docs/a.md", 20))
         self.assertEqual(size_signal.measure(self.d, self._cfg())["logic_files"], 1)

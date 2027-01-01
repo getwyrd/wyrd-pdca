@@ -453,8 +453,10 @@ def split_bytes(patch: Path, test_globs: tuple[str, ...],
     for line in data.split(b"\n"):
         if line.startswith(b"diff --git "):
             flush()
-            m = waves._DIFF_GIT_RE.match(line.decode("utf-8", errors="replace"))
-            old, new = (m.group(1).strip(), m.group(2).strip()) if m else ("", "")
+            # `_header_paths` also decodes a Git-quoted name (`"b/docs/caf\\303\\251.md"`),
+            # which would otherwise match no glob and count as logic (#421).
+            paths = waves._header_paths(line.decode("utf-8", errors="replace"))
+            old, new = paths or ("", "")
             path, size = (new if new and new != "/dev/null" else old) or "?", 0
         size += len(line) + 1
     flush()
