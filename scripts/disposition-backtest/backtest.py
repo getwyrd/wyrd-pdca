@@ -39,16 +39,17 @@ PRICE_IN, PRICE_OUT = 4.0, 20.0  # USD per million tokens, Opus 5.5 standard (Ba
 
 _SIG = tomllib.loads((ROOT / "pdca.toml").read_text())["driver"]["size_signal"]
 TEST_GLOBS, LOGIC_KB, LOGIC_FILES = _SIG["test_globs"], _SIG["logic_kb"], _SIG["logic_files"]
+NOT_LOGIC = TEST_GLOBS + _SIG.get("doc_globs", [])
 
 
 def logic_size(patch: Path) -> tuple[float, int] | None:
-    """Non-test diff KB and file count, as the current size rule (#275) measures them."""
+    """Non-test, non-document diff KB and file count, as the current size rule (#275) measures them."""
     if not patch.exists():
         return None
     kb, files = 0, 0
     for chunk in re.split(r"(?m)^(?=diff --git )", patch.read_text(errors="replace")):
         m = re.match(r"diff --git a/\S+ b/(\S+)", chunk)
-        if m and not any(fnmatch.fnmatch(m.group(1), g) for g in TEST_GLOBS):
+        if m and not any(fnmatch.fnmatch(m.group(1), g) for g in NOT_LOGIC):
             kb += len(chunk.encode())
             files += 1
     return kb / 1000, files

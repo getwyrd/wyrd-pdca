@@ -17,7 +17,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from pdca_harness import size_signal
+from pdca_harness import size_budget, size_signal
 
 
 def _file(path: str, kb: int, *, deleted: bool = False) -> str:
@@ -84,6 +84,27 @@ class LogicSize(unittest.TestCase):
         self.assertGreater(default["logic_bytes"], 0)
         custom = size_signal.measure(self.d, self._cfg(test_globs=["crates/dst/*"]))
         self.assertEqual(custom["logic_bytes"], 0)
+
+    def test_documents_are_not_logic(self) -> None:
+        # getwyrd/wyrd-pdca#310: a long-line document must not read as production logic.
+        self._patch(_file("src/a.rs", 30), _file("docs/architecture.md", 200),
+                    *[_file(f"docs/d{i}.md", 1) for i in range(20)],
+                    _file("tests/fixtures/x.md", 5))
+        cfg = self._cfg(logic_kb=150, logic_files=15, patch_kb=0, patch_files=0,
+                        doc_globs=["*.md"])
+        sig = size_signal.measure(self.d, cfg)
+        self.assertEqual((sig["logic_files"], sig["doc_files"], sig["test_files"]), (1, 21, 1))
+        self.assertAlmostEqual(sig["doc_bytes"] / 1024, 220, delta=5)
+        self.assertEqual(size_signal.oversize_reasons(sig, cfg), [])
+
+    def test_documents_count_unless_configured(self) -> None:
+        self._patch(_file("docs/a.md", 20))
+        self.assertEqual(size_signal.measure(self.d, self._cfg())["logic_files"], 1)
+
+    def test_sizer_prompt_names_the_document_globs(self) -> None:
+        clause = size_budget.prompt_clause(self._cfg(logic_kb=150, doc_globs=["*.md"]))
+        self.assertIn("Documents (*.md) do not count either.", clause)
+        self.assertNotIn("Documents (", size_budget.prompt_clause(self._cfg(logic_kb=150)))
 
     def test_off_by_default_and_old_signal_not_measured(self) -> None:
         self._patch(_file("src/a.rs", 300))

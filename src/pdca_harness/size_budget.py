@@ -39,7 +39,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from . import sizing
+from . import size_signal, sizing
 
 #: Brief field a human writes to keep an over-budget slice whole.
 FIELD = "Size budget"
@@ -90,6 +90,8 @@ def prompt_clause(cfg, code_root: Path | None = None) -> str:
     return (
         "\n\nSIZE BUDGET. This project caps one item at " + bounds + " of PRODUCTION "
         "logic in the final patch. Tests, test fixtures and test-only crates do not count. "
+        + (f"Documents ({', '.join(size_signal.doc_globs(cfg))}) do not count either. "
+           if size_signal.doc_globs(cfg) else "") +
         "Estimate what the brief, built as written, would add or change in production code, "
         "from the code it names (open it: a 6,000-line file touched in five places is not "
         "five lines)."
