@@ -229,41 +229,38 @@
   `wave_mode = "stack"` (again since 2026-10-01) a wave≥1 bundle is verified against the
   branch its PR is stacked on.
 - **Release branches — every release gets one, and it is how the release is maintained**
-  (maintainer decision, 2026-08-16). At each release point a branch is cut from `main` and
-  named `release/<version>` (e.g. `release/0.1-alpha`). It is the branch the **tag** is cut
-  from, the branch the release is **maintained on**, and the branch a release-gating job is
-  **run against** — so a week-long evidence run is not invalidated by `main` moving underneath
-  it. `main` keeps advancing throughout; no freeze.
+  (maintainer decision, 2026-08-16). The full rules are Wyrd's accepted **proposal 0018**
+  (`docs/design/proposals/accepted/0018-release-strategy.md` in getwyrd/wyrd); where this guide
+  and the proposal differ, the proposal wins. `release/X.Y` (e.g. `release/0.1`) is cut from
+  `main` at the first release candidate. The release's **tags** are cut from it (`vX.Y.0-rc.N`,
+  then `vX.Y.0`), and the release is **maintained** on it. A release-gating job runs against a
+  candidate's **tag**, so a week-long evidence run is not invalidated by `main` or the branch
+  moving underneath it. `main` keeps advancing throughout; no freeze.
   - **Direction of flow: `main` first, then cherry-pick.** A fix lands on `main` and is
     cherry-picked onto the release branch. Never the reverse — a fix that exists only on a
     release branch is a regression waiting for the next release. This is what makes the
     cherry-pick row below live rather than hypothetical.
-  - **Bundles targeting a release branch** put `getwyrd/wyrd @ release/<version>` in the
+  - **Bundles targeting a release branch** put `getwyrd/wyrd @ release/X.Y` in the
     brief's **"Repo + branch target"**, exactly as the M4 pattern did with its integration
     branch. `C4-verify` then resolves against that base by rule 2 of "How `C4-verify`
     resolves the base" below — provided the branch **exists on `origin`**, or the gate warns
     and silently falls back to `origin/main`, validating against the wrong tree.
-  - **Not a second trunk.** A release branch takes **cherry-picks only** — including for a
-    release-blocking defect, which is still authored against `main` and backported. There is no
-    "urgent enough to skip `main`" case; that is the reverse flow the rule above forbids, and
-    urgency is exactly when it gets skipped. Concretely: a bundle fixing a release blocker puts
-    **`@ main`** in its brief's "Repo + branch target", never `@ release/<version>`, because the
-    publisher "branches from the brief's **target branch**" (`agents/publisher.md:75-77`) — so a
-    brief naming the release branch produces a release-only PR and reintroduces the defect at the
-    next release. Only the backport commit targets `release/<version>`. Feature work targets
-    `main`. When a release line is done, the branch is left in place as the historical record of
-    what shipped, not deleted like an integration branch.
-  - **Open: mid-run cherry-picks.** A long-running release-gating job (the 0.1 Alpha endurance
-    run, getwyrd/wyrd#735) tests the branch as it stood when the job started. A cherry-pick
-    landing mid-run means the evidence describes a build that no longer exists. Decide the rule
-    **before** the first such run, not at hour 100 of 168.
-    **Path overlap is not the criterion** — an earlier draft proposed "touches the paths under
-    test", which fails for a manifest, build script, lockfile, config, generated input or
-    dependency bump that changes the tested binary while touching none of them. The sound
-    question is whether **the tested artifact or its runtime inputs changed**, which for a
-    compiled binary means: did this land alter the build. The conservative reading — restart on
-    **any** release-branch update during a gating run — needs no judgement call at hour 100 and
-    is the recommended default until someone has a reason to weaken it.
+  - **Not a second trunk.** A release branch takes **cherry-picks only**, with the one
+    exception below and release documentation — including for a release-blocking defect, which
+    is still authored against `main` and backported. There is no "urgent enough to skip `main`"
+    case; that is the reverse flow the rule above forbids, and urgency is exactly when it gets
+    skipped. Concretely: a bundle fixing a release blocker puts **`@ main`** in its brief's
+    "Repo + branch target", never `@ release/X.Y`, because the publisher "branches from the
+    brief's **target branch**" (`agents/publisher.md:75-77`) — so a brief naming the release
+    branch produces a release-only PR and reintroduces the defect at the next release. Only the
+    backport commit targets `release/X.Y`. The exception: if the defect no longer exists on
+    `main`, the fix is made on the release branch alone and its PR says why. Feature work
+    targets `main`. When a release line is done, the branch is left in place as the historical
+    record of what shipped, not deleted like an integration branch.
+  - **Mid-run cherry-picks — settled by proposal 0018, section 2.** A gating run (the 0.1 Alpha
+    endurance runs, getwyrd/wyrd#1305) tests a tag, so a cherry-pick landing mid-run leaves its
+    evidence valid **for that tag**, but the evidence cannot release a later commit. Any new
+    commit, however small, is a new candidate and needs the evidence again.
 - **Override convention:** a maintainer's explicit base-branch request on the PR wins
   (per `GOVERNANCE.md` decision-making); otherwise `main`.
 - **Cross-version cherry-pick rules — live as of 2026-08-16** (previously "none today (single
